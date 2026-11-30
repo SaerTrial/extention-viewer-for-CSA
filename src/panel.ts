@@ -77,6 +77,8 @@ export interface InspectorModel {
   file: string;
   fileName: string;
   functionName?: string;
+  /** The header the inspected function is defined in, when it is not in `file` itself. */
+  functionIn?: string;
   functions: string[];
   canGoBack: boolean;
   initialTab?: string;
@@ -85,7 +87,16 @@ export interface InspectorModel {
   /** vars/exprs: clang's live sets at block exit. facts: IN/use/def/OUT per block and statement. */
   liveness: { vars: LivenessEntry[]; exprs: LivenessEntry[]; facts?: LivenessFacts };
   trees: { title: string; pairs: [number, number][]; dot: string }[];
-  callGraph: { dot: string; nodes: string[]; edges: CallGraphEdge[] };
+  callGraph: {
+    /** The functions of this code and what they call directly. */
+    dot: string;
+    /** Every function, when library internals were left out of `dot`. */
+    dotAll?: string;
+    /** How many functions `dot` leaves out. */
+    hidden: number;
+    nodes: string[];
+    edges: CallGraphEdge[];
+  };
   egraph?: {
     nodeCount: number;
     tooLarge: boolean;

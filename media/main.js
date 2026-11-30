@@ -379,7 +379,8 @@
       return;
     }
     const header = el('header', {},
-      el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn' }, m.functionName)] : ' (translation unit)'),
+      el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn' }, m.functionName)] : ' (translation unit)',
+        m.functionIn ? el('span', { class: 'note', title: `Defined in ${m.functionIn}, analyzed as part of ${m.fileName} (-analyzer-opt-analyze-headers)` }, ' in ', link(shortLoc(m.functionIn), () => reveal({ file: m.functionIn, line: 1, column: 1 }))) : null),
     );
     const st = (m.stats || []).find((x) => m.functionName && (x.function === m.functionName || x.function === m.functionName.replace(/\(.*$/, ''))) || (m.stats || [])[0];
     if (st && m.functionName) {
@@ -487,12 +488,14 @@
         notesSection('callgraph', name),
         bodies.length > 1 ? [el('h4', {}, 'Overloads'), el('ul', { class: 'plain mono' }, bodies.map((b) => el('li', {}, link(b, () => post({ type: 'drill', name: b, functions: m.functions, tab: 'cfg' })))))] : null,
         el('h4', {}, `Callers (${callers.length})`),
-        el('ul', { class: 'plain mono' }, callers.map((c) => el('li', {}, link(c, () => select(c))))),
+        el('ul', { class: 'plain mono' }, callers.map((c) => el('li', {}, link(c, () => pick(c))))),
         el('h4', {}, `Callees (${callees.length})`),
-        el('ul', { class: 'plain mono' }, callees.map((c) => el('li', {}, link(c, () => select(c))))),
+        el('ul', { class: 'plain mono' }, callees.map((c) => el('li', {}, link(c, () => pick(c))))),
       );
     };
-    const view = graphView(m.callGraph.dot, {
+    // Library internals (what std::vector's constructor calls, …) are left out unless asked for.
+    const all = !!(S.cgAll && m.callGraph.dotAll);
+    const view = graphView(all ? m.callGraph.dotAll : m.callGraph.dot, {
       layoutKey: 'callgraph',
       onClick: (id) => select(id.replace(/^cg-/, '')),
       onDblClick: (id) => {
@@ -511,9 +514,25 @@
       if (focus) view.focus(view.node('cg-' + name));
       showInfo(name);
     }
+    // From the callers and callees lists: a function that is not drawn is a library internal, so draw those too.
+    function pick(name) {
+      if (!all && m.callGraph.dotAll && !view.node('cg-' + name)) {
+        S.selected.callgraph = name;
+        S.cgAll = true;
+        render();
+      } else {
+        select(name, true);
+      }
+    }
     S.notesRefresh = () => { markNotes(view, 'callgraph'); showInfo(S.selected.callgraph || null); };
     showInfo(null);
-    return splitView('callgraph', view.wrap, side, true);
+    const toolbar = m.callGraph.hidden
+      ? el('div', { class: 'subtabs' },
+          el('label', { title: 'Also draw the functions that only library code calls. On a file that includes the C++ standard library that is hundreds of nodes.' },
+            el('input', { type: 'checkbox', checked: all || undefined, onchange: (e) => { S.cgAll = e.target.checked; render(); } }),
+            ` library internals (${m.callGraph.hidden} functions)`))
+      : null;
+    return splitView('callgraph', toolbar ? el('div', { class: 'col' }, toolbar, view.wrap) : view.wrap, side, true);
   }
 
   // ---------- CFG ----------

@@ -26,10 +26,11 @@ import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } fr
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
-import { callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
+import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
 import {
   analysisTimeMs,
+  analyzedFunctionFiles,
   checkerActivity,
   compileErrors,
   countExplodedGraph,
@@ -178,6 +179,61 @@ describe('C++', () => {
     assert.equal(cfg.length, 1);
     const cg = parseCallGraphDump(text(await runner.runDebugChecker(file, 'debug.DumpCallGraph')));
     assert.ok(cg.edges.some((e) => e.caller === 'main' && e.callee === 'geo::Rect::size'));
+  });
+});
+
+describe('C++ headers and libraries', () => {
+  const cxx = () => path.join(fixtures, 'cxx.cpp');
+
+  it('lists the functions defined in a header, with the header', async () => {
+    const out = text(await runner.listFunctions(cxx()));
+    const files = analyzedFunctionFiles(out);
+    assert.match(files['geo::Square::per_side(int)'] ?? '', /cxx\.h$/);
+    assert.match(files['virtual_known()'] ?? '', /cxx\.cpp$/);
+    assert.ok(parseAnalyzedFunctions(out).includes('geo::Square::per_side(int)'));
+    assert.deepEqual(
+      analyzedFunctionFiles('ANALYZE (Syntax): include/cxx.h geo::Shape::sides() : 0.0 ms\nANALYZE (Path,  Inline_Regular): cxx.cpp f(int) : 0.2 ms\nnoise\n'),
+      { 'geo::Shape::sides()': 'include/cxx.h', 'f(int)': 'cxx.cpp' },
+    );
+  });
+
+  it('draws the exploded graph of a function defined in a header', async (t) => {
+    // Without -analyzer-opt-analyze-headers clang runs only syntax checks on it and writes no graph.
+    const r = await runner.runExplodedGraph(cxx(), 'geo::Square::per_side(int)', false);
+    assert.ok(r.args.includes('-analyzer-opt-analyze-headers'));
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
+    assert.ok(g.nodes.length > 5, `${g.nodes.length} nodes`);
+    assert.ok(g.nodes.some((n) => n.points.some((p) => /total \/ side|total \/ this->side/.test(String(p.pretty ?? '')))));
+    // A function of the file itself gets the same graph as without the flag: only that function runs.
+    const own = await runner.runExplodedGraph(cxx(), 'virtual_known()', false);
+    assert.equal(parseAnalyzedFunctions(text(own)).filter((f) => f !== 'virtual_known()').length, 0);
+  });
+
+  it('keeps library internals out of the call graph unless asked', () => {
+    const edges = [
+      { caller: '< root >', callee: 'use' },
+      { caller: '< root >', callee: 'std::vector<int>::size' },
+      { caller: '< root >', callee: 'std::_Vector_base<int>::_M_allocate' },
+      { caller: '< root >', callee: 'std::__throw_bad_alloc' },
+      { caller: 'use', callee: 'std::vector<int>::size' },
+      { caller: 'use', callee: 'helper' },
+      { caller: 'std::vector<int>::size', callee: 'std::_Vector_base<int>::_M_allocate' },
+      { caller: 'std::_Vector_base<int>::_M_allocate', callee: 'std::__throw_bad_alloc' },
+    ];
+    const nodes = [...new Set(edges.flatMap((e) => [e.caller, e.callee]))];
+    const scope = callGraphScope(nodes, edges, ['use(int)']);
+    assert.deepEqual([...scope].sort(), ['< root >', 'helper', 'std::vector<int>::size', 'use']);
+    const dot = callGraphToDot(nodes, edges, undefined, ['use(int)'], scope);
+    assert.match(dot, /"use" -> "std::vector<int>::size"/);
+    assert.match(dot, /"< root >" -> "use"/);
+    assert.doesNotMatch(dot, /_M_allocate|__throw_bad_alloc|"< root >" -> "std::/);
+    assert.match(callGraphToDot(nodes, edges, undefined, ['use(int)']), /_M_allocate/, 'everything without a scope');
+    // The function on screen keeps its callees, whatever it is.
+    const focused = callGraphScope(nodes, edges, ['use(int)'], 'std::vector<int>::size');
+    assert.ok(focused.has('std::_Vector_base<int>::_M_allocate') && !focused.has('std::__throw_bad_alloc'));
+    assert.match(layout(dot), /id="cg(-|&#45;)use"/);
   });
 });
 

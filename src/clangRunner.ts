@@ -450,6 +450,11 @@ export class ClangRunner {
     const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
     const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
     const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`];
+    if (analyzeFunction) {
+      // A function defined in a header gets path-sensitive analysis (and a graph) only
+      // with this. With -analyze-function it adds nothing else: only that function runs.
+      flags.push('-analyzer-opt-analyze-headers');
+    }
     if (trim) {
       flags.push('-trim-egraph');
     }

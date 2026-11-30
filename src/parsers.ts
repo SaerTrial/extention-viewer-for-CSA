@@ -520,6 +520,22 @@ export function parseAnalyzedFunctions(text: string): string[] {
 }
 
 /**
+ * Where each listed function's body is, as `-analyzer-display-progress` prints
+ * it (relative to the compile directory): the file itself, or a header it
+ * includes. clang lists the functions of user headers, not of system headers.
+ */
+export function analyzedFunctionFiles(text: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^ANALYZE \([^)]*\): (.+?) (.+) : [\d.]+ ms$/.exec(line.trim());
+    if (m && !(m[2] in files)) {
+      files[m[2]] = m[1];
+    }
+  }
+  return files;
+}
+
+/**
  * Time the analyzer spent exploring paths, in ms, from the output of a run with
  * `-analyzer-display-progress` on one function. clang 18 prints an "Analyzer
  * timers" table whose "Path exploration time" covers the function and everything

@@ -48,7 +48,7 @@ binary.
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
 | `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
-| `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`) |
+| `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
 | `src/toolchain.ts` | Checks what the configured clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
@@ -79,7 +79,7 @@ Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
    | CFG, live variables, live expressions, dominators, post-dominators, control dependencies | `-analyzer-checker=debug.DumpX -analyze-function=<fn>`, driver flag `--analyzer-no-default-checks` |
    | Call graph | `-analyzer-checker=debug.DumpCallGraph` (whole TU) |
    | Function list | `-analyzer-display-progress` |
-   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot [-trim-egraph] -analyze-function=<fn>` |
+   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot -analyzer-opt-analyze-headers [-trim-egraph] -analyze-function=<fn>` (with `-analyze-function`, analyze-headers only lets the one function be in a header) |
 
    The toolchain check runs alongside and is cached per clang path and mtime.
    Without a function (the TU view) only the call graph and the function list run.

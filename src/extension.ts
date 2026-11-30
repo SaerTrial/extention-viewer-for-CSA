@@ -21,7 +21,7 @@ import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps
 import { CtuIndex, buildCtuIndex, readCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
-import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
+import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
@@ -48,6 +48,7 @@ import {
   ctuImportErrors,
   groupReports,
   isCtuImportDiagnostic,
+  analyzedFunctionFiles,
   parseAnalyzedFunctions,
   egraphDumpProblem,
   parseCallGraphDump,
@@ -643,6 +644,9 @@ async function inspect(
         skip(r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra), { ...empty, dotPath: '' }),
       ]);
       const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+      // The body of the inspected function can be in a header this file includes.
+      const bodyFile = fn ? analyzedFunctionFiles(list.stderr + '\n' + list.stdout)[fn] : undefined;
+      const functionIn = bodyFile && path.resolve(list.cwd, bodyFile) !== path.resolve(file) ? path.resolve(list.cwd, bodyFile) : undefined;
       if (last?.uri.fsPath === file) {
         last.cwd = cg.cwd;
       }
@@ -675,6 +679,9 @@ async function inspect(
         // Without -analyze-function each tree repeats per body; keep the first of each title.
         .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
       const callGraph = parseCallGraphDump(dumpText(cg));
+      const cgFocus = fn?.replace(/\(.*$/, '');
+      const cgScope = callGraphScope(callGraph.nodes, callGraph.edges, functions, cgFocus);
+      const cgHidden = callGraph.nodes.filter((n) => !cgScope.has(n)).length;
 
       // CTU's importer reports what it can't import as errors located in the other file:
       // they are neither compile errors of this file nor reports.
@@ -745,6 +752,7 @@ async function inspect(
         file,
         fileName: path.basename(file),
         functionName: fn,
+        functionIn,
         cfg: cfgFn
           ? {
               signature: cfgFn.signature,
@@ -756,7 +764,10 @@ async function inspect(
         liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
         trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
         callGraph: {
-          dot: callGraphToDot(callGraph.nodes, callGraph.edges, fn?.replace(/\(.*$/, ''), functions),
+          // Without the inside of libraries; `dotAll` has everything, when that is more.
+          dot: callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions, cgScope),
+          dotAll: cgHidden ? callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions) : undefined,
+          hidden: cgHidden,
           nodes: callGraph.nodes,
           edges: callGraph.edges,
         },

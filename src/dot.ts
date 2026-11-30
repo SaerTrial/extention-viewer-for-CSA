@@ -171,11 +171,35 @@ export function pairsToDot(tree: TreePairs, fn?: CfgFunction): string {
 }
 
 /**
+ * The functions of a call graph that belong to the code under analysis: those
+ * with a body in the file or its own headers (`analyzable`), and what they call
+ * directly. The rest is the inside of libraries: what `std::vector<int>::vector`
+ * calls, and what is only reachable from the root. A C++ file that includes
+ * the standard library has hundreds of those.
+ */
+export function callGraphScope(nodes: string[], edges: CallGraphEdge[], analyzable: string[], focus?: string): Set<string> {
+  const bases = new Set(analyzable.map((f) => f.replace(/\(.*$/, '')));
+  const keep = new Set<string>(nodes.filter((n) => n === '< root >' || bases.has(n) || n === focus));
+  for (const e of edges) {
+    if (bases.has(e.caller) || (focus !== undefined && e.caller === focus)) {
+      keep.add(e.callee);
+    }
+  }
+  return keep;
+}
+
+/**
  * Call graph of a TU. `analyzable` are the analyzer's function names; call graph
  * nodes with no matching body in this TU (declared elsewhere) are drawn dashed.
+ * With `scope` (callGraphScope), only those functions and the calls between them.
  */
-export function callGraphToDot(nodes: string[], edges: CallGraphEdge[], focus?: string, analyzable?: string[]): string {
+export function callGraphToDot(nodes: string[], edges: CallGraphEdge[], focus?: string, analyzable?: string[], scope?: Set<string>): string {
   const bases = new Set((analyzable ?? []).map((f) => f.replace(/\(.*$/, '')));
+  if (scope) {
+    nodes = nodes.filter((n) => scope.has(n));
+    // The root points at every function: keep it for the ones with a body here.
+    edges = edges.filter((e) => scope.has(e.callee) && (e.caller === '< root >' ? bases.has(e.callee) : bases.has(e.caller) || e.caller === focus));
+  }
   const out: string[] = [];
   out.push('digraph CallGraph {');
   out.push(`  rankdir=LR; node [shape=box,style="rounded,filled",fillcolor="#eef3fb",${FONT}];`);

@@ -102,6 +102,18 @@ callees. Double-click it, or press *CFG*, *Exploded graph*, …, to open that
 function's views. *Go to source* jumps to its definition. Dashed nodes have no
 body in this TU. **← Back** returns to the previous function.
 
+The graph shows the functions of your code (the file and its own headers) and
+what they call directly. What library code calls inside itself is left out: a
+C++ file that includes the standard library has hundreds of such functions.
+*library internals (N functions)* draws them too, and so does picking one from
+a function's *Callees* list.
+
+A function defined in a header (an inline method, for example) is listed with
+the file's own functions and has every view. Its title says which header it is
+in, and its exploded graph run adds `-analyzer-opt-analyze-headers`: without it
+clang runs no path-sensitive analysis on a header's functions. Functions of
+system headers are not listed.
+
 ### CFG
 
 `debug.DumpCFG`, one table per block: elements, terminator (yellow), and with
