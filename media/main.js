@@ -276,6 +276,15 @@
         title: 'debug.Stats: ' + (st.budgetHit ? 'the analyzer stopped exploring some paths: ' + why.join('; ') + '. Unreachable counts then include blocks it never got to. Details in the Reports tab.' : 'every path was explored within budget.'),
       }, `${st.totalBlocks} blocks · ${st.unreachableBlocks} not reached · ${st.budgetHit ? why.join(', ') : 'within budget'}`));
     }
+    const tc = m.toolchain;
+    if (tc && tc.problems.length) {
+      const errors = tc.problems.filter((p) => p.level === 'error').length;
+      header.append(el('span', {
+        class: 'badge clickable ' + (errors ? 'bad' : 'warn'),
+        title: tc.problems.map((p) => '• ' + p.text).join('\n') + '\n\nClick for the toolchain check in the Options tab.',
+        onclick: () => { S.tab = 'options'; render(); },
+      }, 'clang: ' + toolchainCount(tc)));
+    }
     const back = btn('← Back', () => post({ type: 'back' }), '', 'Go back to the previous function');
     back.disabled = !m.canGoBack;
     header.append(
@@ -283,7 +292,7 @@
       btn('TU call graph', () => post({ type: 'tuView' }), '', 'Show this translation unit without a selected function'),
       btn('Pick function…', () => post({ type: 'pickFunction' })),
       btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json'),
-      btn('↻ Re-run', () => post({ type: 'refresh' }), 'primary'),
+      rerunButton(),
     );
     const counts = {
       reports: (m.reports || []).length,
@@ -295,7 +304,8 @@
     const nav = el('nav', { class: 'tabs' },
       TABS.map(([id, label]) =>
         el('button', { class: S.tab === id ? 'active' : '', onclick: () => { S.tab = id; render(); } },
-          label, counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null),
+          label, counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
+          id === 'options' ? el('span', { id: 'tab-options-dot', class: 'dot', title: 'Unsaved changes', style: optionsDirty() ? '' : 'display:none' }, '●') : null),
       ),
     );
     const main = el('main', {});
@@ -309,7 +319,11 @@
       const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
       main.append(fn(m));
     }
-    app.append(header, nav, main);
+    const alerts = (m.alerts || []).map((a) => el('div', { class: 'alert ' + a.level },
+      el('span', {}, a.text),
+      a.line ? [' ', link('Go to the error', () => reveal(a)), ' ·'] : null,
+      ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
+    app.append(header, ...alerts, nav, main);
   }
 
   function functionList(m) {
@@ -878,6 +892,56 @@
   }
 
   // ---------- Options ----------
+  // Edits in the Options tab live in S.optDraft until they are saved to
+  // .vscode/csa-inspector.json; only saved options reach clang.
+  const optLines = (s) => s.split(/\n/).map((x) => x.trim()).filter(Boolean);
+  function optSnapshot(set) {
+    const cfg = Object.entries(set.analyzerConfig || {})
+      .map(([k, v]) => [k, String(v).trim()]).filter(([, v]) => v !== '').sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const list = (a) => (a || []).map((x) => String(x).trim()).filter(Boolean);
+    return JSON.stringify([cfg, list(set.extraArgs), list(set.cc1Args), list(set.checkers)]);
+  }
+  function draftSet(d) {
+    return { analyzerConfig: d.analyzerConfig, extraArgs: optLines(d.extraArgs), cc1Args: optLines(d.cc1Args), checkers: optLines(d.checkers) };
+  }
+  function optionsDirty() {
+    const d = S.optDraft;
+    return !!d && optSnapshot(draftSet(d)) !== d.saved;
+  }
+  // New saved options arrived (save, re-run, CTU build, JSON edited by hand): drop
+  // a draft that is now saved or was clean, keep one with edits still unsaved.
+  function syncDraft(o) {
+    const d = S.optDraft;
+    if (!d) return;
+    if (d.key !== o.fileKey) { S.optDraft = null; return; }
+    const snap = optSnapshot(d.scope === 'defaults' ? o.defaults : o.file);
+    const cur = optSnapshot(draftSet(d));
+    if (cur === snap || cur === d.saved) S.optDraft = null;
+    else d.saved = snap;
+  }
+  function saveDraft(rerun) {
+    const d = S.optDraft;
+    if (d) post({ type: 'saveOptions', scope: d.scope, rerun, set: draftSet(d) });
+  }
+  function rerunButton() {
+    const b = btn('↻ Re-run', () => (optionsDirty() ? saveDraft(true) : post({ type: 'refresh' })), 'primary');
+    b.id = 'rerun';
+    return b;
+  }
+  // Called after every edit: updates the marks without re-rendering (keeps focus).
+  function refreshDirty() {
+    const dirty = optionsDirty();
+    const b = document.getElementById('rerun');
+    if (b) {
+      b.textContent = dirty ? '↻ Save options & re-run' : '↻ Re-run';
+      b.title = dirty ? 'The Options tab has unsaved changes: save them, then re-run' : 'Run the analyzer again with the saved options';
+    }
+    for (const id of ['tab-options-dot', 'opt-unsaved']) {
+      const n = document.getElementById(id);
+      if (n) n.style.display = dirty ? '' : 'none';
+    }
+  }
+
   function tabOptions(m) {
     const o = m.options;
     if (!S.optDraft || S.optDraft.scope !== S.optScope || S.optDraft.key !== o.fileKey) {
@@ -889,6 +953,7 @@
         extraArgs: (src.extraArgs || []).join('\n'),
         cc1Args: (src.cc1Args || []).join('\n'),
         checkers: (src.checkers || []).join('\n'),
+        saved: optSnapshot(src),
       };
     }
     const d = S.optDraft;
@@ -906,13 +971,13 @@
       const val = d.analyzerConfig[a.name] ?? '';
       const ph = inherited[a.name] !== undefined ? `project: ${inherited[a.name]}` : a.defaultValue !== undefined ? `default: ${a.defaultValue}` : '';
       if (a.type === 'bool') {
-        const sel = el('select', { onchange: (e) => { d.analyzerConfig[a.name] = e.target.value; } },
+        const sel = el('select', { onchange: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } },
           el('option', { value: '' }, ph ? `(${ph})` : '(default)'),
           el('option', { value: 'true', selected: val === 'true' || undefined }, 'true'),
           el('option', { value: 'false', selected: val === 'false' || undefined }, 'false'));
         return sel;
       }
-      return el('input', { type: 'text', value: val, placeholder: ph, oninput: (e) => { d.analyzerConfig[a.name] = e.target.value; } });
+      return el('input', { type: 'text', value: val, placeholder: ph, oninput: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } });
     };
     const row = (a) => el('tr', { class: 'opt-row' + (d.analyzerConfig[a.name] ? ' set' : '') },
       el('td', { class: 'mono' }, a.name, el('div', { class: 'opt-desc' }, `(${a.type}) ${a.description}`)),
@@ -931,25 +996,29 @@
     };
     fillAll();
     const filter = el('input', { type: 'text', placeholder: 'Filter all analyzer-config options…', value: S.optFilter, oninput: (e) => { S.optFilter = e.target.value; fillAll(); } });
-    const lines = (s) => s.split(/\n/).map((x) => x.trim()).filter(Boolean);
-    const save = (rerun) => post({
-      type: 'saveOptions', scope: S.optScope, rerun,
-      set: { analyzerConfig: d.analyzerConfig, extraArgs: lines(d.extraArgs), cc1Args: lines(d.cc1Args), checkers: lines(d.checkers) },
-    });
     const eff = o.effective;
     const effFlags = Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => `-analyzer-config ${k}=${v}`);
 
     return el('div', { class: 'pane' },
       el('div', { class: 'toolbar' },
         el('b', {}, 'Scope:'),
-        el('select', { onchange: (e) => { S.optScope = e.target.value; S.optDraft = null; render(); } },
+        el('select', { onchange: (e) => {
+          // Switching scope would drop the edits: keep them until saved or discarded.
+          if (optionsDirty()) { e.target.value = S.optScope; return; }
+          S.optScope = e.target.value; S.optDraft = null; render();
+        } },
           el('option', { value: 'file', selected: S.optScope === 'file' || undefined }, `This file (${o.fileKey || m.fileName})`),
           el('option', { value: 'defaults', selected: S.optScope === 'defaults' || undefined }, 'Project defaults')),
-        btn('Save & re-run', () => save(true), 'primary'),
-        btn('Save', () => save(false)),
+        btn('Save & re-run', () => saveDraft(true), 'primary'),
+        btn('Save', () => saveDraft(false)),
         btn('Edit JSON', () => post({ type: 'openOptionsJson' })),
       ),
+      el('div', { id: 'opt-unsaved', class: 'unsaved', style: optionsDirty() ? '' : 'display:none' },
+        el('span', {}, 'Unsaved changes. clang keeps using the saved options until you save them (Save or discard before switching scope).'),
+        btn('Save & re-run', () => saveDraft(true), 'primary'),
+        btn('Discard', () => { S.optDraft = null; render(); })),
       o.workspaceRoot ? null : el('p', { class: 'warn' }, 'Open a folder to save options (they are stored in .vscode/csa-inspector.json).'),
+      toolchainView(m.toolchain),
       el('p', { class: 'note' },
         'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found'),
         ' — this file ', o.fromCompileDb ? 'uses its compile command.' : el('span', { class: 'warn' }, 'is not in it; analyzed with no extra flags.')),
@@ -968,17 +1037,42 @@
         el('span', { class: 'note' }, 'Dumps an AST per TU and runs clang-extdef-mapping, then turns on naive CTU with ctu-dir in the project defaults.')),
       el('h3', {}, 'Checkers for the path-sensitive run'),
       el('p', { class: 'note' }, `One per line. Empty = csaInspector.pathSensitiveCheckers (${o.pathCheckers.join(', ')}).`),
-      el('textarea', { oninput: (e) => { d.checkers = e.target.value; } }, d.checkers),
+      el('textarea', { oninput: (e) => { d.checkers = e.target.value; refreshDirty(); } }, d.checkers),
       el('h3', {}, 'Extra driver flags'),
       el('p', { class: 'note' }, 'One per line, e.g. -DDEBUG or -std=c++20. Added after the compile_commands.json flags.'),
-      el('textarea', { oninput: (e) => { d.extraArgs = e.target.value; } }, d.extraArgs),
+      el('textarea', { oninput: (e) => { d.extraArgs = e.target.value; refreshDirty(); } }, d.extraArgs),
       el('h3', {}, 'Extra -cc1 flags'),
       el('p', { class: 'note' }, 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.'),
-      el('textarea', { oninput: (e) => { d.cc1Args = e.target.value; } }, d.cc1Args),
+      el('textarea', { oninput: (e) => { d.cc1Args = e.target.value; refreshDirty(); } }, d.cc1Args),
       el('h3', {}, `All analyzer-config options (${available.length}, from this clang)`),
       filter,
       el('table', {}, allBox),
     );
+  }
+
+  function toolchainCount(tc) {
+    const errors = tc.problems.filter((p) => p.level === 'error').length;
+    const n = errors || tc.problems.length;
+    return `${n} ${errors ? 'problem' : 'limitation'}${n === 1 ? '' : 's'}`;
+  }
+
+  // What the clang on this machine can do; it runs where the extension runs.
+  function toolchainView(tc) {
+    if (!tc) return null;
+    const mark = (ok, text) => el('tr', {}, el('td', { class: ok ? 'ok' : 'no' }, ok ? '✓' : '✗'), el('td', {}, text));
+    return el('details', { class: 'toolchain', open: tc.problems.length ? true : undefined },
+      el('summary', {}, el('b', {}, `Toolchain on ${tc.host}`), ' ',
+        tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'note' }, 'everything the views need')),
+      el('p', { class: 'note mono' }, tc.clangPath, tc.clangVersion ? ` — ${tc.clangVersion}` : ''),
+      tc.clangVersion ? el('table', {},
+        mark(tc.canAnalyze, 'Runs the analyzer'),
+        mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),
+        mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
+        mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
+        mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
+      tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
+      el('div', { class: 'toolbar' }, btn('Check again', () => post({ type: 'checkToolchain' })),
+        el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.')));
   }
 
   // ---------- Raw ----------
@@ -1005,6 +1099,8 @@
         S.debugResults = {};
         S.report = { idx: 0, step: -1 };
         S.egPathFor = null;
+      } else {
+        syncDraft(msg.model.options);
       }
       if (!prev || prev.file !== msg.model.file) S.configDump = null;
       S.checkerDraft = null;
@@ -1014,8 +1110,14 @@
     } else if (msg.type === 'options') {
       if (S.model) {
         S.model.options = msg.options;
-        S.optDraft = null;
+        syncDraft(msg.options);
         if (S.tab === 'options') render();
+        else refreshDirty();
+      }
+    } else if (msg.type === 'toolchain') {
+      if (S.model) {
+        S.model.toolchain = msg.toolchain;
+        render();
       }
     } else if (msg.type === 'tab') {
       S.tab = msg.tab;

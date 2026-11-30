@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { FileOptions } from './clangRunner';
 import type { DebugCheckerCoverage } from './debugCheckers';
 import type { AnalyzerConfigOption, OptionSet } from './options';
+import type { ToolchainReport } from './toolchain';
 import type {
   BugReport,
   CallGraphEdge,
@@ -47,6 +48,14 @@ export interface OptionsModel {
   pathCheckers: string[];
 }
 
+export interface Alert {
+  level: 'error' | 'warning';
+  text: string;
+  file?: string;
+  line?: number;
+  column?: number;
+}
+
 export interface InspectorModel {
   file: string;
   fileName: string;
@@ -71,6 +80,10 @@ export interface InspectorModel {
   };
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;
+  /** What the clang on this machine can do (see toolchain.ts). */
+  toolchain?: ToolchainReport;
+  /** Problems shown above every tab: clang can't run, or this file doesn't compile here. */
+  alerts?: Alert[];
   diagnostics: Diagnostic[];
   reports: BugReport[];
   stats: FunctionStats[];

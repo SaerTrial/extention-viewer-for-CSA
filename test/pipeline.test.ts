@@ -8,10 +8,12 @@ import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 import { ClangRunner, compileFlagsFor, filterCompileFlags, splitCommand } from '../src/clangRunner';
 import { buildCtuIndex } from '../src/ctu';
+import { checkToolchain, llvmMajor } from '../src/toolchain';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from '../src/dot';
 import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
 import {
   checkerActivity,
+  compileErrors,
   egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
@@ -335,5 +337,78 @@ describe('checker behavior', () => {
     const cfg = parseConfigDump(r.stdout + r.stderr);
     assert.equal(cfg['max-inlinable-size'], '7');
     assert.ok(Object.keys(cfg).some((k) => k.includes(':')), 'includes checker options');
+  });
+});
+
+describe('toolchain check', () => {
+  it('reads LLVM versions, but not Apple ones', () => {
+    assert.equal(llvmMajor('Ubuntu clang version 18.1.3 (1ubuntu1)'), 18);
+    assert.equal(llvmMajor('Homebrew clang version 19.1.7'), 19);
+    assert.equal(llvmMajor('clang version 19.1.7 (/home/runner/work/llvm-project/llvm-project/clang cd708029e0b2)'), 19);
+    assert.equal(llvmMajor('Ubuntu LLVM version 18.1.3'), 18);
+    assert.equal(llvmMajor('Apple clang version 17.0.0 (clang-1700.0.13.5)'), undefined);
+  });
+
+  it('finds what the configured clang can do', async () => {
+    const r = await checkToolchain(CLANG, EXTDEF);
+    assert.equal(r.canAnalyze, true, JSON.stringify(r.problems));
+    assert.equal(r.headers, true, JSON.stringify(r.problems));
+    assert.ok(r.debugCheckers >= 14);
+    assert.deepEqual(r.problems.filter((p) => p.level === 'error'), []);
+    // Without an exploded graph, a warning says why.
+    assert.equal(r.egraph, !r.problems.some((p) => /exploded graph/.test(p.text)));
+  });
+
+  it('reports a missing clang and a missing clang-extdef-mapping', async () => {
+    const r = await checkToolchain(path.join(work, 'no-such-clang'), EXTDEF);
+    assert.equal(r.canAnalyze, false);
+    assert.match(r.problems[0].text, /clang not found .*csaInspector\.clangPath/);
+    const r2 = await checkToolchain(CLANG, path.join(work, 'no-such-clang-extdef-mapping'));
+    assert.equal(r2.ctu, false);
+    assert.ok(r2.problems.some((p) => p.level === 'warning' && /CTU is unavailable/.test(p.text)));
+  });
+
+  it('spots a clang that cannot dump the exploded graph', async () => {
+    // Behaves like a release build of clang 14 or older.
+    const old = path.join(work, 'clang-no-egraph');
+    fs.writeFileSync(old, [
+      '#!/usr/bin/env bash',
+      'args=()',
+      'for a in "$@"; do',
+      '  if [[ "$a" == -analyzer-dump-egraph=* ]]; then unset \'args[${#args[@]}-1]\'; echo "Warning: dumping graph requires assertions" >&2; continue; fi',
+      '  args+=("$a")',
+      'done',
+      `exec "${CLANG}" "\${args[@]}"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const r = await checkToolchain(old, EXTDEF);
+    assert.equal(r.canAnalyze, true, JSON.stringify(r.problems));
+    assert.equal(r.egraph, false);
+    assert.ok(r.problems.some((p) => /clang 15 or newer/.test(p.text)));
+  });
+
+  it('spots a clang without its builtin headers', { skip: process.platform !== 'linux' && 'needs glibc, which ships no stddef.h' }, async () => {
+    // Like a clang binary copied out of its install tree.
+    const bare = path.join(work, 'clang-no-builtin-headers');
+    fs.writeFileSync(bare, `#!/bin/sh\nif [ "$1" = "-cc1" ]; then exec "${CLANG}" "$@"; fi\nexec "${CLANG}" -nobuiltininc "$@"\n`, { mode: 0o755 });
+    const r = await checkToolchain(bare, EXTDEF);
+    assert.equal(r.headers, false);
+    assert.ok(r.problems.some((p) => p.level === 'error' && /builtin headers/.test(p.text)), JSON.stringify(r.problems));
+  });
+
+  it('treats fatal errors as compile errors', () => {
+    const d = parseClangDiagnostics("src/a.c:3:10: fatal error: 'gen/config.h' file not found\nsrc/a.c:9:1: warning: unused [-Wunused]\n");
+    assert.equal(d[0].severity, 'fatal error');
+    assert.deepEqual(compileErrors(d).map((x) => x.line), [3]);
+  });
+
+  it('says when the compile command directory does not exist here', async () => {
+    const src = path.join(fixtures, 'sample.c');
+    const cc = path.join(work, 'cc-from-another-machine.json');
+    fs.writeFileSync(cc, JSON.stringify([{ directory: path.join(work, 'only-on-the-build-host'), file: src, arguments: ['cc', '-c', src] }]));
+    const r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: cc, workspaceRoots: [work], timeoutMs: 60_000 });
+    const res = await r.listFunctions(src);
+    assert.match(res.stderr, /does not exist on this machine/);
+    assert.doesNotMatch(res.stderr, /clangPath/);
   });
 });

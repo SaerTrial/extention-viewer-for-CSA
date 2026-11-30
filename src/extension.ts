@@ -12,6 +12,7 @@ import {
   readCompileCommands,
 } from './clangRunner';
 import { buildCtuIndex } from './ctu';
+import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import {
@@ -25,10 +26,11 @@ import {
   parseAnalyzerConfigHelp,
   saveOptions,
 } from './options';
-import { CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
+import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
 import {
   BugReport,
   checkerActivity,
+  compileErrors,
   groupReports,
   parseAnalyzedFunctions,
   egraphDumpProblem,
@@ -51,6 +53,7 @@ let output: vscode.OutputChannel;
 let last: { uri: vscode.Uri; fn?: string } | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
+let toolchainCache: { key: string; report: ToolchainReport } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
 
@@ -95,6 +98,69 @@ function readConfig(file?: string): RunnerConfig {
     workspaceRoots: [...(root ? [root] : []), ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)],
     timeoutMs: c.get<number>('timeoutSeconds', 120) * 1000,
   };
+}
+
+/** Path of `cmd` as the OS would run it, for change detection. */
+function resolveCommand(cmd: string): string | undefined {
+  if (cmd.includes('/') || cmd.includes('\\')) {
+    return fs.existsSync(cmd) ? cmd : undefined;
+  }
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    const p = path.join(dir, cmd);
+    if (dir && fs.existsSync(p)) {
+      return p;
+    }
+  }
+  return undefined;
+}
+
+function mtimeOf(cmd: string): number {
+  const p = resolveCommand(cmd);
+  try {
+    return p ? fs.statSync(p).mtimeMs : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Does the clang on this machine (the SSH host under Remote-SSH) meet what the
+ * views need? Cached until the settings or the binaries change.
+ */
+async function getToolchain(file?: string, force = false): Promise<ToolchainReport> {
+  const clang = readConfig(file).clangPath;
+  const extdef = settings().get<string>('extdefMappingPath') || 'clang-extdef-mapping';
+  const key = [clang, extdef, mtimeOf(clang), mtimeOf(extdef)].join('|');
+  if (!force && toolchainCache?.key === key) {
+    return toolchainCache.report;
+  }
+  const report = await checkToolchain(clang, extdef);
+  toolchainCache = { key, report };
+  output.appendLine('[toolchain] ' + toolchainSummary(report));
+  return report;
+}
+
+/** "CSA Inspector: Check Toolchain": re-check and say what is missing. */
+async function checkToolchainCmd() {
+  const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const r = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: checking clang' },
+    () => getToolchain(file, true),
+  );
+  InspectorPanel.current?.send({ type: 'toolchain', toolchain: r });
+  const errors = r.problems.filter((p) => p.level === 'error');
+  const details = 'Show details';
+  const pick = errors.length
+    ? await vscode.window.showErrorMessage(`CSA Inspector: ${errors[0].text}`, details)
+    : r.problems.length
+      ? await vscode.window.showWarningMessage(
+          `CSA Inspector: clang on ${r.host} works, with ${r.problems.length} limitation${r.problems.length === 1 ? '' : 's'}: ${r.problems[0].text}`,
+          details,
+        )
+      : await vscode.window.showInformationMessage(`CSA Inspector: clang on ${r.host} has everything the views need (${r.clangVersion}).`);
+  if (pick === details) {
+    output.show(true);
+  }
 }
 
 function getRunner(file?: string): ClangRunner {
@@ -183,6 +249,42 @@ export function matchAnalyzerName(symbol: string, candidates: string[]): string[
   });
 }
 
+/**
+ * Why clang can't analyze `file` on this machine, if it can't: clang itself is
+ * broken, the compile command's directory is missing here, or the file does not
+ * compile here. `list` is the -analyzer-display-progress run of the file.
+ */
+function fileAlerts(file: string, tc: ToolchainReport, list: RunResult): Alert[] {
+  const alerts: Alert[] = tc.problems.filter((p) => p.level === 'error').map((p) => ({ level: 'error', text: p.text }));
+  const { cwd: buildDir, fromCompileDb } = compileFlagsFor(readConfig(file), file);
+  if (fromCompileDb && !fs.existsSync(buildDir)) {
+    alerts.push({
+      level: 'error',
+      text:
+        `The directory of this file's compile command does not exist on ${tc.host}: ${buildDir}. ` +
+        'compile_commands.json was probably made on another machine: regenerate it here, or analyze over Remote-SSH where the project builds.',
+    });
+  } else if (tc.canAnalyze) {
+    const errs = compileErrors(parseClangDiagnostics(list.stderr));
+    if (errs.length) {
+      const e = errs[0];
+      alerts.push({
+        level: 'error',
+        text:
+          `${path.basename(file)} doesn't compile on ${tc.host}${fromCompileDb ? ' with its compile command' : ''}, so clang can't analyze it: ` +
+          `${path.basename(e.file)}:${e.line}: ${e.message}${errs.length > 1 ? ` (and ${errs.length - 1} more errors)` : ''}. ` +
+          (fromCompileDb
+            ? 'Analyze it on the machine where the project builds (Remote-SSH), or fix the flags in the Options tab.'
+            : "The file isn't in compile_commands.json, so clang got none of the project's include paths or defines: add it there, or add flags in the Options tab."),
+        file: path.resolve(list.cwd, e.file),
+        line: e.line,
+        column: e.column,
+      });
+    }
+  }
+  return alerts;
+}
+
 async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined, forcePick: boolean) {
   const file = uri.fsPath;
   const r = getRunner(file);
@@ -191,8 +293,14 @@ async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined
   if (!fns.length) {
     output.appendLine(list.args.join(' '));
     output.appendLine(list.stderr);
-    output.show(true);
-    vscode.window.showErrorMessage('CSA Inspector: the analyzer reported no functions for this file (see output).');
+    const why = fileAlerts(file, await getToolchain(file), list)[0];
+    vscode.window.showErrorMessage(`CSA Inspector: ${why ? why.text : 'the analyzer reported no functions for this file (see the CSA Inspector output).'}`);
+    if (why) {
+      // Open the panel on the TU, where the reason stays visible with a link to the error.
+      await inspect(uri, undefined, { pushHistory: false, tab: 'callgraph' });
+    } else {
+      output.show(true);
+    }
     return undefined;
   }
   if (!forcePick && ed) {
@@ -298,7 +406,8 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
       // Without a function we only build the TU-level views (call graph, function list).
       const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
       const skip = <T>(p: Promise<T>, fallback: T) => (fn ? p : Promise.resolve(fallback));
-      const [cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list, eg] = await Promise.all([
+      const [tc, cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list, eg] = await Promise.all([
+        getToolchain(file),
         skip(r.runDebugChecker(file, 'debug.DumpCFG', fn, fo), empty),
         skip(r.runDebugChecker(file, 'debug.DumpLiveVars', fn, fo), empty),
         skip(r.runDebugChecker(file, 'debug.DumpLiveExprs', fn, fo), empty),
@@ -310,6 +419,8 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         skip(r.runExplodedGraph(file, fn, trim, fo, pathCheckers.extra), { ...empty, dotPath: '' }),
       ]);
       const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+
+      const alerts = fileAlerts(file, tc, list);
 
       const runs: Record<string, RunResult> = fn
         ? {
@@ -381,6 +492,8 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         functions,
         canGoBack: history.length > 0,
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
+        toolchain: tc,
+        alerts,
         egraph: egraphModel,
         egraphUnavailable: fn && !egraphModel ? egraphDumpProblem(eg.stderr) : undefined,
         diagnostics: diags,
@@ -842,6 +955,9 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'configDump':
       await dumpEffectiveConfig();
       break;
+    case 'checkToolchain':
+      await checkToolchainCmd();
+      break;
     case 'setTrim':
       trimOverride = !!msg.value;
       if (last) {
@@ -898,6 +1014,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     vscode.commands.registerCommand('csaInspector.buildCtuIndex', buildCtu),
+    vscode.commands.registerCommand('csaInspector.checkToolchain', checkToolchainCmd),
     vscode.commands.registerCommand('csaInspector.showDebugCheckers', async () => {
       if (!last) {
         await inspectCmd(false)();
@@ -931,6 +1048,9 @@ export function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration('csaInspector.clangPath')) {
         configHelpCache = undefined;
         catalogCache = undefined;
+      }
+      if (e.affectsConfiguration('csaInspector.clangPath') || e.affectsConfiguration('csaInspector.extdefMappingPath')) {
+        toolchainCache = undefined;
       }
     }),
     { dispose: () => runner?.dispose() },

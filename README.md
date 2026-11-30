@@ -68,7 +68,8 @@ free, a bug that only CTU finds, taint, a loop that runs out of budget and
   there. Red nodes carry a bug report and grey nodes are sinks. Above
   `csaInspector.maxExplodedGraphNodes` nodes, only the searchable list is shown.
 * Every graph pans by dragging and zooms with the mouse wheel. Saving the file
-  re-runs the analysis.
+  re-runs the analysis. **↻ Re-run** also saves unsaved edits from the Options
+  tab first (it then reads *Save options & re-run*, and the tab shows a dot).
 
 ### Understanding what a checker does
 
@@ -153,6 +154,18 @@ remote host needs no Graphviz.
    to debug, for example your own `~/llvm-project/build/bin/clang`.
 
 ### Which clang
+
+The clang runs where the extension runs: on the SSH host in a Remote-SSH window,
+on your own machine in a local one. Each file must also compile there with its
+compile command, so analyze a project on the machine where it builds. When it
+can't, the panel says why above every tab: the file doesn't compile (with a link
+to the first error), its compile command's directory doesn't exist on this
+machine, or clang itself can't run.
+
+**CSA Inspector: Check Toolchain** (also at the top of the Options tab, and in a
+header badge when something is missing) checks that clang starts and analyzes,
+dumps the exploded graph, finds its builtin and C library headers, lists the
+`debug.*` checkers, and that `clang-extdef-mapping` runs and matches its version.
 
 * The exploded graph (and with it the checker timelines) needs clang 15 or newer,
   or any clang built with `LLVM_ENABLE_ASSERTIONS=ON`. Release builds of clang 14

@@ -68,6 +68,11 @@
         "command": "csaInspector.showDebugCheckers",
         "title": "Show Debug Checkers",
         "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.checkToolchain",
+        "title": "Check Toolchain (clang on this machine)",
+        "category": "CSA Inspector"
       }
     ],
     "menus": {

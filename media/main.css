@@ -132,3 +132,21 @@ ol.timeline li.state > .link:first-child { color: #b388ff; }
 .badge.cov-path { background: #2e7d3255; color: inherit; }
 .badge.cov-options { background: #b2770055; color: inherit; }
 .badge.cov-none { background: #8884; color: inherit; }
+.unsaved {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; padding: 6px 8px;
+  background: var(--vscode-inputValidation-warningBackground, #5c4a00);
+  border: 1px solid var(--vscode-inputValidation-warningBorder, #b89500);
+}
+.unsaved span { margin-right: auto; }
+nav.tabs .dot { color: var(--vscode-editorWarning-foreground, #cca700); margin-left: 4px; }
+.alert { padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.alert.error { background: var(--vscode-inputValidation-errorBackground, #5a1d1d); border-left: 3px solid var(--vscode-inputValidation-errorBorder, #be1100); }
+.alert.warning { background: var(--vscode-inputValidation-warningBackground, #5c4a00); border-left: 3px solid var(--vscode-inputValidation-warningBorder, #b89500); }
+.badge.warn { background: #b2770066; color: inherit; }
+.badge.clickable { cursor: pointer; }
+details.toolchain { border: 1px solid var(--border); padding: 6px 8px; margin: 0 0 10px; }
+details.toolchain summary { cursor: pointer; }
+details.toolchain table { width: auto; margin: 4px 0; }
+details.toolchain td.ok { color: #4caf50; }
+details.toolchain td.no { color: #ef5350; }
+details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }

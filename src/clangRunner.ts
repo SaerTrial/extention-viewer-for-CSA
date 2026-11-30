@@ -215,6 +215,18 @@ export class ClangRunner {
       this.tempFile(`out-${Math.random().toString(36).slice(2)}.plist`),
       file,
     ];
+    if (!fs.existsSync(cwd)) {
+      // Spawning in a missing directory fails with ENOENT too; don't blame clang for it.
+      return Promise.resolve({
+        args: [this.cfg.clangPath, ...args],
+        cwd,
+        stdout: '',
+        stderr:
+          `error: the directory of this file's compile command does not exist on this machine: ${cwd}. ` +
+          'compile_commands.json was probably made on another machine; regenerate it here, or analyze over Remote-SSH where the project builds.\n',
+        code: 1,
+      });
+    }
     return new Promise((resolve) => {
       execFile(
         this.cfg.clangPath,

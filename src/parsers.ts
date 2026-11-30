@@ -204,7 +204,7 @@ export interface Diagnostic {
 /** Parse clang's textual diagnostics (used for debug.ExprInspection etc.). */
 export function parseClangDiagnostics(text: string): Diagnostic[] {
   const out: Diagnostic[] = [];
-  const re = /^(.*?):(\d+):(\d+): (warning|error|note|remark): (.*?)(?: \[([\w.,-]+)\])?$/;
+  const re = /^(.*?):(\d+):(\d+): (warning|error|fatal error|note|remark): (.*?)(?: \[([\w.,-]+)\])?$/;
   for (const line of text.split(/\r?\n/)) {
     const m = re.exec(line);
     if (m) {
@@ -219,6 +219,11 @@ export function parseClangDiagnostics(text: string): Diagnostic[] {
     }
   }
   return out;
+}
+
+/** Compile errors: clang does not analyze a TU that has any. */
+export function compileErrors(diags: Diagnostic[]): Diagnostic[] {
+  return diags.filter((d) => d.severity === 'error' || d.severity === 'fatal error');
 }
 
 /** Parse `-analyzer-display-progress` lines into the analyzable function names. */
