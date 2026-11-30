@@ -19,7 +19,8 @@ takes as it is.
   --out FILE       where to write it (default: standard output)
   --map FROM=TO    replace the path prefix FROM with TO first, for a database
                    made on another machine or in a container (repeatable)
-  --rules FILE     more rules, after tools/compile-db/rules.json (repeatable)
+  --rules FILE     your own rules to delete, replace or add flags, applied
+                   before tools/compile-db/rules.json (repeatable)
   --check          then compile every entry with clang -fsyntax-only and list
                    what still fails (exit status 1 if anything does)
   -j N             parallel clang runs (default: number of CPUs)

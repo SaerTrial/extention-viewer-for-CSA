@@ -66,7 +66,8 @@ A gcc build's commands are gcc's: flags such as `-fconserve-stack`,
 `-mindirect-branch=thunk-extern` or `-fplugin=` make clang stop or load the wrong
 thing, and `-Werror` turns clang's own warnings into errors. The
 [transformer](../tools/compile-db/README.md) writes a copy your clang takes as it
-is: it applies the checked-in rules
+is: it applies your own rules (`--rules`, to delete, replace or add flags) and
+the checked-in ones
 ([tools/compile-db/rules.json](../tools/compile-db/rules.json)), asks
 `clang --analyze -###` about the rest, and for a cross gcc adds its target,
 sysroot and include directories. `--check` then compiles every entry.

@@ -20,7 +20,7 @@ import {
 } from '../src/clangRunner';
 import { mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/compileDb';
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
-import { applyFlagRules, compileRules, loadFlagRules } from '../src/flagRules';
+import { FlagRules, applyFlagRules, compileRules, loadFlagRules } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex } from '../src/ctu';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
@@ -1078,7 +1078,7 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     assert.deepEqual([r.fromCompileDb, r.flags, r.compiler], [true, ['-DCSA_FIXTURE=1'], 'gcc']);
   });
 
-  it('applies the checked-in flag rules, and project rules after them', () => {
+  it('applies the checked-in flag rules, and project rules before them', () => {
     const rules = loadFlagRules();
     assert.ok(rules.rules.length > 20, 'tools/compile-db/rules.json loads');
     const r = applyFlagRules(
@@ -1094,9 +1094,37 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     // a project's own file, and what is wrong with a bad one
     const dir = fs.mkdtempSync(path.join(work, 'rules-'));
     const mine = path.join(dir, 'mine.json');
-    fs.writeFileSync(mine, JSON.stringify({ rules: [{ regex: '^-mcpu=(cortex-a7)$', replace: ['-mcpu=$1', '-mfloat-abi=hard'], why: 'board' }] }));
-    assert.deepEqual(applyFlagRules(['-mcpu=cortex-a7'], 'gcc', loadFlagRules([mine])).flags, ['-mcpu=cortex-a7', '-mfloat-abi=hard']);
+    // the examples in tools/compile-db/README.md
+    fs.writeFileSync(
+      mine,
+      JSON.stringify({
+        rules: [
+          { flag: '-Xassembler', value: true },
+          { prefix: '-mtune=' },
+          { flag: '-march=native', replace: ['-march=x86-64-v3'] },
+          { prefix: '-mcpu=', replace: ['-mcpu=cortex-a9'] },
+          { prefix: '-I/builds/old/', replace: ['-I/home/me/src/$1'] },
+          { flag: '-include', value: true, replace: ['-include', 'csa/$1'] },
+          { regex: '^-std=gnu(89|90)$', replace: ['-std=gnu99'] },
+          { flag: '-DNDEBUG', replace: ['-DNDEBUG', '-DCSA_ANALYSIS=1'] },
+          { flag: '-Werror', replace: ['-Wall'], why: 'mine' },
+          { add: ['-DCSA=1'] },
+          { add: ['-include', 'csa.h'], compilers: 'gcc' },
+        ],
+      }),
+    );
+    const flags = ['-O2', '-Xassembler', '--noexecstack', '-mtune=generic', '-march=native', '-mcpu=cortex-a7', '-I/builds/old/lib/include', '-include', 'config.h', '-std=gnu89', '-DNDEBUG', '-Werror'];
+    const r2 = applyFlagRules(flags, 'gcc', loadFlagRules([mine]));
+    assert.deepEqual(r2.flags, ['-O2', '-march=x86-64-v3', '-mcpu=cortex-a9', '-I/home/me/src/lib/include', '-include', 'csa/config.h', '-std=gnu99', '-DNDEBUG', '-DCSA_ANALYSIS=1', '-Wall', '-DCSA=1', '-include', 'csa.h']);
+    assert.deepEqual(r2.dropped.slice(0, 2), ['-Xassembler --noexecstack', '-mtune=generic']);
+    assert.deepEqual(r2.changes.at(-3), { from: '-Werror', to: ['-Wall'], why: 'mine' }, 'a project rule wins over the checked-in one');
+    assert.deepEqual(r2.changes.at(-1), { from: '', to: ['-include', 'csa.h'], why: 'mine.json #11' });
+    // added once: a command transformed before gets nothing new; "compilers" holds for "add" too
+    const adds: FlagRules = { key: 'adds', rules: compileRules({ rules: [{ add: ['-DCSA=1'] }, { add: ['-include', 'csa.h'], compilers: 'gcc' }] }, 'adds.json') };
+    assert.deepEqual(applyFlagRules(['-O2', '-DCSA=1', '-include', 'csa.h'], 'gcc', adds).flags, ['-O2', '-DCSA=1', '-include', 'csa.h']);
+    assert.deepEqual(applyFlagRules(['-O2'], 'clang', adds).flags, ['-O2', '-DCSA=1']);
     assert.throws(() => compileRules({ rules: [{ flag: '-a', prefix: '-b' }] }, 'x.json'), /rule 1 needs exactly one/);
+    assert.throws(() => compileRules({ rules: [{ add: '-DX' }] }, 'x.json'), /rule 1: "add" must be a list/);
     assert.throws(() => compileRules({ rules: [{ regex: '(' }] }, 'x.json'), /rule 1: Invalid regular expression/);
     assert.throws(() => loadFlagRules([path.join(dir, 'missing.json')]), /can't read rules file/);
   });

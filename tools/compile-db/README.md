@@ -23,9 +23,79 @@ npm run compile`).
 | `--src NAME` | which commands to transform: `gcc` (default: gcc, g++, cc, c++ and cross gccs), `any`, or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are |
 | `--out FILE` | where to write (default: standard output; the report goes to standard error) |
 | `--map FROM=TO` | replace a path prefix first, for a database made in a container or on another machine (repeatable) |
-| `--rules FILE` | more rules, after `rules.json`: a project's own (repeatable) |
+| `--rules FILE` | your own rules to delete, replace or add flags (see below), before `rules.json` (repeatable) |
 | `--check` | then run `clang -fsyntax-only` on every entry and list what still fails (exit status 1 if anything does) |
 | `-j N` | parallel clang runs (default: CPUs) |
+
+## Deleting, replacing and adding flags
+
+Write the rules in a JSON file and pass it with `--rules`:
+
+```sh
+compiler_cmd_transformer.sh --src gcc --dst ~/llvm/bin/clang --rules my-rules.json \
+    compile_commands.json --out compile_commands.clang.json
+```
+
+```json
+{
+  "rules": [
+    { "prefix": "-mtune=", "why": "tuning doesn't matter to the analyzer" },
+    { "prefix": "-march=", "replace": ["-march=x86-64-v3"], "why": "the CPU the analysis assumes" },
+    { "add": ["-DCSA_ANALYSIS=1"] }
+  ]
+}
+```
+
+Each rule does one of these:
+
+| To | Rule | Turns | Into |
+| --- | --- | --- | --- |
+| delete a flag | `{ "flag": "-fconserve-stack" }` | `-fconserve-stack` | |
+| delete every flag that starts with something | `{ "prefix": "-mtune=" }` | `-mtune=generic` | |
+| delete a flag and its value | `{ "flag": "-Xassembler", "value": true }` | `-Xassembler --noexecstack` | |
+| replace a flag | `{ "flag": "-march=native", "replace": ["-march=x86-64-v3"] }` | `-march=native` | `-march=x86-64-v3` |
+| set the value after a prefix | `{ "prefix": "-mcpu=", "replace": ["-mcpu=cortex-a9"] }` | `-mcpu=cortex-a7` | `-mcpu=cortex-a9` |
+| keep the value after a prefix, change the prefix | `{ "prefix": "-I/builds/old/", "replace": ["-I/home/me/src/$1"] }` | `-I/builds/old/lib/include` | `-I/home/me/src/lib/include` |
+| change a flag's separate value | `{ "flag": "-include", "value": true, "replace": ["-include", "csa/$1"] }` | `-include config.h` | `-include csa/config.h` |
+| match with a regular expression | `{ "regex": "^-std=gnu(89\|90)$", "replace": ["-std=gnu99"] }` | `-std=gnu89` | `-std=gnu99` |
+| add a flag next to another | `{ "flag": "-DNDEBUG", "replace": ["-DNDEBUG", "-DCSA_ANALYSIS=1"] }` | `-DNDEBUG` | `-DNDEBUG -DCSA_ANALYSIS=1` |
+| add a flag to every command | `{ "add": ["-DCSA_ANALYSIS=1"] }` | | `… -DCSA_ANALYSIS=1` |
+
+How they apply:
+
+* A rule matches with exactly one of `flag` (the whole argument), `prefix` (its
+  start) or `regex` (a JavaScript regular expression; keep it anchored, `^…$`).
+  `add` matches nothing: its arguments go at the end of every command, once.
+* Without `replace` (or with `"replace": []`) the flag is deleted.
+* `$1` in `replace` is the flag's value: what follows the `prefix`, the next
+  argument with `"value": true`, or the regex's first group (`$2`… the next ones).
+* `"value": true`: the flag takes the next argument as its value, and the two
+  are deleted or replaced together.
+* `"compilers": "gcc"` applies the rule to gcc, g++, cc, c++ and cross gccs only.
+* `"why"` is shown in the report; without it, the file and rule number are.
+* Your files come first, in the order given, then `rules.json`. The first rule
+  that matches a flag applies, so yours win over the checked-in ones (for
+  example `{ "flag": "-Werror", "replace": ["-Wall"] }`). A flag a rule put
+  in isn't matched again.
+
+On `gcc -O2 -march=native -mtune=generic` and `gcc -O2 -march=haswell
+-mtune=generic -Werror`, the example above writes `clang -O2 -march=x86-64-v3
+-DCSA_ANALYSIS=1` for both, and the report lists each change (the last line is
+from `rules.json`):
+
+```
+Changed by the rules:
+  -mtune=generic (2): tuning doesn't matter to the analyzer
+  + -DCSA_ANALYSIS=1 (2): my-rules.json #3
+  -march=native → -march=x86-64-v3 (1): the CPU the analysis assumes
+  -march=haswell → -march=x86-64-v3 (1): the CPU the analysis assumes
+  -Werror (1): turns clang's own warnings into errors and stops the AST
+```
+
+After the rules, the `--dst` clang is asked about what is left (step 5 below);
+whatever it still rejects is left out and listed under "no rule yet". The
+extension itself applies only the checked-in `rules.json` at each run, so for
+your own rules, transform first and open the result.
 
 ## What it does to each entry
 
@@ -36,8 +106,7 @@ npm run compile`).
    Objective-C source.
 3. The compiler, launchers (`ccache`, `sccache`, `distcc`, `icecc`), other
    inputs, `-c`, `-o`, dependency-file and linker flags are taken out.
-4. The rules in `rules.json` (then `--rules` files) leave flags out or rewrite
-   them.
+4. The `--rules` files, then `rules.json`, delete, replace or add flags.
 5. `clang --analyze -### <flags> <file>` asks the driver about what is left (it
    checks the arguments and runs nothing, about 25 ms). Whatever it still
    rejects is left out, and the report lists it under "no rule yet".
@@ -57,26 +126,9 @@ is the transformer's only, since it runs the cross compiler.
 
 ## rules.json
 
-Flags with a known problem in clang, so that a transform doesn't depend on what
-one clang version happens to reject, and so that the reason is written down.
-Each rule matches with exactly one of:
-
-| Key | Matches |
-| --- | --- |
-| `flag` | the whole argument: `"-fconserve-stack"` |
-| `prefix` | its start: `"-mpreferred-stack-boundary="` |
-| `regex` | a JavaScript regular expression: `"^-Werror(=.*)?$"` |
-
-and may have:
-
-| Key | |
-| --- | --- |
-| `replace` | the arguments to put in its place, `$1`… from `regex`. Without it the flag is left out |
-| `value` | `true` when the flag takes the next argument as its value (`--param max-inline-insns=10`) |
-| `compilers` | `"gcc"`: only for gcc, g++, cc, c++ and cross gccs |
-| `why` | shown in reports |
-
-The first rule that matches an argument applies. What the rules cover now:
+The checked-in rules, in the same format: flags with a known problem in clang,
+so that a transform doesn't depend on what one clang version happens to reject,
+and so that the reason is written down. What they cover now:
 
 * flags that make the AST fail with any compiler: `-Werror`, `-Werror=…`,
   `-pedantic-errors` (clang's own warnings become errors), colored diagnostics
@@ -91,24 +143,10 @@ The first rule that matches an argument applies. What the rules cover now:
 * gcc-only warnings and `--param`: clang only warns about them, but the warnings
   end up in every run's output.
 
-### Adding a rule
+When the report lists a flag under "no rule yet" that every project would hit,
+or `--check` shows a file that still fails, add a rule here rather than in a
+project's file:
 
-When the report lists a flag under "no rule yet", or `--check` shows a file that
-still fails:
-
-1. Add the rule to `rules.json` with a `why`. Use `flag` or `prefix` when they
-   do; keep `regex` anchored (`^…$`).
+1. Add it to `rules.json` with a `why`. Use `flag` or `prefix` when they do.
 2. Add the flag to the `applies the checked-in flag rules` test in
    `test/pipeline.test.ts` and run `npm test`.
-
-For rules only one project needs (a board's `-mcpu`, an in-house plugin), keep a
-file next to the project and pass it with `--rules`:
-
-```json
-{
-  "rules": [
-    { "prefix": "-fstack-usage-db=", "why": "our patched gcc only" },
-    { "regex": "^-mcpu=(cortex-a7)$", "replace": ["-mcpu=$1", "-mfloat-abi=hard"], "why": "the board's float ABI, our gcc's default" }
-  ]
-}
-```

@@ -101,6 +101,8 @@ export function skipReason(args: string[], file: string): string | undefined {
 function run(cmd: string, args: string[], cwd: string, input?: string): Promise<{ out: string; ok: boolean }> {
   return new Promise((resolve) => {
     const p = execFile(cmd, args, { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 }, (e, so, se) => resolve({ out: String(so) + String(se), ok: !e }));
+    // a compiler that exits without reading its input closes the pipe: not an error here
+    p.stdin?.on('error', () => undefined);
     p.stdin?.end(input ?? '');
   });
 }
@@ -229,7 +231,7 @@ export async function transformCompileDb(entries: CompileEntry[], o: TransformOp
     // The target is settled above (from -dumpmachine); adaptCompileFlags adds none.
     const a = await adaptCompileFlags(o.clang, { flags: [...added, ...flags], cwd: dir, compiler }, file, [], { target: false, rules });
     for (const c of a.ruled) {
-      const k = `${c.from}${c.to.length ? ' → ' + c.to.join(' ') : ''}`;
+      const k = !c.from ? `+ ${c.to.join(' ')}` : `${c.from}${c.to.length ? ' → ' + c.to.join(' ') : ''}`;
       report.ruled.set(k, { count: (report.ruled.get(k)?.count ?? 0) + 1, why: c.why });
     }
     a.probed.forEach((f) => count(report.probed, f));

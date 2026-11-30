@@ -180,7 +180,7 @@ database itself.
 `tools/compile-db/compiler_cmd_transformer.sh` runs `out/src/cli/compilerCmdTransformer.js`.
 `transformCompileDb()` expands `@file` arguments, leaves out entries clang can't
 analyze (`skipReason()`), and for each command `--src` selects runs
-`adaptCompileFlags()` with the rules (plus `--rules` files) and without the
+`adaptCompileFlags()` with the `--rules` files, then the checked-in rules, and without the
 name-based target. Instead, for a cross compiler whose target differs from
 clang's (`clang -dumpmachine`), it runs that compiler for `-dumpmachine`,
 `-print-sysroot` and `-E -v -x c|c++ -`, and adds `--target=`, `--sysroot=` and an
