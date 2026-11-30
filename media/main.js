@@ -782,10 +782,7 @@
       const nav = (ids, title) => [el('h4', {}, title), el('div', { class: 'mono' }, ids.length ? ids.map((x) => [link(label(byId.get(x) || { points: [] }), () => select(x, true)), el('br')]) : '—')];
       add(side, 
         el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, 'report')] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
-        el('div', { class: 'actions' },
-          btn('Path from root', () => { S.egPathFor = id; markPath(id); }),
-          btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })),
-        ),
+        el('div', { class: 'actions' }, btn('Path from root', () => { S.egPathFor = id; markPath(id); })),
         notesSection('egraph', id),
         stackSection(n),
         nav(preds.get(id) || [], 'Predecessors'),
@@ -935,7 +932,7 @@
     } else if (eg.tooLarge) {
       graphArea = el('div', { class: 'pane' },
         el('p', { class: 'warn' }, `The exploded graph has ${eg.nodeCount} nodes, more than csaInspector.maxExplodedGraphNodes. Use the node list below, keep only paths to reports, or lower max-nodes.`),
-        el('div', { class: 'toolbar' }, lowerBudget, btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath }))));
+        el('div', { class: 'toolbar' }, lowerBudget));
     } else {
       view = graphView(eg.dot, {
         layoutKey: 'egraph',

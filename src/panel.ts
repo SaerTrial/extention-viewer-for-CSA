@@ -85,7 +85,6 @@ export interface InspectorModel {
   trees: { title: string; pairs: [number, number][]; dot: string }[];
   callGraph: { dot: string; nodes: string[]; edges: CallGraphEdge[] };
   egraph?: {
-    dotPath: string;
     nodeCount: number;
     tooLarge: boolean;
     /** csaInspector.maxExplodedGraphNodes: graphs with more nodes are not drawn. */

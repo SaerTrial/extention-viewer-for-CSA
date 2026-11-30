@@ -154,8 +154,7 @@ to the source location, and so does each program point's location in the side
 panel. *Path from root* highlights how the analyzer got there. Red nodes carry
 a bug report and grey nodes are sinks. *only paths to reports* re-runs with
 `-trim-egraph`. *Report nodes* lists the nodes with a bug report: choosing one
-selects it and highlights its path from the root. *Open raw .dot* opens the
-file clang wrote.
+selects it and highlights its path from the root.
 
 #### Inlined calls
 

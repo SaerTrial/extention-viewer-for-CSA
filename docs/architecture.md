@@ -243,8 +243,7 @@ dot, more than a JavaScript string holds. A dump over `EGRAPH_MAX_BYTES`
 (128 MB) is only counted, line by line (`countExplodedGraphFile()`, which
 *Compare values* uses too), and the model carries `unloadedBytes` instead of
 nodes; the webview offers *Re-run with max-nodes=N* through `setFileOption`.
-Only the dot file of the views on screen is kept in the temp dir: the previous
-one is deleted when a new inspection finishes.
+The dot file is deleted as soon as it is parsed or counted.
 
 ## Files the extension writes
 
@@ -254,7 +253,7 @@ one is deleted when a new inspection finishes.
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
-| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file on screen and throwaway plists, removed on deactivate |
+| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed) and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab |
 
 ## Messages
@@ -278,7 +277,7 @@ Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
-`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`,
+`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
 for this file and re-run), `addNote` (view, node, text), `editNote` (an empty
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,

@@ -75,8 +75,6 @@ let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
-/** The exploded graph dot file of the views on screen; the previous one is deleted. */
-let lastEgraphDot: string | undefined;
 /** Larger exploded graph dumps are counted, not loaded. */
 const EGRAPH_MAX_BYTES = 128 * 1024 * 1024;
 /** The last run of each file and function, to tell what a re-run changed. */
@@ -598,13 +596,12 @@ async function inspect(
         if (bytes > EGRAPH_MAX_BYTES) {
           // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
           const counts = await countExplodedGraphFile(eg.dotPath);
-          egraphModel = { dotPath: eg.dotPath, nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], ctuLoaded: [] };
+          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], ctuLoaded: [] };
         } else {
           g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
           const ctuLoaded = ctuLoadedSources(eg.stderr);
           const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
           egraphModel = {
-            dotPath: eg.dotPath,
             nodeCount: g.nodes.length,
             tooLarge: g.nodes.length > maxNodes,
             drawLimit: maxNodes,
@@ -619,11 +616,8 @@ async function inspect(
             ctuLoaded,
           };
         }
-        // Keep only the dot file of the views on screen (Open raw .dot); they can be large.
-        if (lastEgraphDot && lastEgraphDot !== eg.dotPath) {
-          fs.rmSync(lastEgraphDot, { force: true });
-        }
-        lastEgraphDot = eg.dotPath;
+        // Everything the views need is in the model now, and a dump can be large.
+        fs.rmSync(eg.dotPath, { force: true });
       }
 
       const diags = parseClangDiagnostics(eg.stderr);
@@ -1498,11 +1492,6 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'copyExprInspectionSnippet':
       await vscode.env.clipboard.writeText(EXPR_INSPECTION_SNIPPET);
       vscode.window.showInformationMessage('CSA Inspector: clang_analyzer_* declarations copied to the clipboard.');
-      break;
-    case 'openEGraphDot':
-      if (typeof msg.path === 'string' && fs.existsSync(msg.path)) {
-        await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: vscode.ViewColumn.One });
-      }
       break;
   }
 }
