@@ -357,6 +357,11 @@ describe('liveness IN/OUT', () => {
         assert.equal(facts.outFrom, 'clang');
         const bad = facts.blocks.filter((b) => b.mismatch).map((b) => `B${b.block} ${JSON.stringify(b.mismatch)}`);
         assert.deepEqual(bad, [], `${file} ${fn}`);
+        // IN = use ∪ (OUT − def) for every block and statement, as displayed.
+        for (const row of [...facts.blocks, ...facts.blocks.flatMap((b) => b.stmts)]) {
+          const expect = new Set([...row.use, ...row.out.filter((v) => !row.def.includes(v))]);
+          assert.deepEqual(new Set(row.in), expect, `${file} ${fn} ${JSON.stringify(row)}`);
+        }
         // Without clang's dump the same OUT comes out of a fixpoint over the CFG.
         const derived = deriveLiveness(cfg, undefined);
         assert.equal(derived.outFrom, 'derived');
@@ -369,7 +374,7 @@ describe('liveness IN/OUT', () => {
     assert.ok(functions >= 15, `checked ${functions} functions`);
   });
 
-  it('gives textbook use/def and per-statement facts', async () => {
+  it('gives gen/kill use/def and per-statement facts', async () => {
     const { fn, out } = await dumps('sample.c', 'compute');
     const facts = deriveLiveness(fn, out);
     const sets = (id: number) => {
@@ -382,7 +387,7 @@ describe('liveness IN/OUT', () => {
     assert.deepEqual(sets(7), { in: ['a'], use: ['a'], def: ['b'], out: ['b'] });
     assert.deepEqual(sets(6), { in: [], use: [], def: ['b'], out: ['b'] });
     assert.deepEqual(sets(5), { in: ['b'], use: ['b'], def: ['i'], out: ['b', 'i'] });
-    assert.deepEqual(sets(3), { in: ['b', 'i'], use: ['b', 'i'], def: [], out: ['b', 'i'] });
+    assert.deepEqual(sets(3), { in: ['b', 'i'], use: ['b', 'i'], def: ['b'], out: ['b', 'i'] }, '`b += i` reads and writes b');
     assert.deepEqual(sets(1), { in: ['b'], use: ['b'], def: [], out: [] });
     assert.deepEqual(facts.blocks.map((b) => b.block), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0], 'ENTRY first, EXIT last');
 

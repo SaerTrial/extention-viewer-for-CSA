@@ -34,9 +34,9 @@ export interface StmtFacts {
 
 export interface BlockFacts {
   block: number;
-  /** Used in the block before any write to them. */
+  /** Read in the block before any write to them. */
   use: string[];
-  /** Written in the block before any use. */
+  /** Written in the block. */
   def: string[];
   in: string[];
   out: string[];
@@ -301,7 +301,11 @@ interface Effect {
   def: string[];
 }
 
-/** Textbook use/def of a run of elements: uses before any def, defs before any use. */
+/**
+ * use/def of a run of elements in gen/kill form: use = variables read before any
+ * write in the run, def = every variable written. Then IN = use ∪ (OUT − def),
+ * and `sum += x` reads as use {sum, x}, def {sum}, as in Tai-e.
+ */
 function compose(effects: Effect[]): Effect {
   const use = new Set<string>();
   const def = new Set<string>();
@@ -309,9 +313,7 @@ function compose(effects: Effect[]): Effect {
     for (const v of e.use) {
       if (!def.has(v)) use.add(v);
     }
-    for (const v of e.def) {
-      if (!use.has(v)) def.add(v);
-    }
+    for (const v of e.def) def.add(v);
   }
   return { use: [...use], def: [...def] };
 }
