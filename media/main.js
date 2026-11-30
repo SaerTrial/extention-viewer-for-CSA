@@ -325,7 +325,7 @@
       a.action === 'buildCtu' ? [' ', link('Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
       a.action === 'options' ? [' ', link('Open Options', () => { S.tab = 'options'; render(); }), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
-    app.append(header, ...alerts, changesView(m), nav, main);
+    add(app, header, ...alerts, changesView(m), nav, main);
   }
 
   // After a re-run of the same function: which options changed and what that did.
