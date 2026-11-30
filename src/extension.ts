@@ -51,6 +51,9 @@ import {
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
 
 let runner: ClangRunner | undefined;
+let extensionContext: vscode.ExtensionContext | undefined;
+/** Panel sizes the webview reports (splitters, "graph only"), kept across windows. */
+const LAYOUT_KEY = 'csaInspector.layout';
 let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
 let last: { uri: vscode.Uri; fn?: string } | undefined;
@@ -622,6 +625,7 @@ async function inspect(
         pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
         catalog: await getCheckerCatalog(),
         options: await optionsModel(file),
+        layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
         raw: Object.entries(runs).map(([name, res]) => ({
           name,
           command: `cd ${res.cwd} && ${res.args.join(' ')}`,
@@ -1075,6 +1079,11 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'configDump':
       await dumpEffectiveConfig();
       break;
+    case 'saveLayout':
+      if (msg.layout && typeof msg.layout === 'object') {
+        await extensionContext?.globalState.update(LAYOUT_KEY, msg.layout);
+      }
+      break;
     case 'checkToolchain':
       await checkToolchainCmd();
       break;
@@ -1107,6 +1116,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  extensionContext = context;
   diagnostics = vscode.languages.createDiagnosticCollection('csa-inspector');
   output = vscode.window.createOutputChannel('CSA Inspector');
   context.subscriptions.push(diagnostics, output);

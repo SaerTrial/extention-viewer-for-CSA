@@ -99,6 +99,8 @@ export interface InspectorModel {
   pathCheckers: string[];
   catalog: CheckerCatalog;
   raw: { name: string; command: string; exitCode: number | null; output: string }[];
+  /** Panel sizes saved from the webview (splitters, "graph only"). */
+  layout?: Record<string, unknown>;
 }
 
 type Handler = (msg: { type: string; [k: string]: unknown }) => void;

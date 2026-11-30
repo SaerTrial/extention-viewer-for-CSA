@@ -10,7 +10,12 @@ import {
   summarizePoint,
 } from './parsers';
 
-const FONT = 'fontname="Menlo,Consolas,monospace",fontsize=10';
+// Graphviz in the webview (wasm) has no fonts: it sizes boxes from built-in metrics,
+// and only knows a few families. For "Menlo" or "monospace" it falls back to a
+// proportional font and the boxes come out ~30% too narrow for monospace text.
+// Courier's metrics are a fixed 0.6 em, like Menlo, Consolas and DejaVu Sans Mono,
+// which main.css draws the text in.
+const FONT = 'fontname="Courier",fontsize=10';
 
 /** Escape text for use inside an HTML-like Graphviz label. */
 function h(s: string): string {

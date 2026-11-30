@@ -30,6 +30,10 @@
     configDump: null,
     checkerDraft: null,
     checkerSearch: '',
+    // Panel sizes in px per tab ("egraph:side", "egraph:list"; 0 = hidden) and
+    // "<tab>:graphOnly". Saved by the extension, so they survive reloads.
+    layout: {},
+    layoutLoaded: false,
   };
 
   const TABS = [
@@ -146,14 +150,25 @@
         // Drop Graphviz's tooltips (<title>) visually but keep them for lookups.
         view.svg.removeAttribute('viewBox');
         wrap.append(view.svg);
-        wrap.append(
-          el('div', { class: 'graph-tools' },
-            btn('+', () => { view.scale *= 1.25; apply(); }, '', 'Zoom in'),
-            btn('−', () => { view.scale /= 1.25; apply(); }, '', 'Zoom out'),
-            btn('Fit', () => view.fit(true), '', 'Fit whole graph'),
-            btn('1:1', () => { view.scale = 1; apply(); }, '', 'Actual size'),
-          ),
+        const tools = el('div', { class: 'graph-tools' },
+          btn('+', () => { view.scale *= 1.25; apply(); }, '', 'Zoom in'),
+          btn('−', () => { view.scale /= 1.25; apply(); }, '', 'Zoom out'),
+          btn('Fit', () => view.fit(true), '', 'Fit whole graph'),
+          btn('1:1', () => { view.scale = 1; apply(); }, '', 'Actual size'),
         );
+        if (opts.layoutKey) {
+          // Hide the side panel (and the node list) to give the graph the whole tab.
+          const key = opts.layoutKey + ':graphOnly';
+          const only = btn('⤢', () => {
+            S.layout[key] = !S.layout[key];
+            const split = wrap.closest('.split');
+            if (split) split.classList.toggle('graph-only', !!S.layout[key]);
+            only.classList.toggle('on', !!S.layout[key]);
+            saveLayout();
+          }, S.layout[key] ? 'on' : '', 'Graph only: hide the side panel and lists (click again to show them)');
+          tools.append(only);
+        }
+        wrap.append(tools);
         requestAnimationFrame(() => {
           view.fit();
           if (opts.onReady) opts.onReady(view);
@@ -172,22 +187,19 @@
         wrap.append(el('pre', { class: 'warn' }, 'Could not render graph: ' + (e && e.message ? e.message : e)), el('pre', {}, dot.slice(0, 20000)));
       });
 
-    // Pan / zoom.
+    // Pan / zoom. The window listeners exist only while a drag is on.
     let drag = null;
-    wrap.addEventListener('mousedown', (ev) => {
-      if (ev.button !== 0 || ev.target.closest('.graph-tools')) return;
-      drag = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y, moved: false };
-      wrap.classList.add('dragging');
-    });
-    window.addEventListener('mousemove', (ev) => {
+    const onMove = (ev) => {
       if (!drag) return;
       const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
       view.x = drag.vx + dx;
       view.y = drag.vy + dy;
       apply();
-    });
-    window.addEventListener('mouseup', () => {
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
       if (drag && drag.moved) {
         // Swallow the click that ends a drag.
         const stop = (e) => { e.stopPropagation(); wrap.removeEventListener('click', stop, true); };
@@ -196,6 +208,13 @@
       }
       drag = null;
       wrap.classList.remove('dragging');
+    };
+    wrap.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0 || ev.target.closest('.graph-tools')) return;
+      drag = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y, moved: false };
+      wrap.classList.add('dragging');
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
     });
     wrap.addEventListener('wheel', (ev) => {
       ev.preventDefault();
@@ -231,6 +250,76 @@
   }
 
   const shortLoc = (loc) => (loc ? loc.replace(/^.*[\\/]/, '') : '');
+
+  // ---------- resizable panels ----------
+  function saveLayout() {
+    post({ type: 'saveLayout', layout: S.layout });
+  }
+  /**
+   * A drag handle in front of `target`: the pane right of it (dir 'x') or below
+   * it (dir 'y'). Dragging sets the pane's size, double-click hides or shows it.
+   * Sizes are kept in S.layout[key] (px; 0 = hidden).
+   */
+  function splitter(dir, key, target, fallback) {
+    const h = el('div', { class: 'splitter ' + dir, title: 'Drag to resize, double-click to hide or show' });
+    const prop = dir === 'x' ? 'width' : 'height';
+    const apply = () => {
+      const v = S.layout[key];
+      target.classList.toggle('collapsed', v === 0);
+      h.classList.toggle('collapsed', v === 0);
+      if (typeof v === 'number' && v > 0) {
+        target.style[prop] = v + 'px';
+        target.style[dir === 'x' ? 'maxWidth' : 'maxHeight'] = 'none';
+      }
+    };
+    h.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const start = dir === 'x' ? e.clientX : e.clientY;
+      const base = target.getBoundingClientRect()[prop];
+      if (base >= 40) S.layout[key + ':last'] = Math.round(base);
+      const box = h.parentElement.getBoundingClientRect()[prop];
+      document.body.classList.add('resizing', 'resizing-' + dir);
+      h.classList.add('active');
+      let moved = false;
+      const move = (ev) => {
+        const d = (dir === 'x' ? ev.clientX : ev.clientY) - start;
+        if (!moved && Math.abs(d) < 3) return;
+        moved = true;
+        const v = Math.max(0, Math.min(box - 120, Math.round(base - d)));
+        S.layout[key] = v < 40 ? 0 : v;
+        apply();
+      };
+      const up = () => {
+        window.removeEventListener('mousemove', move);
+        window.removeEventListener('mouseup', up);
+        document.body.classList.remove('resizing', 'resizing-' + dir);
+        h.classList.remove('active');
+        if (moved) saveLayout();
+      };
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', up);
+    });
+    h.addEventListener('dblclick', () => {
+      if (S.layout[key] === 0) {
+        S.layout[key] = S.layout[key + ':last'] || fallback;
+      } else {
+        const cur = target.getBoundingClientRect()[prop];
+        if (cur >= 40) S.layout[key + ':last'] = Math.round(cur);
+        S.layout[key] = 0;
+      }
+      apply();
+      saveLayout();
+    });
+    apply();
+    return h;
+  }
+  /** Content and a side panel with a drag handle between them; graph tabs can hide the side panel. */
+  function splitView(tab, left, side, isGraph) {
+    const split = el('div', { class: 'split' + (isGraph && S.layout[tab + ':graphOnly'] ? ' graph-only' : '') },
+      left, splitter('x', tab + ':side', side, 340), side);
+    return split;
+  }
 
   // ---------- JSON tree for program states ----------
   function jsonTree(v, key, open) {
@@ -390,6 +479,7 @@
       );
     };
     const view = graphView(m.callGraph.dot, {
+      layoutKey: 'callgraph',
       onClick: (id) => select(id.replace(/^cg-/, '')),
       onDblClick: (id) => {
         const name = id.replace(/^cg-/, '');
@@ -407,7 +497,7 @@
       showInfo(name);
     }
     showInfo(null);
-    return el('div', { class: 'split' }, view.wrap, side);
+    return splitView('callgraph', view.wrap, side, true);
   }
 
   // ---------- CFG ----------
@@ -466,6 +556,7 @@
       el('label', {}, el('input', { type: 'checkbox', checked: S.cfgLiveness || undefined, onchange: (e) => { S.cfgLiveness = e.target.checked; render(); } }), ' show liveness in blocks'),
     );
     const view = graphView(S.cfgLiveness ? m.cfg.dotWithLiveness : m.cfg.dot, {
+      layoutKey: 'cfg',
       onClick: (id) => select(Number(id.replace(/^cfg-B/, ''))),
       onReady: () => { if (S.selected.cfg !== undefined) select(S.selected.cfg, true); },
     });
@@ -476,7 +567,7 @@
       showInfo(n);
     }
     showInfo(S.selected.cfg);
-    return el('div', { class: 'split' }, el('div', { class: 'col' }, toolbar, view.wrap), side);
+    return splitView('cfg', el('div', { class: 'col' }, toolbar, view.wrap), side, true);
   }
 
   // ---------- Liveness ----------
@@ -574,6 +665,7 @@
     );
     const side = el('div', { class: 'side' });
     const view = graphView(t.dot, {
+      layoutKey: 'dominators',
       onClick: (id) => {
         const n = Number(id.replace(/^tree-B/, ''));
         highlight(view, id, false);
@@ -587,7 +679,7 @@
       },
     });
     add(side, el('p', { class: 'note' }, t.title), el('p', { class: 'note' }, 'Edges go from the (post-)dominator to the block it immediately (post-)dominates. Control dependency edges are dashed. Click a block for details.'));
-    return el('div', { class: 'split' }, el('div', { class: 'col' }, sub, view.wrap), side);
+    return splitView('dominators', el('div', { class: 'col' }, sub, view.wrap), side, true);
   }
 
   // ---------- Exploded graph ----------
@@ -707,7 +799,7 @@
     fillTable();
     const onlyFocus = el('label', { style: 'white-space:nowrap', title: 'List only the nodes where the focused checker acted or its state changed' },
       el('input', { type: 'checkbox', checked: S.egOnlyFocus || undefined, disabled: !actor || undefined, onchange: (e) => { S.egOnlyFocus = e.target.checked; fillTable(); } }), ' only focused');
-    const listBox = el('div', {}, el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;border-top:1px solid var(--border);flex-wrap:nowrap' }, filterInput, onlyFocus), el('div', { class: 'eg-list' }, table));
+    const listBox = el('div', { class: 'eg-listbox' }, el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;flex-wrap:nowrap' }, filterInput, onlyFocus), el('div', { class: 'eg-list' }, table));
     const reportNodes = eg.nodes.filter((n) => n.hasReport);
     const toolbar = el('div', { class: 'subtabs' },
       el('label', { title: 'Color the nodes where this checker made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
@@ -716,7 +808,7 @@
           eg.actors.map((a) => el('option', { value: a.name, selected: a.name === S.focusActor || undefined }, `${a.name} (${a.taggedNodes}● ${a.stateChanges}◆)`)))),
       el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
         el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
-      reportNodes.length ? el('span', { class: 'note' }, 'Report nodes: ', reportNodes.slice(0, 8).map((n) => [link(label(n), () => { S.egPathFor = n.id; select(n.id, true); markPath(n.id); }), ' '])) : null,
+      reportNodes.length ? el('span', { class: 'note eg-reports' }, 'Report nodes: ', reportNodes.slice(0, 8).map((n) => [link(label(n), () => { S.egPathFor = n.id; select(n.id, true); markPath(n.id); }), ' '])) : null,
     );
 
     let graphArea;
@@ -726,6 +818,7 @@
         btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })));
     } else {
       view = graphView(eg.dot, {
+        layoutKey: 'egraph',
         onClick: (id) => select(id.replace(/^eg-/, ''), false),
         onDblClick: (id) => select(id.replace(/^eg-/, ''), true),
         onReady: () => {
@@ -741,7 +834,8 @@
       graphArea = view.wrap;
     }
     showNode(S.selected.egraph);
-    return el('div', { class: 'split' }, el('div', { class: 'col' }, toolbar, graphArea, listBox), side);
+    const listHandle = splitter('y', 'egraph:list', listBox, Math.round(window.innerHeight * 0.3));
+    return splitView('egraph', el('div', { class: 'col' }, toolbar, graphArea, listHandle, listBox), side, !eg.tooLarge);
   }
 
   // ---------- shared helpers for checker views ----------
@@ -833,7 +927,7 @@
         m.printStates.map((ps, i) => el('div', { class: 'json-tree' }, el('div', { class: 'note' }, `call #${i + 1}`), jsonTree(ps, undefined, i === 0)))] : null,
     );
     showReport();
-    return el('div', { class: 'split' }, list, side);
+    return splitView('reports', list, side, false);
   }
 
   // ---------- Checkers ----------
@@ -902,7 +996,7 @@
         actors.map((a) => el('tr', { class: a.name === S.actorSel ? 'sel' : '', onclick: () => { S.actorSel = a.name; render(); } },
           el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
     );
-    return el('div', { class: 'split' }, left, timeline);
+    return splitView('checkers', left, timeline, false);
   }
 
   function diffView(before, after) {
@@ -949,7 +1043,7 @@
     const left = el('div', { class: 'pane narrow' },
       el('p', { class: 'note' }, `All debug checkers of your clang (${cat.filter((x) => x.inThisClang).length}), and how each one is shown here. ✓ = in the exploded-graph run for this file.`),
       table);
-    return el('div', { class: 'split' }, left, side);
+    return splitView('debug', left, side, false);
   }
 
   function debugResultView(d, res) {
@@ -1198,6 +1292,10 @@
       S.checkerDraft = null;
       S.model = msg.model;
       if (msg.model.initialTab) S.tab = msg.model.initialTab;
+      if (!S.layoutLoaded) {
+        S.layout = Object.assign({}, msg.model.layout || {}, S.layout);
+        S.layoutLoaded = true;
+      }
       render();
     } else if (msg.type === 'options') {
       if (S.model) {

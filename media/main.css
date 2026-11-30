@@ -41,8 +41,11 @@ main { flex: 1; min-height: 0; display: flex; }
 .graph-wrap { position: relative; flex: 1; min-width: 0; overflow: hidden; background: #fff; cursor: grab; }
 .graph-wrap.dragging { cursor: grabbing; }
 .graph-wrap svg { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+/* Boxes are sized with Courier's metrics (0.6 em, see dot.ts); draw in a monospace font of the same width. */
+.graph-wrap svg text { font-family: Menlo, Monaco, Consolas, "DejaVu Sans Mono", "Liberation Mono", "Courier New", monospace; }
 .graph-tools { position: absolute; right: 6px; top: 6px; display: flex; gap: 4px; z-index: 2; }
 .graph-tools button { background: #fffd; color: #333; border: 1px solid #ccc; }
+.graph-tools button.on { background: #1e6fd9; color: #fff; border-color: #1e6fd9; }
 .graph-wrap g.node { cursor: pointer; }
 .graph-wrap g.node.selected polygon, .graph-wrap g.node.selected path, .graph-wrap g.node.selected ellipse {
   stroke: var(--hl) !important; stroke-width: 3px;
@@ -52,9 +55,22 @@ main { flex: 1; min-height: 0; display: flex; }
 .graph-wrap g.edge.hl polygon { stroke: var(--hl); fill: var(--hl); }
 .graph-wrap g.node.onpath polygon { stroke: #d33 !important; stroke-width: 2.5px; }
 .side {
-  width: 340px; max-width: 45%; border-left: 1px solid var(--border);
+  width: 340px; max-width: 45%; flex: none;
   overflow: auto; padding: 8px 10px;
 }
+/* Drag handles between panes (splitter() in main.js). */
+.splitter { flex: none; background: var(--border); z-index: 3; }
+.splitter.x { width: 5px; cursor: col-resize; }
+.splitter.y { height: 5px; cursor: row-resize; }
+.splitter:hover, .splitter.active { background: var(--accent); }
+.splitter.collapsed { background: var(--accent); opacity: .6; }
+.side.collapsed { width: 0 !important; min-width: 0; padding: 0; overflow: hidden; }
+.eg-listbox.collapsed { height: 0 !important; min-height: 0; overflow: hidden; }
+.split.graph-only > .side, .split.graph-only > .splitter, .split.graph-only .eg-listbox, .split.graph-only .splitter.y { display: none; }
+body.resizing { user-select: none; }
+body.resizing-x { cursor: col-resize; }
+body.resizing-y { cursor: row-resize; }
+body.resizing .graph-wrap { pointer-events: none; }
 .side h3 { margin: 4px 0 8px; font-size: 1.05em; word-break: break-all; }
 .side h4 { margin: 12px 0 4px; font-size: .95em; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
 .side .actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
@@ -80,7 +96,10 @@ textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
 .opt-desc { color: var(--muted); font-size: 90%; }
 .badge { display: inline-block; padding: 0 5px; border-radius: 8px; font-size: 85%; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
 .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
-.subtabs { display: flex; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.subtabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.subtabs label { white-space: nowrap; }
+.subtabs select { max-width: 260px; }
+.subtabs .eg-reports { margin: 0; }
 .subtabs button.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 .col { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .json-tree { font-family: var(--vscode-editor-font-family); font-size: 12px; }
@@ -91,7 +110,8 @@ textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
 .json-tree .n { color: var(--vscode-debugTokenExpression-number, #b5cea8); }
 .json-tree .leaf { margin-left: 12px; }
 .loading { padding: 24px; }
-.eg-list { max-height: 35vh; overflow: auto; border-top: 1px solid var(--border); }
+.eg-listbox { display: flex; flex-direction: column; flex: none; height: 30vh; min-height: 0; }
+.eg-list { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--border); }
 .eg-list tr { cursor: pointer; }
 .eg-list tr.sel { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
 
@@ -99,8 +119,8 @@ textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
 .badge.good { background: #2e7d3255; color: inherit; }
 .badge.bad { background: #c6282866; color: inherit; }
 header .badge { padding: 2px 8px; }
-.side.wide { width: 50%; max-width: 60%; }
-.pane.narrow { flex: 0 0 42%; max-width: 50%; }
+.side.wide { width: 56%; max-width: none; }
+.pane.narrow { flex: 1 1 0; min-width: 0; }
 .graph-wrap g.node.focus polygon { stroke: #1e6fd9 !important; stroke-width: 3px; }
 .graph-wrap g.node.focus-state polygon { fill: #e6d6fb !important; }
 .graph-wrap g.node.focus.focus-state polygon { stroke: #7b3fd0 !important; }
@@ -173,3 +193,4 @@ details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }
 .lv-text { flex: 1; word-break: break-word; }
 .lv-use { color: #4caf50; white-space: nowrap; }
 .lv-def { color: #ef5350; white-space: nowrap; }
+.eg-list td:first-child { white-space: nowrap; }

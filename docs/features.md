@@ -32,6 +32,11 @@ Options tab says so.
 Every graph pans by dragging and zooms with the mouse wheel. Graph layout runs in
 the panel (Graphviz WebAssembly), not on the machine that runs clang.
 
+Drag the bar between a graph and its side panel, or above the exploded graph's
+node list, to resize them; double-click the bar to hide or show the panel. ⤢ in
+the graph's toolbar shows the graph alone. Sizes are kept per tab, across
+windows.
+
 ### Call graph
 
 `debug.DumpCallGraph` for the whole TU. Click a function to list its callers and

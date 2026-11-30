@@ -78,7 +78,10 @@ Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
 5. **Model.** `dot.ts` writes dot source, everything goes into one
    `InspectorModel` (`panel.ts`), and `InspectorPanel.setModel()` posts it.
 6. **Render.** The webview keeps the model, renders the active tab, and lays out
-   graphs lazily (only when their tab is shown).
+   graphs lazily (only when their tab is shown). `dot.ts` sets
+   `fontname="Courier"`: the wasm Graphviz has no fonts and sizes boxes from
+   built-in metrics, which it only has for a few families (Courier is a fixed
+   0.6 em), and `main.css` draws the text in a monospace font of that width.
 
 Every command line and its output is kept in the model's `raw` list (Raw tab) and
 printed to the *CSA Inspector* output channel.
@@ -116,6 +119,7 @@ It runs in the compile command's `directory`. Rules that keep the views honest:
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `<csaInspector.ctuDir>/ast/…`, `externalDefMap.txt` | *Build CTU Index* | CTU index |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | exploded graph dot files and throwaway plists, removed on deactivate |
+| VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab |
 
 ## Messages
 
@@ -135,7 +139,9 @@ Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
-`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`.
+`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`,
+`saveLayout` (panel sizes, kept in the extension's global state and sent back in
+every model as `layout`).
 
 `InspectorPanel` queues messages until the webview posts `ready`, and the panel
 is created with `retainContextWhenHidden`, so switching editor tabs keeps the
