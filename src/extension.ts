@@ -209,6 +209,10 @@ function dumpText(r: RunResult): string {
     .filter(
       (l) =>
         !/^\S.*:\d+:\d+: (warning|error|note|remark): /.test(l) &&
+        // A diagnostic's include stack, source excerpt ("  22 |   return buf[0];") and caret line.
+        !/^In file included from |^\s+from \S.*:\d+:$/.test(l) &&
+        !/^\s*\d+ \| /.test(l) &&
+        !/^\s*\|\s*[\^~]/.test(l) &&
         !/^\d+ (warnings?|errors?)( and \d+ \w+)? generated\.$/.test(l) &&
         !/^CTU loaded AST file/.test(l) &&
         !/^(Every top-level function was skipped\.|Pass the -analyzer-display-progress)/.test(l),

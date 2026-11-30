@@ -26,6 +26,44 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
 
+/** Longest liveness line in a CFG block, so a long list can't stretch the whole graph. */
+const BLOCK_WIDTH = 72;
+/** Statements are the block's content: clip only pathological ones (huge literals, macro expansions). */
+const STMT_WIDTH = 160;
+
+function clip(s: string, width = BLOCK_WIDTH): string {
+  return s.length > width ? s.slice(0, width - 1) + '…' : s;
+}
+
+/**
+ * "label: a, b, c" as left-aligned lines of at most BLOCK_WIDTH characters, at most
+ * `maxLines` of them; the rest is counted ("+3 more"). The side panel has the full list.
+ */
+export function wrappedList(label: string, items: string[], maxLines = 3): string {
+  const lines: string[] = [];
+  let line = label;
+  let used = 0;
+  for (const raw of items) {
+    const item = clip(raw, 40);
+    const fresh = line === label;
+    if (!fresh && line.length + 2 + item.length > BLOCK_WIDTH) {
+      if (lines.length + 1 === maxLines) {
+        break;
+      }
+      lines.push(line + ',');
+      line = item;
+    } else {
+      line += (fresh ? ' ' : ', ') + item;
+    }
+    used++;
+  }
+  if (used < items.length) {
+    line += ` +${items.length - used} more`;
+  }
+  lines.push(line);
+  return lines.map((l) => h(l) + '<BR ALIGN="LEFT"/>').join('');
+}
+
 export interface CfgOverlay {
   liveVars?: LivenessEntry[];
   liveExprs?: LivenessEntry[];
@@ -51,18 +89,18 @@ export function cfgToDot(fn: CfgFunction, overlay: CfgOverlay = {}): string {
     const rows: string[] = [];
     rows.push(`<TR><TD BGCOLOR="${color}"><B>${h(b.label)}</B></TD></TR>`);
     for (const s of b.stmts) {
-      rows.push(`<TR><TD ALIGN="LEFT">${h(s)}</TD></TR>`);
+      rows.push(`<TR><TD ALIGN="LEFT">${h(clip(s, STMT_WIDTH))}</TD></TR>`);
     }
     if (b.terminator) {
-      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#fff3c4">T: ${h(b.terminator)}</TD></TR>`);
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#fff3c4">T: ${h(clip(b.terminator, STMT_WIDTH))}</TD></TR>`);
     }
     const lv = live.get(b.id);
     if (lv && lv.length) {
-      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>live vars: ${h(lv.join(', '))}</I></TD></TR>`);
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>${wrappedList('live vars:', lv)}</I></TD></TR>`);
     }
     const le = liveE.get(b.id);
     if (le && le.length) {
-      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#f0e8f8"><I>live exprs: ${h(le.join(' ; '))}</I></TD></TR>`);
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#f0e8f8"><I>${wrappedList('live exprs:', le)}</I></TD></TR>`);
     }
     out.push(
       `  B${b.id} [id="cfg-B${b.id}",label=<<TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="3">${rows.join('')}</TABLE>>];`,

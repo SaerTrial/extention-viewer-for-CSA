@@ -122,23 +122,154 @@ export function parseCallGraphDump(text: string): { nodes: string[]; edges: Call
   return { nodes: [...nodes], edges };
 }
 
+export interface LivenessItem {
+  /** Variable name, or an expression as short source-like text. */
+  name: string;
+  /** Where the variable is declared. */
+  loc?: string;
+  /** The AST dump of a live expression. */
+  dump?: string;
+}
+
 export interface LivenessEntry {
   block: number;
-  items: { name: string; loc?: string }[];
+  items: LivenessItem[];
+}
+
+interface AstNode {
+  kind: string;
+  rest: string;
+  kids: AstNode[];
+}
+
+/** Read an AST dump (`Kind 0xADDR ...` lines with `|-` / `` `- `` children) into a tree. */
+function parseAstDump(lines: string[]): AstNode | undefined {
+  let root: AstNode | undefined;
+  const stack: { depth: number; node: AstNode }[] = [];
+  for (const line of lines) {
+    const m = /^([ |`-]*)([A-Z<][\w<>]*)(?: 0x[0-9a-fA-F]+)?(.*)$/.exec(line);
+    if (!m) {
+      continue;
+    }
+    const depth = m[1].length / 2;
+    const node: AstNode = { kind: m[2], rest: m[3], kids: [] };
+    while (stack.length && stack[stack.length - 1].depth >= depth) {
+      stack.pop();
+    }
+    if (stack.length) {
+      stack[stack.length - 1].node.kids.push(node);
+    } else if (!root) {
+      root = node;
+    }
+    stack.push({ depth, node });
+  }
+  return root;
+}
+
+/** Quoted strings of an AST dump line after its type ("'int'", "'size_t':'unsigned long'"). */
+function afterType(rest: string): string[] {
+  const body = rest.replace(/^ '[^']*'(?::'[^']*')?/, '');
+  return [...body.matchAll(/'([^']*)'/g)].map((x) => x[1]);
+}
+
+/** Short source-like text for an expression from its AST dump, e.g. "a && g(b)". */
+function exprSource(n: AstNode | undefined): string {
+  if (!n) {
+    return '?';
+  }
+  const k = n.kids.map(exprSource);
+  switch (n.kind) {
+    case 'DeclRefExpr': {
+      const m = / \w+ 0x[0-9a-fA-F]+ '([^']+)'/.exec(n.rest);
+      return m ? m[1] : 'DeclRefExpr';
+    }
+    case 'IntegerLiteral':
+    case 'FloatingLiteral':
+    case 'CharacterLiteral':
+    case 'CXXBoolLiteralExpr':
+    case 'FixedPointLiteral':
+      return n.rest.trim().split(/\s+/).pop() ?? n.kind;
+    case 'StringLiteral':
+      return /("(?:[^"\\]|\\.)*")\s*$/.exec(n.rest)?.[1] ?? 'StringLiteral';
+    case 'CXXNullPtrLiteralExpr':
+      return 'nullptr';
+    case 'CXXThisExpr':
+      return 'this';
+    case 'GNUNullExpr':
+      return 'NULL';
+    case 'ParenExpr':
+      return `(${k[0] ?? ''})`;
+    case 'CStyleCastExpr':
+    case 'CXXStaticCastExpr':
+    case 'CXXFunctionalCastExpr': {
+      const ty = /^ '([^']*)'/.exec(n.rest)?.[1] ?? '';
+      return `(${ty})${k[0] ?? ''}`;
+    }
+    case 'BinaryOperator':
+    case 'CompoundAssignOperator':
+      return `${k[0] ?? '?'} ${afterType(n.rest)[0] ?? '?'} ${k[1] ?? '?'}`;
+    case 'UnaryOperator': {
+      const m = /(prefix|postfix) '([^']+)'/.exec(n.rest);
+      return m ? (m[1] === 'prefix' ? m[2] + (k[0] ?? '') : (k[0] ?? '') + m[2]) : k[0] ?? '?';
+    }
+    case 'ConditionalOperator':
+      return `${k[0] ?? '?'} ? ${k[1] ?? '?'} : ${k[2] ?? '?'}`;
+    case 'ArraySubscriptExpr':
+      return `${k[0] ?? '?'}[${k[1] ?? '?'}]`;
+    case 'MemberExpr': {
+      const m = / (\.|->)([~\w]+) 0x/.exec(n.rest);
+      return m ? `${k[0] ?? ''}${m[1]}${m[2]}` : k[0] ?? 'MemberExpr';
+    }
+    case 'CallExpr':
+    case 'CXXMemberCallExpr':
+    case 'CXXOperatorCallExpr':
+      return `${k[0] ?? '?'}(${k.slice(1).join(', ')})`;
+    case 'UnaryExprOrTypeTraitExpr': {
+      const m = / (sizeof|alignof|_Alignof|__alignof|vec_step) (?:'([^']*)')?/.exec(n.rest);
+      return m ? `${m[1]}(${m[2] ?? k[0] ?? ''})` : n.kind;
+    }
+    case 'ImplicitCastExpr':
+    case 'ConstantExpr':
+    case 'ExprWithCleanups':
+    case 'MaterializeTemporaryExpr':
+    case 'CXXBindTemporaryExpr':
+    case 'FullExpr':
+    case 'OpaqueValueExpr':
+      return k[0] ?? n.kind;
+    default:
+      return n.kind;
+  }
 }
 
 /**
  * Parse `debug.DumpLiveVars` / `debug.DumpLiveExprs` output. Returns one list
  * per function, because the checker prints one section per analyzed body and
- * restarts block numbering each time.
+ * restarts block numbering each time. Only real entries count: ` name <loc>`
+ * lines for variables, AST dumps for expressions. Anything else in the stream
+ * (warnings and their source excerpts, clang's "skipped" notes) is ignored.
  */
 export function parseLivenessDump(text: string): LivenessEntry[][] {
   const out: LivenessEntry[][] = [];
   let cur: LivenessEntry[] | undefined;
   let entry: LivenessEntry | undefined;
+  let kind = '';
+  let expr: string[] | undefined;
+  const flush = () => {
+    if (entry && expr) {
+      let name: string;
+      try {
+        name = exprSource(parseAstDump(expr));
+      } catch {
+        name = expr[0].split(' ')[0];
+      }
+      entry.items.push({ name, dump: expr.join('\n') });
+    }
+    expr = undefined;
+  };
   for (const line of text.split(/\r?\n/)) {
-    const hdr = /^\[ B(\d+) \(live (?:variables|expressions) at block exit\) \]/.exec(line);
+    const hdr = /^\[ B(\d+) \(live (variables|expressions) at block exit\) \]/.exec(line);
     if (hdr) {
+      flush();
       const block = Number(hdr[1]);
       // Block numbering is descending-sorted per function starting at B0;
       // a B0 header (or a smaller id than the last one) starts a new function.
@@ -147,19 +278,28 @@ export function parseLivenessDump(text: string): LivenessEntry[][] {
         out.push(cur);
       }
       entry = { block, items: [] };
+      kind = hdr[2];
       cur.push(entry);
       continue;
     }
-    if (!entry || !line.trim()) {
+    if (!entry) {
       continue;
     }
-    const v = /^\s*(.+?) <(.+)>\s*$/.exec(line);
-    if (v) {
-      entry.items.push({ name: v[1], loc: v[2] });
+    if (kind === 'variables') {
+      const v = /^ (\S.*?) <(.+)>$/.exec(line);
+      if (v) {
+        entry.items.push({ name: v[1], loc: v[2] });
+      }
+    } else if (/^[A-Z]\w* 0x[0-9a-fA-F]+\b/.test(line)) {
+      flush();
+      expr = [line];
+    } else if (expr && /^[ |]*[|`]-/.test(line)) {
+      expr.push(line);
     } else {
-      entry.items.push({ name: line.trim() });
+      flush();
     }
   }
+  flush();
   return out;
 }
 

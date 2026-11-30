@@ -195,7 +195,7 @@ export class ClangRunner {
   run(
     file: string,
     cc1Flags: string[],
-    opts: { analyzeFunction?: string; fileOptions?: FileOptions } = {},
+    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean } = {},
   ): Promise<RunResult> {
     const { flags, cwd } = compileFlagsFor(this.cfg, file);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
@@ -212,6 +212,8 @@ export class ClangRunner {
     }
     const args = [
       '--analyze',
+      // Without this the driver adds clang's default checkers to every run.
+      ...(opts.onlyTheseCheckers ? ['--analyzer-no-default-checks'] : []),
       ...flags,
       ...this.cfg.extraArgs,
       ...fo.extraArgs,
@@ -251,9 +253,13 @@ export class ClangRunner {
     });
   }
 
-  /** Run a single debug checker dump. */
+  /**
+   * Run a single debug checker dump, and nothing else: with the default checkers
+   * the run would also explore paths (importing CTU functions) and print their
+   * warnings into the dump.
+   */
   runDebugChecker(file: string, checker: string, analyzeFunction?: string, fileOptions?: FileOptions): Promise<RunResult> {
-    return this.run(file, [`-analyzer-checker=${checker}`], { analyzeFunction, fileOptions });
+    return this.run(file, [`-analyzer-checker=${checker}`], { analyzeFunction, fileOptions, onlyTheseCheckers: true });
   }
 
   /** List the functions the analyzer would analyze in this TU. */

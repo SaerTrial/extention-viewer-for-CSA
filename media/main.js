@@ -451,7 +451,7 @@
         b.terminator ? [el('h4', {}, 'Terminator'), el('pre', {}, b.terminator)] : null,
         el('h4', {}, `Elements (${b.stmts.length})`), el('pre', {}, b.stmts.join('\n') || '—'),
         el('h4', {}, 'Live variables at exit'), el('div', { class: 'mono' }, info.liveVars.length ? info.liveVars.map((v) => el('div', {}, v.name, v.loc ? el('span', { class: 'note', title: v.loc }, ' ' + shortLoc(v.loc)) : null)) : '—'),
-        el('h4', {}, 'Live expressions at exit'), el('pre', {}, info.liveExprs.map((v) => v.name).join('\n') || '—'),
+        el('h4', {}, 'Live expressions at exit'), el('div', { class: 'mono' }, info.liveExprs.length ? info.liveExprs.map((v) => el('div', { title: v.dump }, v.name)) : '—'),
         el('h4', {}, 'Immediate dominator'), el('div', { class: 'mono' }, info.idom === null ? '—' : info.idom === id ? '(root)' : blockLink(info.idom)),
         el('h4', {}, 'Immediate post-dominator'), el('div', { class: 'mono' }, info.ipdom === null ? '—' : info.ipdom === id ? '(root)' : blockLink(info.ipdom)),
         el('h4', {}, 'Control dependent on'), el('div', { class: 'mono' }, info.controlDeps.length ? info.controlDeps.map((d) => [blockLink(d), ' ']) : '—'),
@@ -479,7 +479,7 @@
     const rows = (list) => list.map((e) =>
       el('tr', {},
         el('td', { class: 'mono' }, link('B' + e.block, () => { S.selected.cfg = e.block; S.tab = 'cfg'; render(); })),
-        el('td', { class: 'mono' }, e.items.length ? e.items.map((i) => el('div', {}, i.name, i.loc ? el('span', { class: 'note', title: i.loc }, '  ' + shortLoc(i.loc)) : null)) : '—'),
+        el('td', { class: 'mono' }, e.items.length ? e.items.map((i) => el('div', { title: i.dump }, i.name, i.loc ? el('span', { class: 'note', title: i.loc }, '  ' + shortLoc(i.loc)) : null)) : '—'),
       ));
     return el('div', { class: 'pane' },
       el('h3', {}, 'Live variables at block exit (debug.DumpLiveVars)'),
@@ -798,7 +798,7 @@
       const reps = reportsOf(actor.name);
       add(timeline,
         el('h3', { class: 'mono' }, actor.name),
-        el('p', { class: 'note' }, `${actor.taggedNodes} transitions tagged by it (●), ${actor.stateChanges} changes of its own state (◆), ${reps.length} reports. Events are in exploration order; click one to open it in the exploded graph.`),
+        el('p', { class: 'note' }, `${actor.taggedNodes} ● · ${actor.stateChanges} ◆ · ${reps.length} report${reps.length === 1 ? '' : 's'}`),
         el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
         reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
         el('h4', {}, `Timeline (${actor.events.length})`),
@@ -811,19 +811,18 @@
         actor.events.length > 400 ? el('p', { class: 'note' }, `${actor.events.length - 400} more events not shown.`) : null,
       );
     } else {
-      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph. Add checkers on the left and re-run.' : (m.egraphUnavailable || 'No exploded graph for this function.')));
+      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph.' : (m.egraphUnavailable || 'No exploded graph for this function.')));
     }
 
     const left = el('div', { class: 'pane narrow' },
       el('h3', {}, 'Checkers in the path-sensitive run'),
-      el('p', { class: 'note' }, 'These run together with the exploded graph dump for this file. The list is saved per file in .vscode/csa-inspector.json.'),
       chips,
       search, results,
       el('div', { class: 'toolbar', style: 'margin-top:6px' },
         btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: S.checkerDraft.filter((c) => c !== 'debug.Stats'), tab: 'checkers' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
         btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Use csaInspector.pathSensitiveCheckers again')),
       el('h3', {}, 'What each checker did'),
-      el('p', { class: 'note' }, 'Checkers seen in this exploded graph: as the tag of a transition, or as the owner of state in program_state.checker_messages. Modeling checkers often hold the state for the checker that reports (e.g. unix.Malloc reports, unix.DynamicMemoryModeling keeps the state).'),
+      el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages'),
       actors.length ? el('table', {},
         el('tr', {}, el('th', {}, 'Checker'), el('th', {}, '●'), el('th', {}, '◆'), el('th', {}, 'Reports')),
         actors.map((a) => el('tr', { class: a.name === S.actorSel ? 'sel' : '', onclick: () => { S.actorSel = a.name; render(); } },

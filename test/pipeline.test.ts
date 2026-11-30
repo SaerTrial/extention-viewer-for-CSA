@@ -9,7 +9,7 @@ import { after, before, describe, it, type TestContext } from 'node:test';
 import { ClangRunner, compileFlagsFor, filterCompileFlags, splitCommand } from '../src/clangRunner';
 import { buildCtuIndex } from '../src/ctu';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
-import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from '../src/dot';
+import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot, wrappedList } from '../src/dot';
 import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
 import {
   checkerActivity,
@@ -270,6 +270,64 @@ describe('exploded graph labels', () => {
     const pretty = g.nodes.flatMap((n) => n.points).map((p) => String(p.pretty ?? ''));
     assert.ok(pretty.includes('"%d \\"%s\\"\\n\\t{|}<>"'), pretty.filter((p) => p.includes('%')).join('\n'));
     assert.ok(pretty.includes('"C:\\\\lib\\\\%s"'));
+  });
+});
+
+describe('liveness', () => {
+  it('shows live expressions as source text', async () => {
+    const r = await runner.runDebugChecker(path.join(fixtures, 'liveness.c'), 'debug.DumpLiveExprs', 'pick');
+    const live = parseLivenessDump(text(r));
+    assert.equal(live.length, 1);
+    const names = new Set(live[0].flatMap((e) => e.items.map((i) => i.name)));
+    for (const want of ['a && g(b)', 'g(a + b)', 'g(a - b)']) {
+      assert.ok(names.has(want), [...names].join(' | '));
+    }
+    const item = live[0].flatMap((e) => e.items).find((i) => i.name === 'a && g(b)');
+    assert.match(item?.dump ?? '', /^BinaryOperator 0x[0-9a-f]+ 'int' '&&'/);
+  });
+
+  it('runs debug checker dumps without the default checkers', async () => {
+    // unix.Malloc (a default checker) would report the leak in process() and
+    // print its path into the dump.
+    const r = await runner.runDebugChecker(path.join(fixtures, 'leak.c'), 'debug.DumpLiveVars', 'process');
+    assert.ok(r.args.includes('--analyzer-no-default-checks'));
+    assert.doesNotMatch(r.stderr, /warning:/);
+    const live = parseLivenessDump(text(r));
+    assert.ok(live[0].some((e) => e.items.some((i) => i.name === 'buf')));
+  });
+
+  it('ignores warnings and source excerpts mixed into a dump', () => {
+    const dump = [
+      '[ B0 (live variables at block exit) ]',
+      '',
+      '[ B2 (live variables at block exit) ]',
+      ' argc <src/main.c:4:14>',
+      ' argv <src/main.c:4:27>',
+      '',
+      'Every top-level function was skipped.',
+      'In file included from src/main.c:1:',
+      '/x/src/buffer.c:22:10: warning: Use of memory after it is freed [unix.Malloc]',
+      '   22 |   return buf[0]; // use after free',
+      '      |          ^',
+      '[ B0 (live expressions at block exit) ]',
+      '[ B1 (live expressions at block exit) ]',
+      "ImplicitCastExpr 0x1 'int' <LValueToRValue>",
+      "`-DeclRefExpr 0x2 'int' lvalue ParmVar 0x3 'b' 'int'",
+      '    7 |   printf("%d\\n", fill_buffer(8, argc > 3));',
+      '      |                   ^~~~~~~~',
+    ].join('\n');
+    const [vars, exprs] = parseLivenessDump(dump);
+    assert.deepEqual(vars.map((e) => [e.block, e.items.map((i) => i.name)]), [[0, []], [2, ['argc', 'argv']]]);
+    assert.deepEqual(exprs.map((e) => [e.block, e.items.map((i) => i.name)]), [[0, []], [1, ['b']]]);
+  });
+
+  it('keeps liveness rows in CFG blocks narrow', () => {
+    const many = Array.from({ length: 40 }, (_, i) => `variable_number_${i}`);
+    const lines = wrappedList('live vars:', many).split('<BR ALIGN="LEFT"/>').filter(Boolean);
+    assert.equal(lines.length, 3);
+    assert.ok(lines.every((l) => l.length <= 72), lines.join('\n'));
+    assert.match(lines[2], /\+\d+ more$/);
+    assert.equal(wrappedList('live vars:', ['argc', 'argv']), 'live vars: argc, argv<BR ALIGN="LEFT"/>');
   });
 });
 
