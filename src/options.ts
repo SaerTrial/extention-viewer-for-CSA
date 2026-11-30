@@ -108,10 +108,10 @@ export interface AnalyzerConfigOption {
 /** `Value: "a", "b", "c".` (or `Values:`) in an option's description. */
 export function enumValues(description: string): string[] | undefined {
   const m = /\bValues?:\s*((?:"[^"]*"\s*,?\s*)+)/.exec(description);
-  if (!m) {
-    return undefined;
-  }
-  const values = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+  // clang 19 words cplusplus.Move:WarnOn as prose: 'With setting "KnownsOnly" warn only on ...'.
+  const values = m
+    ? [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1])
+    : [...new Set([...description.matchAll(/\bsetting\s+"([^"]+)"/gi)].map((x) => x[1]))];
   return values.length >= 2 ? values : undefined;
 }
 

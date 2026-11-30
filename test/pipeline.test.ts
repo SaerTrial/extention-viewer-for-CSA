@@ -189,6 +189,12 @@ describe('analyzer options', () => {
     assert.deepEqual(enumValues('Value: "a", "b".'), ['a', 'b']);
     assert.deepEqual(enumValues('Values:\n "KnownsOnly", "All". (default: All)'), ['KnownsOnly', 'All']);
     assert.equal(enumValues('A path, e.g. "foo".'), undefined);
+    // clang 19's cplusplus.Move:WarnOn
+    assert.deepEqual(
+      enumValues('With setting "KnownsOnly" warn only on objects with known move semantics. With setting "KnownsAndLocals" warn also on local variables. With setting "All" warn on any moved-from object.'),
+      ['KnownsOnly', 'KnownsAndLocals', 'All'],
+    );
+    assert.equal(enumValues('With setting "x" it does y.'), undefined);
   });
 
   it('reads checker options with their types', async () => {
