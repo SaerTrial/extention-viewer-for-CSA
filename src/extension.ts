@@ -40,6 +40,7 @@ import {
   BugReport,
   checkerActivity,
   compileErrors,
+  countExplodedGraphFile,
   groupReports,
   parseAnalyzedFunctions,
   egraphDumpProblem,
@@ -72,6 +73,10 @@ let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
+/** The exploded graph dot file of the views on screen; the previous one is deleted. */
+let lastEgraphDot: string | undefined;
+/** Larger exploded graph dumps are counted, not loaded. */
+const EGRAPH_MAX_BYTES = 128 * 1024 * 1024;
 /** The last run of each file and function, to tell what a re-run changed. */
 const lastRuns = new Map<string, RunSummary>();
 
@@ -579,17 +584,30 @@ async function inspect(
       let egraphModel: InspectorModel['egraph'];
       let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
       if (eg.dotPath && fs.existsSync(eg.dotPath)) {
-        g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
-        egraphModel = {
-          dotPath: eg.dotPath,
-          nodeCount: g.nodes.length,
-          tooLarge: g.nodes.length > maxNodes,
-          dot: g.nodes.length > maxNodes ? '' : egraphToDot(g),
-          nodes: g.nodes,
-          edges: g.edges,
-          actors: checkerActivity(g),
-          trimmed: trim,
-        };
+        const bytes = fs.statSync(eg.dotPath).size;
+        if (bytes > EGRAPH_MAX_BYTES) {
+          // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
+          const counts = await countExplodedGraphFile(eg.dotPath);
+          egraphModel = { dotPath: eg.dotPath, nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim };
+        } else {
+          g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
+          egraphModel = {
+            dotPath: eg.dotPath,
+            nodeCount: g.nodes.length,
+            tooLarge: g.nodes.length > maxNodes,
+            drawLimit: maxNodes,
+            dot: g.nodes.length > maxNodes ? '' : egraphToDot(g),
+            nodes: g.nodes,
+            edges: g.edges,
+            actors: checkerActivity(g),
+            trimmed: trim,
+          };
+        }
+        // Keep only the dot file of the views on screen (Open raw .dot); they can be large.
+        if (lastEgraphDot && lastEgraphDot !== eg.dotPath) {
+          fs.rmSync(lastEgraphDot, { force: true });
+        }
+        lastEgraphDot = eg.dotPath;
       }
 
       const diags = parseClangDiagnostics(eg.stderr);

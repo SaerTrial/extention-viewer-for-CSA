@@ -29,6 +29,7 @@ import {
   checkerActivity,
   compileErrors,
   countExplodedGraph,
+  countExplodedGraphFile,
   egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
@@ -578,11 +579,14 @@ describe('compare values of an option', () => {
     const dot = egraphOrSkip(t, r);
     if (!dot) return;
     const g = parseExplodedGraphDot(dot);
-    assert.deepEqual(countExplodedGraph(dot), {
+    const want = {
       nodes: g.nodes.length,
       sinks: g.nodes.filter((n) => n.isSink).length,
       calls: g.nodes.reduce((k, n) => k + n.points.filter((p) => p.kind === 'CallEnter').length, 0),
-    });
+    };
+    assert.deepEqual(countExplodedGraph(dot), want);
+    // the same, streamed from the file (for dumps larger than a string can hold)
+    assert.deepEqual(await countExplodedGraphFile(r.dotPath), want);
   });
 
   it('reads the analysis time', () => {

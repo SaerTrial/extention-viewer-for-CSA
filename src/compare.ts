@@ -7,7 +7,7 @@ import type { ClangRunner, FileOptions } from './clangRunner';
 import {
   analysisTimeMs,
   compileErrors,
-  countExplodedGraph,
+  countExplodedGraphFile,
   egraphDumpProblem,
   groupReports,
   parseClangDiagnostics,
@@ -96,9 +96,9 @@ export async function compareOptionValues(input: CompareInput): Promise<CompareR
     const t0 = Date.now();
     const r = await runner.runExplodedGraph(file, fn, false, opts, ['debug.Stats']);
     const wallMs = Date.now() - t0;
-    let counts: ReturnType<typeof countExplodedGraph> | undefined;
+    let counts: Awaited<ReturnType<typeof countExplodedGraphFile>> | undefined;
     if (fs.existsSync(r.dotPath)) {
-      counts = countExplodedGraph(fs.readFileSync(r.dotPath, 'utf8'));
+      counts = await countExplodedGraphFile(r.dotPath);
       fs.rmSync(r.dotPath, { force: true });
     } else {
       noEgraph = noEgraph ?? egraphDumpProblem(r.stderr);

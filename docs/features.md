@@ -151,11 +151,15 @@ program points and the full program state (store, environment, constraints,
 dynamic types, checker data) as a collapsible tree. A row in the node list
 selects its node and centers it; double-clicking a node in the graph also jumps
 to the source location, and so does each program point's location in the side
-panel. *Path from root* highlights
-how the analyzer got there. Red nodes carry a bug report and grey nodes are
-sinks. Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list
-is shown. *only paths to reports* re-runs with `-trim-egraph`. *Open raw .dot*
-opens the file clang wrote.
+panel. *Path from root* highlights how the analyzer got there. Red nodes carry
+a bug report and grey nodes are sinks. *only paths to reports* re-runs with
+`-trim-egraph`. *Open raw .dot* opens the file clang wrote.
+
+Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list is
+shown. With clang's default budget (`max-nodes=225000`) one function can write
+a dump of more than a gigabyte; above 128 MB the nodes are only counted, not
+loaded. Either way the tab offers *Re-run with max-nodes=N* (N is
+`maxExplodedGraphNodes`), which sets the option for this file.
 
 ### Raw
 

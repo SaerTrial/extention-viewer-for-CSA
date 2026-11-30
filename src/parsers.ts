@@ -3,6 +3,9 @@
 // slightly; every parser is tolerant and keeps unknown lines out of the result
 // instead of throwing.
 
+import * as fs from 'fs';
+import * as readline from 'readline';
+
 export interface CfgBlock {
   id: number;
   label: string; // e.g. "B4", "B5 (ENTRY)", "B1 (NORETURN)"
@@ -471,20 +474,35 @@ export function analysisTimeMs(text: string, fn: string): number | undefined {
  * numbers parseExplodedGraphDot() gives.
  */
 export function countExplodedGraph(dot: string): { nodes: number; sinks: number; calls: number } {
-  let nodes = 0;
-  let sinks = 0;
-  let calls = 0;
+  const counts = { nodes: 0, sinks: 0, calls: 0 };
   for (const line of dot.split('\n')) {
-    if (!/^\s*Node0x[0-9a-fA-F]+ \[/.test(line)) {
-      continue;
-    }
-    nodes++;
-    if (/is_sink\\": 1/.test(line) || /\bcolor="?red\b/.test(line)) {
-      sinks++;
-    }
-    calls += line.match(/\\"kind\\": \\"CallEnter\\"/g)?.length ?? 0;
+    countEGraphLine(line, counts);
   }
-  return { nodes, sinks, calls };
+  return counts;
+}
+
+function countEGraphLine(line: string, counts: { nodes: number; sinks: number; calls: number }) {
+  if (!/^\s*Node0x[0-9a-fA-F]+ \[/.test(line)) {
+    return;
+  }
+  counts.nodes++;
+  if (/is_sink\\": 1/.test(line) || /\bcolor="?red\b/.test(line)) {
+    counts.sinks++;
+  }
+  counts.calls += line.match(/\\"kind\\": \\"CallEnter\\"/g)?.length ?? 0;
+}
+
+/**
+ * countExplodedGraph() on a dot file, read line by line: with the default node
+ * budget clang can write more than a gigabyte, more than one string can hold.
+ */
+export async function countExplodedGraphFile(file: string): Promise<{ nodes: number; sinks: number; calls: number }> {
+  const counts = { nodes: 0, sinks: 0, calls: 0 };
+  const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  for await (const line of lines) {
+    countEGraphLine(line, counts);
+  }
+  return counts;
 }
 
 export interface ProgramPoint {

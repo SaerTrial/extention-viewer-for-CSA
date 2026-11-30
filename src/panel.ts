@@ -87,6 +87,10 @@ export interface InspectorModel {
     dotPath: string;
     nodeCount: number;
     tooLarge: boolean;
+    /** csaInspector.maxExplodedGraphNodes: graphs with more nodes are not drawn. */
+    drawLimit: number;
+    /** Size of a dot file too large to load (EGRAPH_MAX_BYTES): only nodeCount is known, nodes is empty. */
+    unloadedBytes?: number;
     dot: string;
     nodes: EGraphNode[];
     edges: [string, string][];

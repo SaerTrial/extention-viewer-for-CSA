@@ -834,10 +834,15 @@
     );
 
     let graphArea;
-    if (eg.tooLarge) {
+    const lowerBudget = eg.drawLimit ? btn(`Re-run with max-nodes=${eg.drawLimit}`, () => post({ type: 'setFileOption', option: 'max-nodes', value: String(eg.drawLimit) }), 'primary') : null;
+    if (eg.unloadedBytes) {
       graphArea = el('div', { class: 'pane' },
-        el('p', { class: 'warn' }, `The exploded graph has ${eg.nodeCount} nodes, more than csaInspector.maxExplodedGraphNodes. Use the node list below, enable csaInspector.trimExplodedGraph, or lower max-nodes in Options.`),
-        btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })));
+        el('p', { class: 'warn' }, `The exploded graph has ${eg.nodeCount.toLocaleString()} nodes (${(eg.unloadedBytes / 2 ** 20).toFixed(0)} MB of dot), too many to load. Lower the node budget for this file, or keep only paths to reports.`),
+        el('div', { class: 'toolbar' }, lowerBudget));
+    } else if (eg.tooLarge) {
+      graphArea = el('div', { class: 'pane' },
+        el('p', { class: 'warn' }, `The exploded graph has ${eg.nodeCount} nodes, more than csaInspector.maxExplodedGraphNodes. Use the node list below, keep only paths to reports, or lower max-nodes.`),
+        el('div', { class: 'toolbar' }, lowerBudget, btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath }))));
     } else {
       view = graphView(eg.dot, {
         layoutKey: 'egraph',
@@ -857,6 +862,9 @@
     }
     S.notesRefresh = () => { markNotes(view, 'egraph'); fillTable(); showNode(S.selected.egraph); };
     showNode(S.selected.egraph);
+    if (eg.unloadedBytes) {
+      return el('div', { class: 'col' }, toolbar, graphArea);
+    }
     const listHandle = splitter('y', 'egraph:list', listBox, Math.round(window.innerHeight * 0.3));
     return splitView('egraph', el('div', { class: 'col' }, toolbar, graphArea, listHandle, listBox), side, !eg.tooLarge);
   }
