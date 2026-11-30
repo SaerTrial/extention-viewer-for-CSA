@@ -786,12 +786,13 @@
       );
       table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.id === id));
     };
-    function select(id, focus) {
+    // focus: center the node in the graph; toSource: also show its statement in the editor.
+    function select(id, focus, toSource) {
       showNode(id);
       if (focus && view) view.focus(view.node('eg-' + id));
       const n = byId.get(id);
       const loc = n && [...n.points].reverse().find((p) => p.location);
-      if (loc && focus) reveal(loc.location);
+      if (loc && toSource) reveal(loc.location);
     }
 
     const filterInput = el('input', { type: 'text', placeholder: 'Filter nodes: id, state id, statement text, kind…', value: S.egFilter });
@@ -841,7 +842,7 @@
       view = graphView(eg.dot, {
         layoutKey: 'egraph',
         onClick: (id) => select(id.replace(/^eg-/, ''), false),
-        onDblClick: (id) => select(id.replace(/^eg-/, ''), true),
+        onDblClick: (id) => select(id.replace(/^eg-/, ''), true, true),
         onReady: () => {
           applyFocus();
           markNotes(view, 'egraph');

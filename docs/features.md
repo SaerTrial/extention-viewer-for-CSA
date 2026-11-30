@@ -148,8 +148,10 @@ listed below the table.
 
 `-analyzer-dump-egraph` from the path-sensitive run. Click a node to see its
 program points and the full program state (store, environment, constraints,
-dynamic types, checker data) as a collapsible tree. Double-clicking a node, or a
-row in the node list, jumps to the source location. *Path from root* highlights
+dynamic types, checker data) as a collapsible tree. A row in the node list
+selects its node and centers it; double-clicking a node in the graph also jumps
+to the source location, and so does each program point's location in the side
+panel. *Path from root* highlights
 how the analyzer got there. Red nodes carry a bug report and grey nodes are
 sinks. Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list
 is shown. *only paths to reports* re-runs with `-trim-egraph`. *Open raw .dot*
