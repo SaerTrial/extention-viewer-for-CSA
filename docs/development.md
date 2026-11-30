@@ -1,0 +1,200 @@
+# Development
+
+* [Build and run](#build-and-run)
+* [Tests](#tests)
+* [Repository layout](#repository-layout)
+* [Adding a view or a debug checker](#adding-a-view-or-a-debug-checker)
+* [Dump formats the parsers rely on](#dump-formats-the-parsers-rely-on)
+* [Liveness derivation](#liveness-derivation)
+* [Installing a build](#installing-a-build)
+* [Conventions](#conventions)
+
+See [architecture.md](architecture.md) for how the parts fit together.
+
+## Build and run
+
+Needs Node.js 20+ and a clang with the static analyzer (any LLVM release; 15+ or
+an assertions build for the exploded graph).
+
+```sh
+npm install
+npm run compile            # tsc, and copies the Graphviz wasm bundle into media/
+npm run watch              # tsc in watch mode
+```
+
+Press F5 in VS Code (*Run CSA Inspector*) to start an Extension Development Host on
+`test/fixtures`. Run `node test/fixtures/make-compile-commands.js` once first, so
+the fixtures have a `compile_commands.json` with this checkout's absolute paths.
+
+## Tests
+
+```sh
+npm test                                              # compile, then node --test out/test/*.test.js
+CSA_CLANG=/path/to/clang CSA_EXTDEF=/path/to/clang-extdef-mapping npm test
+```
+
+`test/pipeline.test.ts` is end to end on purpose: it runs the real clang on the
+sources in `test/fixtures/src`, parses every dump, derives the facts, writes dot
+and lays it out with the same Graphviz wasm the webview uses. A parser that
+drifts from what clang prints fails here, not in the panel.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `CSA_CLANG` | `clang` | the clang under test |
+| `CSA_EXTDEF` | `clang-extdef-mapping` | for the CTU tests |
+
+Tests that need something the clang under test can't do are skipped with the
+reason: the exploded graph on a release clang 14 or older, CTU without
+`clang-extdef-mapping`, a check that needs glibc headers on macOS. Tested with
+clang 18 and checked with clang 13 and 19.
+
+Fixtures (`test/fixtures/src`):
+
+| File | Covers |
+| --- | --- |
+| `sample.c` | the basic views, ExprInspection, a small exploded graph, options |
+| `other.c` | the CTU callee of `sample.c` (`maybe_null`) |
+| `leak.c` | a bug path, checker timelines, `printState`, `debug.Stats` |
+| `liveness.c` | live variables and expressions |
+| `cfgshapes.c` | a switch with 10 successors, a pruned `if (0)` edge, a noreturn block, a statement expression |
+| `lifetimes.cpp` | destructors, references, `operator=`, range-for |
+| `shapes.cpp` | qualified C++ names and overloads |
+| `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
+| `strings.c` | exploded graph labels with escaped string literals |
+
+To add a regression test, cut the smallest function that shows the problem into
+a fixture (a new file gets its compile command automatically) and assert on the
+parsed or derived result, not on clang's raw text.
+
+### Checking liveness on a real project
+
+`scripts/check-liveness.js` checks the derived liveness facts against clang for
+every function of a project, with each file's own compile command:
+
+```sh
+npm run compile
+node scripts/check-liveness.js -p ~/src/project/build/compile_commands.json -j 16
+node scripts/check-liveness.js -p build/compile_commands.json -v src/parser.c   # every block of one file
+```
+
+It prints the blocks where the derived IN of the successors doesn't add up to
+clang's OUT, or where a row breaks IN = use ∪ (OUT − def), and exits with 1 if
+there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
+
+## Repository layout
+
+| Path | |
+| --- | --- |
+| `src/` | extension host code, see [architecture.md](architecture.md#modules) |
+| `media/` | webview script and styles (`graphviz.js` is generated) |
+| `test/pipeline.test.ts`, `test/fixtures/` | tests and their sources |
+| `examples/demo/` | a small project with one example per view, and `setup.sh` to build its `compile_commands.json` |
+| `scripts/install-vscode-server.sh` | build a `.vsix` and install it into the VS Code Server or the local VS Code |
+| `scripts/check-liveness.js` | liveness cross-check on a real project |
+| `docs/` | these documents |
+
+## Adding a view or a debug checker
+
+1. Run it: add a method to `ClangRunner` if the flags are new, and call it from
+   `inspect()` (every run there happens in parallel). Debug dumps go through
+   `runDebugChecker()`, so they run without the default checkers.
+2. Parse it in `src/parsers.ts`. Parsers must not throw on unknown lines: keep
+   them out of the result, because the text changes between LLVM releases.
+3. Add the result to `InspectorModel` in `src/panel.ts`, and render it in
+   `media/main.js` (a `tabX(m)` function and an entry in `TABS`). Graphs go
+   through `dot.ts` and `graphView()`; give nodes stable ids so the panel can
+   select them.
+4. For a `debug.*` checker, add its entry to `DEBUG_CHECKERS` in
+   `src/debugCheckers.ts`. The coverage test fails until every checker of the
+   clang under test has one.
+5. Add a fixture and a test, and update [features.md](features.md) and
+   [debug-checkers.md](debug-checkers.md).
+
+## Dump formats the parsers rely on
+
+Checked against clang 18. When a view is empty, the Raw tab shows what clang
+printed.
+
+**`debug.DumpCFG`**
+
+* A function starts with its pretty-printed declaration on a non-indented line,
+  followed by the ENTRY block. Other non-indented lines end a multi-line element,
+  such as `int d = ({ … });` or a lambda.
+* Block headers: ` [B4]`, ` [B5 (ENTRY)]`, ` [B0 (EXIT)]`, ` [B1 (NORETURN)]`,
+  ` [B9 (INDIRECT GOTO DISPATCH)]`.
+* Elements are `   N: text`. Earlier elements are referenced as `[Bb.k]`. Trailing
+  annotations: `(ImplicitCastExpr, Kind, type)`, `(CXXConstructExpr, [Bx.y], T)`
+  (construction contexts can point forward), `(OperatorCall)`, `(BindTemporary)`,
+  `(CXXRecordTypedCall, …)`.
+* A `DeclStmt` prints its initializer literally (`int b = 0;`). The comma
+  operator prints as `…, [Bx]` and a statement expression as `({ …; [Bx] })`.
+* `T: …` is the terminator; a range-for terminator spans two lines.
+* `Preds (n): B1 B2 …` and `Succs (n): …` wrap after 8 blocks. A successor
+  printed `B3(Unreachable)` is an edge clang pruned; `NULL` is a missing one.
+* Markers that are not statements: `(Implicit destructor)`, `(Lifetime ends)`,
+  `(LoopExit)`, `CFGScopeBegin(…)`, `CFGNewAllocator(…)`, …
+
+**`debug.DumpLiveVars`**: per block, `[ B3 (live variables at block exit) ]`
+followed by `name <file:line:col>` lines, sorted by declaration location. Without
+`-analyze-function`, one dump per function in the order of the CFG dumps.
+
+**Exploded graph** (`-analyzer-dump-egraph`): a dot file whose node labels are
+escaped JSON. `unescapeEGraphLabel()` decodes them in one pass; a label whose
+program state is not valid JSON keeps its program points.
+
+**`debug.Stats`, `debug.ExprInspection`**: ordinary warnings on stderr, parsed by
+`parseClangDiagnostics()` and grouped with their notes into reports.
+
+## Liveness derivation
+
+`src/liveness.ts` rebuilds per-element effects from the CFG text, using the rules
+of clang's `LiveVariables` with `killAtAssign`, the mode the analyzer uses:
+
+| Element | Effect |
+| --- | --- |
+| a reference to a tracked variable | use, unless it is the direct left side of a plain `=` |
+| `x = …`, `x op= …` (left side a reference to `x`) | def `x`, unless `x` is a reference |
+| a declaration (`DeclStmt`) | def its variable, references included |
+| `++x`, `--x` | use only |
+| an implicit destructor `[Bx.y].~T()` | use its variable |
+| the terminator | nothing (its condition is an earlier element) |
+
+Tracked variables are the parameters, non-static locals, and every name clang
+prints. Globals, static locals, `extern` and `thread_local` variables are never
+tracked. Effects compose in gen/kill form, so a block's use is what it reads
+before any write and its def is everything it writes. Elements are grouped into
+statement rows: a row ends at an element nothing later in the block consumes;
+rows consumed by the terminator are conditions, and rows consumed in another
+block are parts of a bigger statement.
+
+OUT is clang's (from `debug.DumpLiveVars`), or a fixpoint over the derived sets
+when the dump is missing. A block whose successors' IN don't add up to clang's OUT
+is reported as a mismatch (⚠ in the panel). `scripts/check-liveness.js` found no
+mismatch over about 7,900 functions (48,800 blocks) of C and C++ code with
+clang 18.
+
+## Installing a build
+
+```sh
+scripts/install-vscode-server.sh
+```
+
+builds `csa-inspector.vsix` and installs it into the VS Code Server on this
+machine (for Remote-SSH), or into the local VS Code when there is no server. Run
+it on the machine that runs clang. To build only the package:
+`npx @vscode/vsce package`.
+
+## Conventions
+
+* **Works over Remote-SSH.** The host side may only run clang and
+  `clang-extdef-mapping`. Anything else (layout, rendering) happens in the
+  webview.
+* **Never run** `debug.View*` (they open a viewer on the host) or
+  `debug.CheckerDocumentation` (its `evalCall` claims every call).
+* **New analyzer knobs go through `.vscode/csa-inspector.json`**, so they are
+  per file, versionable, and show up in the re-run diff.
+* **UI text is terse.** Users know how checkers work; say what the panel can't
+  show on its own (errors, limits, the next action), not how CSA works.
+* **Docs stay current.** A change to how parts fit together updates
+  [architecture.md](architecture.md); a user-visible change updates
+  [features.md](features.md).

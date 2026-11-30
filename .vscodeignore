@@ -9,3 +9,4 @@ scripts/**
 .vscode/**
 .gitignore
 *.vsix
+docs/

@@ -1,0 +1,163 @@
+# Architecture
+
+CSA Inspector has two halves that talk through VS Code's webview message API:
+
+* the **extension host** side (`src/`, TypeScript compiled to `out/`). It runs clang,
+  parses what the `debug.*` checkers print, derives extra facts, writes Graphviz
+  dot source and keeps per-project files;
+* the **webview** (`media/`). It renders the tabs, lays out the dot source with
+  Graphviz compiled to WebAssembly, and sends user actions back.
+
+```
+ local machine (VS Code UI)                  workspace machine (SSH host, or local)
+ ┌───────────────────────────────┐           ┌──────────────────────────────────────────────┐
+ │ webview  media/main.js        │  model ◀─ │ extension.ts   commands, inspect(), messages │
+ │   tabs, side panels           │           │   clangRunner.ts ──▶ clang --analyze …       │
+ │   Graphviz wasm layout,       │ ─▶ action │   parsers.ts  liveness.ts  runDiff.ts        │
+ │   pan / zoom                  │           │   dot.ts      (dot source only, no layout)   │
+ └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json     │
+                                             │   ctu.ts ──▶ clang -emit-ast, extdef-mapping │
+                                             │   toolchain.ts  debugCheckers.ts  panel.ts   │
+                                             └──────────────────────────────────────────────┘
+```
+
+`package.json` declares `"extensionKind": ["workspace"]`. Under Remote-SSH the
+extension host half runs on the SSH host, next to the sources, the build tree and
+clang. Only the model (JSON) crosses the connection, and layout happens in the
+webview on the local machine, so the host needs nothing but clang (and
+`clang-extdef-mapping` for CTU). Nothing in `src/` may depend on a local-only
+binary.
+
+## Modules
+
+| File | Responsibility |
+| --- | --- |
+| `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, history (← Back), caches |
+| `src/clangRunner.ts` | Finds the compile command for a file, builds every clang command line, runs clang, collects stdout/stderr |
+| `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` |
+| `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
+| `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
+| `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
+| `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `cg-<name>`) |
+| `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
+| `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json` |
+| `src/toolchain.ts` | Checks what the configured clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
+| `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
+| `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
+| `media/main.css` | Webview styles, using VS Code theme variables |
+| `media/graphviz.js` | `@hpcc-js/wasm-graphviz`, copied from `node_modules` by `npm run compile` |
+
+## One inspection
+
+`inspect(uri, fn)` in `extension.ts` is the core path. It runs for *Inspect
+Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
+↻ Re-run.
+
+1. **Compile command.** `compileFlagsFor()` looks for `compile_commands.json`
+   (`csaInspector.compileCommandsPath`, else the workspace root, `build/`, `out/`,
+   `cmake-build-debug/`) and takes the entry whose `directory` + `file` resolves to
+   the file. `filterCompileFlags()` drops the compiler, the input, `-c`, `-o` and
+   dependency-file flags and keeps everything that affects parsing.
+2. **Options.** `effectiveOptions()` overlays the file's entry in
+   `.vscode/csa-inspector.json` on the project defaults.
+3. **Clang runs, in parallel.** Each is its own `clang --analyze` process:
+
+   | Run | Analyzer flags (all through `-Xclang`) |
+   | --- | --- |
+   | CFG, live variables, live expressions, dominators, post-dominators, control dependencies | `-analyzer-checker=debug.DumpX -analyze-function=<fn>`, driver flag `--analyzer-no-default-checks` |
+   | Call graph | `-analyzer-checker=debug.DumpCallGraph` (whole TU) |
+   | Function list | `-analyzer-display-progress` |
+   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot [-trim-egraph] -analyze-function=<fn>` |
+
+   The toolchain check runs alongside and is cached per clang path and mtime.
+   Without a function (the TU view) only the call graph and the function list run.
+4. **Parse and derive.** `parsers.ts` turns each output into data,
+   `deriveLiveness()` adds IN/use/def, `checkerActivity()` builds per-checker
+   timelines from the exploded graph's tags and `checker_messages`, and
+   `summarizeRun()` / `diffRuns()` compare with the previous run.
+5. **Model.** `dot.ts` writes dot source, everything goes into one
+   `InspectorModel` (`panel.ts`), and `InspectorPanel.setModel()` posts it.
+6. **Render.** The webview keeps the model, renders the active tab, and lays out
+   graphs lazily (only when their tab is shown).
+
+Every command line and its output is kept in the model's `raw` list (Raw tab) and
+printed to the *CSA Inspector* output channel.
+
+### The clang command line
+
+`ClangRunner.run()` builds:
+
+```
+clang --analyze [--analyzer-no-default-checks]
+      <compile flags> <csaInspector.extraArgs> <file extraArgs>
+      -Xclang -analyzer-output=text
+      -Xclang <run flags> -Xclang -analyzer-config -Xclang k=v … <file cc1Args>
+      [-Xclang -analyzer-config-compatibility-mode=false]   # whenever analyzer-config is set
+      [-Xclang -analyze-function=<fn>]
+      -o <tmp>.plist <file>
+```
+
+It runs in the compile command's `directory`. Rules that keep the views honest:
+
+* Debug dumps run with `--analyzer-no-default-checks`, so path exploration (and
+  CTU imports) can't print warnings into a dump.
+* Setting any analyzer-config option turns compatibility mode off, so clang
+  rejects an unknown option or a bad value instead of ignoring it.
+* `debug.View*` (they open an external viewer) and `debug.CheckerDocumentation`
+  (its `evalCall` claims every call) are filtered out of every run
+  (`isRunnableChecker()`).
+* Function names passed to `-analyze-function` are the ones
+  `-analyzer-display-progress` prints, e.g. `geo::Rect::size()`.
+
+## Files the extension writes
+
+| Path | Written by | Content |
+| --- | --- | --- |
+| `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
+| `<csaInspector.ctuDir>/ast/…`, `externalDefMap.txt` | *Build CTU Index* | CTU index |
+| OS temp dir `csa-inspector-*/` | `ClangRunner` | exploded graph dot files and throwaway plists, removed on deactivate |
+
+## Messages
+
+Host → webview:
+
+| `type` | Payload |
+| --- | --- |
+| `loading` | status text while clang runs |
+| `model` | the whole `InspectorModel` |
+| `options` | a fresh `OptionsModel` after a save |
+| `tab` | switch to a tab |
+| `toolchain` | a new `ToolchainReport` |
+| `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
+| `configDump` | `debug.ConfigDumper` output |
+
+Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
+location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
+tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `saveOptions`,
+`openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
+`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`.
+
+`InspectorPanel` queues messages until the webview posts `ready`, and the panel
+is created with `retainContextWhenHidden`, so switching editor tabs keeps the
+webview state.
+
+## Caches
+
+| What | Key | Cleared |
+| --- | --- | --- |
+| `-analyzer-config-help` options | — | when `csaInspector.clangPath` changes |
+| checker catalog (stable, alpha, developer) | — | when `csaInspector.clangPath` changes |
+| toolchain report | clang path + mtime, extdef-mapping path + mtime | when either setting changes, or *Check Toolchain* |
+| parsed `compile_commands.json` | file path + mtime | automatically |
+
+## Liveness derivation
+
+`debug.DumpLiveVars` prints only the variables live at each block's exit (OUT).
+`liveness.ts` rebuilds use and def per CFG element with the rules of clang's
+`LiveVariables` in kill-at-assignment mode, composes them per statement and per
+block (gen/kill), computes IN[B] = use[B] ∪ (OUT[B] − def[B]), and checks that the
+IN of each block's successors adds up to clang's OUT. A block where it doesn't is
+flagged (⚠) instead of silently trusted. If clang's dump is missing, OUT comes from
+a fixpoint over the derived sets. The rules and the CFG text forms they rely on
+are in the comments at the top of `src/liveness.ts` and in
+[development.md](development.md#liveness-derivation).
