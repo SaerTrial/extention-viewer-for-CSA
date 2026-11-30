@@ -15,6 +15,7 @@ import type {
   LivenessEntry,
   TraceLine,
 } from './parsers';
+import type { RunChanges } from './runDiff';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -54,6 +55,8 @@ export interface Alert {
   file?: string;
   line?: number;
   column?: number;
+  /** A fix the panel offers next to the alert. */
+  action?: 'buildCtu' | 'options';
 }
 
 export interface InspectorModel {
@@ -84,6 +87,8 @@ export interface InspectorModel {
   toolchain?: ToolchainReport;
   /** Problems shown above every tab: clang can't run, or this file doesn't compile here. */
   alerts?: Alert[];
+  /** After a re-run of the same function: what changed since the previous run. */
+  changes?: RunChanges;
   diagnostics: Diagnostic[];
   reports: BugReport[];
   stats: FunctionStats[];

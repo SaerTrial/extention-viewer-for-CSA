@@ -70,6 +70,11 @@ free, a bug that only CTU finds, taint, a loop that runs out of budget and
 * Every graph pans by dragging and zooms with the mouse wheel. Saving the file
   re-runs the analysis. **↻ Re-run** also saves unsaved edits from the Options
   tab first (it then reads *Save options & re-run*, and the tab shows a dot).
+* After a re-run of the same function, a bar under the header says which options
+  changed and what that did: exploded graph nodes before → after, reports that
+  appeared or went away, sink nodes, and whether the node budget or the block
+  visit limit is now hit. When nothing changed it says why, if it can tell (for
+  example, loop options on a function without loops).
 
 ### Understanding what a checker does
 
@@ -107,7 +112,17 @@ listed first:
 
 You can also set the checkers for the path-sensitive run, extra driver flags and
 extra `-cc1` flags (for example `-analyzer-inline-max-stack-depth=3`). Options are
-saved to `.vscode/csa-inspector.json` so they can be versioned or edited by hand:
+saved to `.vscode/csa-inspector.json` so they can be versioned or edited by hand.
+Options for **this file** only apply when that file is analyzed: a loop option
+saved for `main.c` does nothing to a loop in `loops.c`, even if `main` calls it.
+
+When you set analyzer options, clang runs with
+`-analyzer-config-compatibility-mode=false`, so an unknown option or a bad value
+(`max-nodes=lots`, a checker option that moved to another checker) stops the run
+with an error above the tabs instead of being silently ignored. Errors that clang
+prints without a source location, such as a missing CTU index, show up there too,
+with a button for the fix.
+
 
 ```json
 {

@@ -322,8 +322,25 @@
     const alerts = (m.alerts || []).map((a) => el('div', { class: 'alert ' + a.level },
       el('span', {}, a.text),
       a.line ? [' ', link('Go to the error', () => reveal(a)), ' ·'] : null,
+      a.action === 'buildCtu' ? [' ', link('Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
+      a.action === 'options' ? [' ', link('Open Options', () => { S.tab = 'options'; render(); }), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
-    app.append(header, ...alerts, nav, main);
+    app.append(header, ...alerts, changesView(m), nav, main);
+  }
+
+  // After a re-run of the same function: which options changed and what that did.
+  function changesView(m) {
+    const c = m.changes;
+    if (!c || S.changesDismissed === c) return null;
+    const val = (v) => (v === undefined ? 'default' : v);
+    const opts = c.options.map((o) => el('code', {}, `${o.name}=${val(o.after)}`, el('span', { class: 'note' }, ` (was ${val(o.before)})`)));
+    return el('div', { class: 'alert info changes' },
+      el('button', { class: 'close', title: 'Dismiss', onclick: () => { S.changesDismissed = c; render(); } }, '×'),
+      el('div', {}, el('b', {}, `Re-ran ${c.functionName}`), ' ',
+        opts.length ? ['with ', opts.map((x, i) => [i ? ', ' : '', x]), '.'] : 'with the same options.'),
+      c.results.length
+        ? el('div', {}, el('b', {}, 'Changed: '), c.results.join(' · '), '.')
+        : el('div', {}, el('b', {}, 'Same result: '), c.summary, '.', c.hint ? [' ', el('span', { class: 'hint' }, c.hint)] : null));
   }
 
   function functionList(m) {
@@ -577,7 +594,9 @@
           link(cm.checker, () => { S.tab = 'checkers'; S.actorSel = cm.checker; render(); }),
           el('pre', {}, (cm.messages || []).filter(Boolean).join('\n'))))] : null,
         el('h4', {}, 'Program state'),
-        n.raw ? el('pre', {}, n.raw) : el('div', { class: 'json-tree' }, jsonTree(n.state, undefined, true)),
+        n.raw
+          ? [el('p', { class: 'note' }, 'This state is not valid JSON (clang writes some names without escaping them), so it is shown as written.'), el('pre', {}, n.raw)]
+          : el('div', { class: 'json-tree' }, jsonTree(n.state, undefined, true)),
       );
       table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.id === id));
     };

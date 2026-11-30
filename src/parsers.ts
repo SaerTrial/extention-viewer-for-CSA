@@ -226,6 +226,24 @@ export function compileErrors(diags: Diagnostic[]): Diagnostic[] {
   return diags.filter((d) => d.severity === 'error' || d.severity === 'fatal error');
 }
 
+/**
+ * Errors clang prints without a source location: a bad flag or analyzer option, a
+ * checker name it doesn't know, or a CTU index it can't open. Each distinct message
+ * once, with how often it appeared (the CTU error repeats for every call it tries
+ * to import).
+ */
+export function unlocatedErrors(text: string): { message: string; count: number }[] {
+  const seen = new Map<string, number>();
+  for (const line of text.split(/\r?\n/)) {
+    // "error: ...", "fatal error: ...", "clang-18: error: ..." but not "file.c:3:4: error: ..."
+    const m = /^(?:[^\s:]+: )?(?:fatal )?error: (.+)$/.exec(line.trim());
+    if (m) {
+      seen.set(m[1], (seen.get(m[1]) ?? 0) + 1);
+    }
+  }
+  return [...seen].map(([message, count]) => ({ message, count }));
+}
+
 /** Parse `-analyzer-display-progress` lines into the analyzable function names. */
 export function parseAnalyzedFunctions(text: string): string[] {
   const names = new Set<string>();
@@ -273,21 +291,90 @@ export interface EGraph {
   edges: [string, string][];
 }
 
-/** Undo the escaping the analyzer applies when writing JSON into a dot record label. */
+/**
+ * Undo the escaping clang applies when it writes a node's JSON into a dot record
+ * label (llvm::DOT::EscapeString): `\\ \" \{ \} \< \> \|` stand for the character,
+ * `\l` is the line break the analyzer puts between JSON lines, `\n` is a newline,
+ * and `&nbsp;` is its indentation. Decoded in one left-to-right pass, so that an
+ * escaped backslash never pairs with the character after it (a string literal such
+ * as "%d\n" reaches the label as `\"\\\"%d\\\\n\\\"\"`).
+ *
+ * EscapeString leaves `\l` alone, so inside a JSON string `\l` is a backslash
+ * followed by "l" (C:\lib, "\\l"), not a line break; it is kept as one.
+ */
 export function unescapeEGraphLabel(label: string): string {
   let s = label;
   // Record labels are wrapped in "{...}".
   if (s.startsWith('{') && s.endsWith('}')) {
     s = s.slice(1, -1);
   }
-  return s
-    .replace(/\\l/g, '\n')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/\\([{}<>|"])/g, '$1')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&');
+  s = s.replace(/&nbsp;/g, ' ');
+  let out = '';
+  let inString = false;
+  let escaping = false; // inside a string, the last character was an escaping backslash
+  const put = (c: string) => {
+    out += c;
+    if (escaping) {
+      escaping = false;
+    } else if (c === '"') {
+      inString = !inString;
+    } else if (c === '\\' && inString) {
+      escaping = true;
+    }
+  };
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    const next = s[i + 1];
+    if (c !== '\\' || next === undefined) {
+      put(c);
+    } else if (next === 'l' || next === 'n') {
+      i++;
+      if (!inString) {
+        put('\n');
+      } else if (next === 'n') {
+        put('\\');
+        put('n'); // a raw newline inside a string: write it as the JSON escape
+      } else {
+        if (!escaping) {
+          put('\\'); // a lone backslash before "l": escape it so the JSON stays valid
+        }
+        put('\\');
+        put('l');
+      }
+    } else if ('\\"{}<>|'.includes(next)) {
+      i++;
+      put(next);
+    } else {
+      put(c);
+    }
+  }
+  return out;
+}
+
+type LabelJson = { state_id?: number; program_points?: ProgramPoint[]; program_state?: unknown };
+
+/**
+ * Parse a decoded node label. Some state printers write names unescaped (a
+ * checker message or a store cluster that contains a quote), which breaks the
+ * program state but not the program points before it: keep those when that
+ * happens, so the node still gets its id, kind and source location.
+ */
+function parseNodeLabel(text: string): { json?: LabelJson; complete: boolean } {
+  try {
+    return { json: JSON.parse(text) as LabelJson, complete: true };
+  } catch {
+    // fall through
+  }
+  const cut = text.indexOf('"program_state"');
+  if (cut > 0) {
+    try {
+      return { json: JSON.parse(text.slice(0, cut).replace(/,\s*$/, '') + '}') as LabelJson, complete: false };
+    } catch {
+      // fall through
+    }
+  }
+  const id = /"state_id":\s*(\d+)/.exec(text);
+  return { json: id ? { state_id: Number(id[1]) } : undefined, complete: false };
 }
 
 export function parseExplodedGraphDot(dot: string): EGraph {
@@ -308,28 +395,22 @@ export function parseExplodedGraphDot(dot: string): EGraph {
     const attrs = n[2];
     const labelMatch = /label="((?:[^"\\]|\\.)*)"/.exec(attrs);
     const text = labelMatch ? unescapeEGraphLabel(labelMatch[1]) : '';
-    let parsed: { state_id?: number; program_points?: ProgramPoint[]; program_state?: unknown } | undefined;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = undefined;
-    }
-    const points = parsed?.program_points ?? [];
+    const { json, complete } = parseNodeLabel(text);
+    const points = json?.program_points ?? [];
     const colorAttr = /color="?(\w+)"?/.exec(attrs)?.[1];
     nodes.push({
       id: n[1],
-      stateId: parsed?.state_id,
+      stateId: json?.state_id,
       points,
-      state: parsed?.program_state ?? null,
+      state: complete ? json?.program_state ?? null : null,
       isSink: points.some((p) => p.is_sink) || colorAttr === 'red',
       hasReport: points.some((p) => p.has_report),
-      raw: parsed ? undefined : text,
+      raw: complete ? undefined : text,
     });
   }
   return { nodes, edges };
 }
 
-/** One-line summary of a program point for graph labels. */
 /**
  * Why -analyzer-dump-egraph wrote no file, when clang says so. Release builds of
  * clang 14 and older print this warning instead of dumping the graph.
@@ -345,6 +426,7 @@ export function egraphDumpProblem(output: string): string | undefined {
   return undefined;
 }
 
+/** One-line summary of a program point for graph labels. */
 export function summarizePoint(p: ProgramPoint): string {
   switch (p.kind) {
     case 'Statement': {

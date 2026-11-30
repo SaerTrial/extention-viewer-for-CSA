@@ -199,7 +199,14 @@ export class ClangRunner {
   ): Promise<RunResult> {
     const { flags, cwd } = compileFlagsFor(this.cfg, file);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
-    const extra = [...cc1Flags, ...analyzerConfigFlags(fo.analyzerConfig), ...fo.cc1Args];
+    const config = analyzerConfigFlags(fo.analyzerConfig);
+    const extra = [...cc1Flags, ...config, ...fo.cc1Args];
+    if (config.length) {
+      // The driver turns on compatibility mode for -analyzer-config, which silently
+      // ignores an unknown option or a bad value. Make clang reject them instead, so
+      // a typo in the Options tab is an error you see rather than a run that changes nothing.
+      extra.push('-analyzer-config-compatibility-mode=false');
+    }
     if (opts.analyzeFunction) {
       extra.push(`-analyze-function=${opts.analyzeFunction}`);
     }

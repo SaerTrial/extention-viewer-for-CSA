@@ -141,6 +141,11 @@ ol.timeline li.state > .link:first-child { color: #b388ff; }
 nav.tabs .dot { color: var(--vscode-editorWarning-foreground, #cca700); margin-left: 4px; }
 .alert { padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .alert.error { background: var(--vscode-inputValidation-errorBackground, #5a1d1d); border-left: 3px solid var(--vscode-inputValidation-errorBorder, #be1100); }
+.alert.info { background: var(--vscode-inputValidation-infoBackground, #063b49); border-left: 3px solid var(--vscode-inputValidation-infoBorder, #1b81a8); }
+.alert.changes { position: relative; padding-right: 28px; }
+.alert.changes code { font-size: 0.95em; }
+.alert.changes .hint { font-style: italic; }
+.alert .close { position: absolute; top: 4px; right: 6px; background: none; border: none; color: inherit; cursor: pointer; font-size: 14px; padding: 0 4px; }
 .alert.warning { background: var(--vscode-inputValidation-warningBackground, #5c4a00); border-left: 3px solid var(--vscode-inputValidation-warningBorder, #b89500); }
 .badge.warn { background: #b2770066; color: inherit; }
 .badge.clickable { cursor: pointer; }

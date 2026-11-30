@@ -28,7 +28,9 @@ import {
   parsePrintStateDumps,
   parseStats,
   parseTrace,
+  unlocatedErrors,
 } from '../src/parsers';
+import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -182,6 +184,186 @@ describe('analyzer options', () => {
     if (!dot) return;
     const g = parseExplodedGraphDot(dot);
     assert.ok(!g.nodes.some((n) => n.points.some((p) => p.kind === 'CallEnter')));
+  });
+});
+
+/** llvm::DOT::EscapeString, which clang applies to every exploded graph label. */
+function dotEscape(label: string): string {
+  let out = '';
+  for (let i = 0; i < label.length; i++) {
+    const c = label[i];
+    const next = label[i + 1];
+    if (c === '\n') {
+      out += '\\n';
+    } else if (c === '\t') {
+      out += '  ';
+    } else if (c === '\\' && next === 'l') {
+      out += c; // "\l" is left alone
+    } else if (c === '\\' && (next === '|' || next === '{' || next === '}')) {
+      out += next; // the backslash is dropped and the next character kept as is
+      i++;
+    } else if ('\\{}<>|"'.includes(c)) {
+      out += '\\' + c;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+/** A dot node line the way the analyzer writes it: JSON lines joined by \l, indented with &nbsp;. */
+function egraphNodeLine(id: string, json: string): string {
+  const label = json.replace(/\n( *)/g, (_m, sp: string) => '\\l' + '&nbsp;'.repeat(sp.length)) + '\\l';
+  return `\t${id} [shape=record,label="{${dotEscape(label)}}"];`;
+}
+
+describe('exploded graph labels', () => {
+  it('decode escaped strings back to the JSON clang wrote', () => {
+    const value = {
+      state_id: 3,
+      program_points: [
+        {
+          kind: 'Statement',
+          stmt_kind: 'StringLiteral',
+          pretty: '"%d \\"%s\\"\\n"',
+          location: { line: 7, column: 8, file: 'C:\\lib\\x.c' },
+          node_id: 4,
+          is_sink: 0,
+          has_report: 0,
+          tag: null,
+        },
+      ],
+      program_state: {
+        store: null,
+        environment: { items: [{ pretty: '"a\\\\l"', value: '&Element{"a\\\\l",0 S64b,char}' }] },
+        checker_messages: [{ checker: 'x', messages: ['a{b|c}<d> \\l | &amp;'] }],
+      },
+    };
+    const dot = `digraph "Exploded Graph" {\n${egraphNodeLine('Node0x1', JSON.stringify(value, null, 2))}\n}\n`;
+    const g = parseExplodedGraphDot(dot);
+    assert.equal(g.nodes[0].raw, undefined);
+    assert.equal(g.nodes[0].stateId, 3);
+    assert.deepEqual(g.nodes[0].points, value.program_points);
+    assert.deepEqual(g.nodes[0].state, value.program_state);
+  });
+
+  it('keep the program points when the program state is not valid JSON', () => {
+    // A checker message printed with a raw quote, as some printState methods do.
+    const json = '{ "state_id": 9,\n  "program_points": [\n    { "kind": "BlockEntrance", "block_id": 1, "node_id": 7, "is_sink": 0, "has_report": 1 }\n  ],\n' +
+      '  "program_state": { "checker_messages": [ { "checker": "x", "messages": [ "region &"str"" ] } ] }\n}';
+    const g = parseExplodedGraphDot(egraphNodeLine('Node0x2', json));
+    const n = g.nodes[0];
+    assert.equal(n.stateId, 9);
+    assert.equal(n.points[0].node_id, 7);
+    assert.equal(n.hasReport, true);
+    assert.equal(n.state, null);
+    assert.match(n.raw ?? '', /region &"str"/);
+  });
+
+  it('parse every node of a function that uses string literals', async (t) => {
+    const r = await runner.runExplodedGraph(path.join(fixtures, 'strings.c'), 'show', false);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
+    assert.ok(g.nodes.length > 5);
+    assert.deepEqual(g.nodes.filter((n) => n.raw).map((n) => n.raw?.slice(0, 200)), []);
+    const pretty = g.nodes.flatMap((n) => n.points).map((p) => String(p.pretty ?? ''));
+    assert.ok(pretty.includes('"%d \\"%s\\"\\n\\t{|}<>"'), pretty.filter((p) => p.includes('%')).join('\n'));
+    assert.ok(pretty.includes('"C:\\\\lib\\\\%s"'));
+  });
+});
+
+describe('re-runs with new options', () => {
+  const file = () => path.join(fixtures, 'loops.c');
+  const opts = (analyzerConfig: Record<string, string>) => ({ analyzerConfig, cc1Args: [], extraArgs: [] });
+
+  /** Run the exploded graph + debug.Stats for one function and summarize it as the panel does. */
+  async function summary(t: TestContext, fn: string, analyzerConfig: Record<string, string>): Promise<RunSummary | undefined> {
+    const fo = opts(analyzerConfig);
+    const [r, cfgRun] = await Promise.all([
+      runner.runExplodedGraph(file(), fn, false, fo, ['debug.Stats']),
+      runner.runDebugChecker(file(), 'debug.DumpCFG', fn, fo),
+    ]);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const diags = parseClangDiagnostics(r.stderr);
+    return summarizeRun({
+      settings: { ...analyzerConfig, checkers: 'core, debug.ExprInspection, debug.Stats' },
+      egraph: parseExplodedGraphDot(dot),
+      reports: groupReports(diags).filter((x) => x.checker !== 'debug.Stats'),
+      stats: parseStats(diags).find((s) => s.function === fn),
+      cfgBlocks: parseCfgDump(text(cfgRun))[0]?.blocks,
+      errors: unlocatedErrors(r.stderr).map((e) => e.message),
+    });
+  }
+
+  it('says what unroll-loops changed', async (t) => {
+    const before = await summary(t, 'sum_to_eight', {});
+    const after = await summary(t, 'sum_to_eight', { 'unroll-loops': 'true' });
+    if (!before || !after) return;
+    const ch = diffRuns(before, after, 'sum_to_eight');
+    assert.deepEqual(ch.options, [{ name: 'unroll-loops', before: undefined, after: 'true' }]);
+    assert.ok(ch.results.some((l) => /^exploded graph nodes: \d+ → \d+$/.test(l)), ch.results.join('\n'));
+    assert.ok(ch.results.includes('new report: TRUE (loops.c:9)'), ch.results.join('\n'));
+    assert.ok(ch.results.includes('no longer: block visit limit hit (-analyzer-max-loop)'), ch.results.join('\n'));
+    assert.equal(ch.hint, undefined);
+    assert.equal(after.hasLoops, true);
+  });
+
+  it('explains why loop options change nothing in a function without loops', async (t) => {
+    const before = await summary(t, 'no_loop', {});
+    const after = await summary(t, 'no_loop', { 'unroll-loops': 'true', 'widen-loops': 'true' });
+    if (!before || !after) return;
+    const ch = diffRuns(before, after, 'no_loop');
+    assert.equal(ch.options.length, 2);
+    assert.deepEqual(ch.results, []);
+    assert.equal(after.hasLoops, false);
+    assert.match(ch.hint ?? '', /no_loop has no loops/);
+    assert.match(ch.summary, /^\d+ nodes, 2 reports, within budget$/);
+  });
+
+  it('makes clang reject a bad option value instead of ignoring it', async () => {
+    const r = await runner.runExplodedGraph(file(), 'no_loop', false, opts({ 'max-nodes': 'lots', 'unroll-loops': 'maybe' }));
+    assert.ok(r.args.includes('-analyzer-config-compatibility-mode=false'));
+    const errs = unlocatedErrors(r.stderr).map((e) => e.message);
+    assert.ok(errs.some((e) => /analyzer-config option 'max-nodes'/.test(e)), r.stderr);
+    // Without options of our own, clang keeps its default (compatibility) mode.
+    const plain = await runner.runExplodedGraph(file(), 'no_loop', false, opts({}));
+    assert.ok(!plain.args.includes('-analyzer-config-compatibility-mode=false'));
+  });
+
+  it('reports a missing CTU index as an error without a location', async () => {
+    const empty = fs.mkdtempSync(path.join(work, 'no-index-'));
+    const r = await runner.run(path.join(fixtures, 'sample.c'), ['-analyzer-checker=core'], {
+      analyzeFunction: 'deref',
+      fileOptions: opts({ 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': empty }),
+    });
+    const errs = unlocatedErrors(r.stderr);
+    assert.equal(errs.length, 1, r.stderr);
+    assert.match(errs[0].message, /externalDefMap\.txt.*CrossTU/);
+  });
+
+  it('finds loops in a CFG', () => {
+    const block = (id: number, succs: (number | null)[]) => ({ id, label: `B${id}`, isEntry: false, isExit: false, stmts: [], preds: [], succs });
+    assert.equal(cfgHasLoop([block(3, [2]), block(2, [1, null]), block(1, [0]), block(0, [])]), false);
+    assert.equal(cfgHasLoop([block(4, [3]), block(3, [2, 1]), block(2, [3]), block(1, [0]), block(0, [])]), true);
+  });
+
+  it('parses errors without a location, once per message', () => {
+    const errs = unlocatedErrors(
+      [
+        "error: error opening '/x/externalDefMap.txt': required by the CrossTU functionality",
+        "error: error opening '/x/externalDefMap.txt': required by the CrossTU functionality",
+        "clang-18: error: unknown argument: '-fno-such-flag'",
+        'src/a.c:3:4: error: use of undeclared identifier',
+        'note: use -analyzer-disable-all-checks to disable all static analyzer checkers',
+        '2 errors generated.',
+      ].join('\n'),
+    );
+    assert.deepEqual(errs, [
+      { message: "error opening '/x/externalDefMap.txt': required by the CrossTU functionality", count: 2 },
+      { message: "unknown argument: '-fno-such-flag'", count: 1 },
+    ]);
   });
 });
 

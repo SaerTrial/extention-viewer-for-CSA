@@ -45,7 +45,9 @@ import {
   parsePrintStateDumps,
   parseStats,
   parseTrace,
+  unlocatedErrors,
 } from './parsers';
+import { RunSummary, diffRuns, summarizeRun } from './runDiff';
 
 let runner: ClangRunner | undefined;
 let diagnostics: vscode.DiagnosticCollection;
@@ -56,6 +58,8 @@ let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
+/** The last run of each file and function, to tell what a re-run changed. */
+const lastRuns = new Map<string, RunSummary>();
 
 const SUPPORTED = new Set(['c', 'cpp', 'objective-c', 'objective-cpp', 'cuda']);
 
@@ -249,14 +253,59 @@ export function matchAnalyzerName(symbol: string, candidates: string[]): string[
   });
 }
 
+/** What to do about an error clang printed without a location. */
+function unlocatedErrorAlert(message: string, count: number): Alert {
+  const text = `clang: ${message}${count > 1 ? ` (${count} times)` : ''}.`;
+  if (/option 'ctu-dir'/.test(message)) {
+    return {
+      level: 'error',
+      text: `${text} ctu-dir names a directory that doesn't exist on this machine. Build the CTU index here (that sets ctu-dir), or clear ctu-dir in Options.`,
+      action: 'buildCtu',
+    };
+  }
+  if (/externalDefMap|CrossTU/.test(message)) {
+    return {
+      level: 'error',
+      text: `${text} Naive CTU is on, but there is no CTU index there, so clang imports nothing from other files. Build the index, or turn off experimental-enable-naive-ctu-analysis in Options.`,
+      action: 'buildCtu',
+    };
+  }
+  if (/analyzer-config|has no option called/.test(message)) {
+    return { level: 'error', text: `${text} Fix or clear that option in Options: clang refuses to analyze while it is set.`, action: 'options' };
+  }
+  if (/no analyzer checkers or packages are associated with/.test(message)) {
+    return { level: 'error', text: `${text} Fix the checker list in Options.`, action: 'options' };
+  }
+  if (/unknown argument|unsupported option/.test(message)) {
+    return {
+      level: 'error',
+      text: `${text} Remove that flag from the extra flags in Options, or from the compile command if it comes from compile_commands.json (a GCC-only flag, for example).`,
+      action: 'options',
+    };
+  }
+  return { level: 'error', text };
+}
+
 /**
- * Why clang can't analyze `file` on this machine, if it can't: clang itself is
- * broken, the compile command's directory is missing here, or the file does not
- * compile here. `list` is the -analyzer-display-progress run of the file.
+ * Why clang can't analyze `file` on this machine, or stopped short: clang itself
+ * is broken, the compile command's directory is missing here, the file does not
+ * compile here, or clang printed an error with no location (a bad option, a
+ * missing CTU index). `list` is the -analyzer-display-progress run of the file;
+ * `more` are other runs whose errors count too.
  */
-function fileAlerts(file: string, tc: ToolchainReport, list: RunResult): Alert[] {
+function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: RunResult[] = []): Alert[] {
   const alerts: Alert[] = tc.problems.filter((p) => p.level === 'error').map((p) => ({ level: 'error', text: p.text }));
   const { cwd: buildDir, fromCompileDb } = compileFlagsFor(readConfig(file), file);
+  if (tc.canAnalyze && (!fromCompileDb || fs.existsSync(buildDir))) {
+    // The same error usually shows up in several runs: count it once per run.
+    const counts = new Map<string, number>();
+    for (const r of [list, ...more]) {
+      for (const e of unlocatedErrors(r.stderr)) {
+        counts.set(e.message, Math.max(counts.get(e.message) ?? 0, e.count));
+      }
+    }
+    alerts.push(...[...counts].map(([message, count]) => unlocatedErrorAlert(message, count)));
+  }
   if (fromCompileDb && !fs.existsSync(buildDir)) {
     alerts.push({
       level: 'error',
@@ -380,9 +429,61 @@ async function optionsModel(file: string): Promise<OptionsModel> {
   };
 }
 
+/** Everything besides the source that decides a run, as name → value for the change summary. */
+function runSettings(fo: FileOptions, checkers: string[], trim: boolean, tc: ToolchainReport): Record<string, string> {
+  const s: Record<string, string> = {};
+  for (const [k, v] of Object.entries(fo.analyzerConfig)) {
+    if (String(v ?? '').trim()) {
+      s[k] = String(v).trim();
+    }
+  }
+  s['checkers'] = [...new Set(checkers)].join(', ');
+  if (fo.cc1Args.length) {
+    s['-cc1 flags'] = fo.cc1Args.join(' ');
+  }
+  if (fo.extraArgs.length) {
+    s['driver flags'] = fo.extraArgs.join(' ');
+  }
+  s['only paths to reports'] = trim ? 'on' : 'off';
+  s['clang'] = tc.clangVersion ? `${tc.clangPath} (${tc.clangVersion})` : tc.clangPath;
+  return s;
+}
+
+/** debug.Stats for this function (stats name it without the parameter list). */
+function statsFor(stats: ReturnType<typeof parseStats>, fn: string) {
+  return stats.find((x) => x.function === fn || x.function === fn.replace(/\(.*$/, '')) ?? (stats.length === 1 ? stats[0] : undefined);
+}
+
+/** Remember this run and say what changed since the previous run of the same function. */
+function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSummary) {
+  const key = `${file}\0${fn}`;
+  const before = lastRuns.get(key);
+  lastRuns.delete(key);
+  lastRuns.set(key, now);
+  if (lastRuns.size > 100) {
+    lastRuns.delete(lastRuns.keys().next().value as string);
+  }
+  if (!before) {
+    return undefined;
+  }
+  const ch = diffRuns(before, now, fn);
+  if (!rerun && !ch.options.length && !ch.results.length) {
+    return undefined;
+  }
+  output.appendLine(
+    `[re-run ${path.basename(file)} :: ${fn}] options: ${ch.options.map((o) => `${o.name}=${o.after ?? '(default)'} (was ${o.before ?? '(default)'})`).join(', ') || 'same'}; ` +
+      `result: ${ch.results.join('; ') || 'same (' + ch.summary + ')'}`,
+  );
+  return ch;
+}
+
 const history: { uri: vscode.Uri; fn?: string }[] = [];
 
-async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHistory?: boolean; tab?: string } = {}) {
+async function inspect(
+  uri: vscode.Uri,
+  fn: string | undefined,
+  opts: { pushHistory?: boolean; tab?: string; rerun?: boolean } = {},
+) {
   const file = uri.fsPath;
   if (opts.pushHistory !== false && last && (last.uri.fsPath !== file || last.fn !== fn)) {
     history.push(last);
@@ -420,7 +521,7 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
       ]);
       const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
 
-      const alerts = fileAlerts(file, tc, list);
+      const alerts = fileAlerts(file, tc, list, fn ? [eg] : []);
 
       const runs: Record<string, RunResult> = fn
         ? {
@@ -449,8 +550,9 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
       const callGraph = parseCallGraphDump(dumpText(cg));
 
       let egraphModel: InspectorModel['egraph'];
+      let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
       if (eg.dotPath && fs.existsSync(eg.dotPath)) {
-        const g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
+        g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
         egraphModel = {
           dotPath: eg.dotPath,
           nodeCount: g.nodes.length,
@@ -469,6 +571,16 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
       if (fn) {
         publishDiagnostics(uri, eg.cwd, reports, stats);
       }
+      const changes = fn
+        ? compareWithLastRun(file, fn, opts.rerun === true, summarizeRun({
+            settings: runSettings(fo, [...pathCheckers.base, ...pathCheckers.extra], trim, tc),
+            egraph: g,
+            reports,
+            stats: statsFor(stats, fn),
+            cfgBlocks: cfgFn?.blocks,
+            errors: unlocatedErrors(eg.stderr).map((e) => e.message),
+          }))
+        : undefined;
 
       const model: InspectorModel = {
         file,
@@ -494,6 +606,7 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
         toolchain: tc,
         alerts,
+        changes,
         egraph: egraphModel,
         egraphUnavailable: fn && !egraphModel ? egraphDumpProblem(eg.stderr) : undefined,
         diagnostics: diags,
@@ -614,7 +727,7 @@ async function saveOptionsFromPanel(scope: 'file' | 'defaults', set: OptionSet, 
   }
   saveOptions(root, opts);
   if (rerun) {
-    await inspect(last.uri, last.fn);
+    await inspect(last.uri, last.fn, { rerun: true });
   } else {
     InspectorPanel.current?.setOptions(await optionsModel(last.uri.fsPath));
   }
@@ -760,7 +873,8 @@ async function buildCtu(): Promise<void> {
     vscode.window.showInformationMessage(msg);
   }
   if (last && InspectorPanel.current) {
-    InspectorPanel.current.setOptions(await optionsModel(last.uri.fsPath));
+    // Re-run the open function with CTU, so the panel shows what the index changed.
+    await inspect(last.uri, last.fn, { pushHistory: false, rerun: true });
   }
 }
 
@@ -878,7 +992,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     }
     case 'refresh':
       if (last) {
-        await inspect(last.uri, last.fn);
+        await inspect(last.uri, last.fn, { rerun: true });
       }
       break;
     case 'pickFunction':
@@ -961,7 +1075,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'setTrim':
       trimOverride = !!msg.value;
       if (last) {
-        await inspect(last.uri, last.fn, { pushHistory: false, tab: 'egraph' });
+        await inspect(last.uri, last.fn, { pushHistory: false, tab: 'egraph', rerun: true });
       }
       break;
     case 'setPathCheckers': {
@@ -971,7 +1085,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       }
       const list = ((msg.checkers as string[] | undefined) ?? []).map((c) => c.trim()).filter(Boolean);
       await patchFileOptions(last.uri.fsPath, { checkers: list.length ? list : undefined });
-      await inspect(last.uri, last.fn, { pushHistory: false, tab: typeof msg.tab === 'string' ? msg.tab : undefined });
+      await inspect(last.uri, last.fn, { pushHistory: false, tab: typeof msg.tab === 'string' ? msg.tab : undefined, rerun: true });
       break;
     }
     case 'copyExprInspectionSnippet':
