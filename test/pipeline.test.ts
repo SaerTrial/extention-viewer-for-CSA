@@ -20,7 +20,7 @@ import {
 } from '../src/clangRunner';
 import { mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/compileDb';
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
-import { FlagRules, applyFlagRules, compileRules, loadFlagRules } from '../src/flagRules';
+import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex } from '../src/ctu';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
@@ -1078,9 +1078,13 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     assert.deepEqual([r.fromCompileDb, r.flags, r.compiler], [true, ['-DCSA_FIXTURE=1'], 'gcc']);
   });
 
-  it('applies the checked-in flag rules, and project rules before them', () => {
+  it('applies the checked-in flag rules by toolchain, and project rules before them', () => {
     const rules = loadFlagRules();
-    assert.ok(rules.rules.length > 20, 'tools/compile-db/rules.json loads');
+    assert.deepEqual(rules.sets.map((s) => [s.file, s.toolchain]), [['gcc.json', 'gcc'], ['common.json', undefined]], 'tools/compile-db/rules/ loads');
+    assert.deepEqual(
+      ['gcc', '/usr/bin/g++-13', 'cc', 'arm-none-eabi-gcc', 'arm-none-eabi-gcc-12.2.1', 'x86_64-linux-gnu-c++', 'gcc.exe', 'clang', 'clang++', 'tcc', 'iccarm'].map((c) => toolchainOf(c, rules)),
+      ['gcc', 'gcc', 'gcc', 'gcc', 'gcc', 'gcc', 'gcc', undefined, undefined, undefined, undefined],
+    );
     const r = applyFlagRules(
       ['-O2', '-Werror', '-fconserve-stack', '--param', 'max-inline-insns=10', '-fsanitize=address,bounds-strict', '-fplugin=x.so', '-Wno-maybe-uninitialized', '-Wall'],
       '/opt/arm/bin/arm-none-eabi-gcc',
@@ -1089,43 +1093,52 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     assert.deepEqual(r.flags, ['-O2', '-fsanitize=address,bounds', '-Wall']);
     assert.deepEqual(r.dropped, ['-Werror', '-fconserve-stack', '--param max-inline-insns=10', '-fsanitize=address,bounds-strict', '-fplugin=x.so', '-Wno-maybe-uninitialized']);
     assert.deepEqual(r.added, ['-fsanitize=address,bounds']);
-    // gcc-only rules leave other compilers' flags alone
-    assert.deepEqual(applyFlagRules(['-fplugin=x.so', '--param=a=1'], 'clang', rules).flags, ['-fplugin=x.so', '--param=a=1']);
-    // a project's own file, and what is wrong with a bad one
+    // gcc's rules leave other compilers' flags alone; common.json's apply to every compiler
+    assert.deepEqual(applyFlagRules(['-fplugin=x.so', '--param=a=1', '-Werror'], 'clang', rules).flags, ['-fplugin=x.so', '--param=a=1']);
+    // a project's own files, and what is wrong with a bad one
     const dir = fs.mkdtempSync(path.join(work, 'rules-'));
-    const mine = path.join(dir, 'mine.json');
+    const write = (name: string, data: unknown) => (fs.writeFileSync(path.join(dir, name), JSON.stringify(data)), path.join(dir, name));
     // the examples in tools/compile-db/README.md
-    fs.writeFileSync(
-      mine,
-      JSON.stringify({
-        rules: [
-          { flag: '-Xassembler', value: true },
-          { prefix: '-mtune=' },
-          { flag: '-march=native', replace: ['-march=x86-64-v3'] },
-          { prefix: '-mcpu=', replace: ['-mcpu=cortex-a9'] },
-          { prefix: '-I/builds/old/', replace: ['-I/home/me/src/$1'] },
-          { flag: '-include', value: true, replace: ['-include', 'csa/$1'] },
-          { regex: '^-std=gnu(89|90)$', replace: ['-std=gnu99'] },
-          { flag: '-DNDEBUG', replace: ['-DNDEBUG', '-DCSA_ANALYSIS=1'] },
-          { flag: '-Werror', replace: ['-Wall'], why: 'mine' },
-          { add: ['-DCSA=1'] },
-          { add: ['-include', 'csa.h'], compilers: 'gcc' },
-        ],
-      }),
-    );
+    const mine = write('mine.json', {
+      rules: [
+        { flag: '-Xassembler', value: true },
+        { prefix: '-mtune=' },
+        { flag: '-march=native', replace: ['-march=x86-64-v3'] },
+        { prefix: '-mcpu=', replace: ['-mcpu=cortex-a9'] },
+        { prefix: '-I/builds/old/', replace: ['-I/home/me/src/$1'] },
+        { flag: '-include', value: true, replace: ['-include', 'csa/$1'] },
+        { regex: '^-std=gnu(89|90)$', replace: ['-std=gnu99'] },
+        { flag: '-DNDEBUG', replace: ['-DNDEBUG', '-DCSA_ANALYSIS=1'] },
+        { flag: '-Werror', replace: ['-Wall'], why: 'mine' },
+        { add: ['-DCSA=1'] },
+      ],
+    });
+    const gccOnly = write('gcc-only.json', { toolchain: 'gcc', rules: [{ add: ['-include', 'csa.h'] }] });
+    const iar = write('iar.json', {
+      toolchain: 'iar',
+      compilers: ['iccarm', 'iccarm.*'],
+      rules: [{ prefix: '--cpu=', replace: ['-mcpu=$1'] }, { add: ['--target=arm-none-eabi', '-D__ICCARM__=1'] }],
+    });
     const flags = ['-O2', '-Xassembler', '--noexecstack', '-mtune=generic', '-march=native', '-mcpu=cortex-a7', '-I/builds/old/lib/include', '-include', 'config.h', '-std=gnu89', '-DNDEBUG', '-Werror'];
-    const r2 = applyFlagRules(flags, 'gcc', loadFlagRules([mine]));
+    const own = loadFlagRules([mine, gccOnly, iar]);
+    const r2 = applyFlagRules(flags, 'gcc', own);
     assert.deepEqual(r2.flags, ['-O2', '-march=x86-64-v3', '-mcpu=cortex-a9', '-I/home/me/src/lib/include', '-include', 'csa/config.h', '-std=gnu99', '-DNDEBUG', '-DCSA_ANALYSIS=1', '-Wall', '-DCSA=1', '-include', 'csa.h']);
     assert.deepEqual(r2.dropped.slice(0, 2), ['-Xassembler --noexecstack', '-mtune=generic']);
     assert.deepEqual(r2.changes.at(-3), { from: '-Werror', to: ['-Wall'], why: 'mine' }, 'a project rule wins over the checked-in one');
-    assert.deepEqual(r2.changes.at(-1), { from: '', to: ['-include', 'csa.h'], why: 'mine.json #11' });
-    // added once: a command transformed before gets nothing new; "compilers" holds for "add" too
-    const adds: FlagRules = { key: 'adds', rules: compileRules({ rules: [{ add: ['-DCSA=1'] }, { add: ['-include', 'csa.h'], compilers: 'gcc' }] }, 'adds.json') };
-    assert.deepEqual(applyFlagRules(['-O2', '-DCSA=1', '-include', 'csa.h'], 'gcc', adds).flags, ['-O2', '-DCSA=1', '-include', 'csa.h']);
-    assert.deepEqual(applyFlagRules(['-O2'], 'clang', adds).flags, ['-O2', '-DCSA=1']);
-    assert.throws(() => compileRules({ rules: [{ flag: '-a', prefix: '-b' }] }, 'x.json'), /rule 1 needs exactly one/);
-    assert.throws(() => compileRules({ rules: [{ add: '-DX' }] }, 'x.json'), /rule 1: "add" must be a list/);
-    assert.throws(() => compileRules({ rules: [{ regex: '(' }] }, 'x.json'), /rule 1: Invalid regular expression/);
+    assert.deepEqual(r2.changes.at(-1), { from: '', to: ['-include', 'csa.h'], why: 'gcc-only.json #1' });
+    // a file for a toolchain applies to its compilers only, and names one for --src
+    assert.deepEqual(applyFlagRules(['-O2'], 'clang', own).flags, ['-O2', '-DCSA=1']);
+    assert.deepEqual(applyFlagRules(['--cpu=cortex-m4', '-Werror'], '/opt/iar/bin/iccarm.exe', own).flags, ['-mcpu=cortex-m4', '-Wall', '-DCSA=1', '--target=arm-none-eabi', '-D__ICCARM__=1']);
+    assert.equal(toolchainOf('iccarm', own), 'iar');
+    assert.ok(matchesSrc('/opt/iar/bin/iccarm', 'iar', own) && !matchesSrc('gcc', 'iar', own));
+    // added once: a command transformed before gets nothing new
+    const adds: FlagRules = { key: 'adds', sets: [compileRuleSet({ rules: [{ add: ['-include', 'csa.h'] }] }, 'adds.json')] };
+    assert.deepEqual(applyFlagRules(['-O2', '-include', 'csa.h'], 'gcc', adds).flags, ['-O2', '-include', 'csa.h']);
+    assert.throws(() => compileRuleSet({ rules: [{ flag: '-a', prefix: '-b' }] }, 'x.json'), /rule 1 needs exactly one/);
+    assert.throws(() => compileRuleSet({ rules: [{ add: '-DX' }] }, 'x.json'), /rule 1: "add" must be a list/);
+    assert.throws(() => compileRuleSet({ rules: [{ regex: '(' }] }, 'x.json'), /rule 1: Invalid regular expression/);
+    assert.throws(() => compileRuleSet({ rules: [{ flag: '-a', compilers: 'gcc' }] }, 'x.json'), /"compilers" belongs to the whole file/);
+    assert.throws(() => loadFlagRules([write('ti.json', { toolchain: 'ti', rules: [] })]), /which compilers toolchain "ti" is/);
     assert.throws(() => loadFlagRules([path.join(dir, 'missing.json')]), /can't read rules file/);
   });
 

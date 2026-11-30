@@ -37,7 +37,7 @@ binary.
 | `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, history (← Back), caches |
 | `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
-| `src/flagRules.ts` | Loads `tools/compile-db/rules.json` (and project rule files) and applies them to a command's flags |
+| `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values) |
@@ -154,8 +154,11 @@ It runs in the compile command's `directory`. Rules that keep the views honest:
 
 A `compile_commands.json` records what the build's compiler was given, and gcc
 accepts flags clang doesn't. `adaptCompileFlags()` first applies the rules in
-`tools/compile-db/rules.json` (`applyFlagRules()`: flags known to stop clang or
-the AST, left out or rewritten, each with its reason). Then it runs
+`tools/compile-db/rules/` (`applyFlagRules()`: flags known to stop clang or the
+AST, left out or rewritten, each with its reason). Each file there is for the
+compilers of one toolchain (`gcc.json`: by name, `gcc`, `*-gcc`, `gcc-[0-9]*`…)
+or for every compiler (`common.json`); a command gets the toolchain files that
+match its compiler's name, then the others. Then it runs
 `clang --analyze -### <flags> <extraArgs> <file> -o /dev/null` in the command's
 directory: the driver only plans the jobs (about 25 ms) and names every argument
 it rejects (`unknown argument: '…'`, `unsupported option '…' for target '…'`,

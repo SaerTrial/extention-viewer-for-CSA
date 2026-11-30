@@ -196,7 +196,7 @@ export function compileFlagsFor(cfg: RunnerConfig, file: string): { flags: strin
 /** A compile command's flags as this clang takes them (see adaptCompileFlags). */
 export interface AdaptedFlags {
   flags: string[];
-  /** Flags left out: by a rule (tools/compile-db/rules.json), or because this clang rejects them. */
+  /** Flags left out: by a rule (tools/compile-db/rules/), or because this clang rejects them. */
   dropped: string[];
   /** Flags added: a rule's replacement, --target=<triple> for a cross compiler such as arm-none-eabi-gcc. */
   added: string[];
@@ -264,8 +264,9 @@ function driverCheck(clangPath: string, args: string[], cwd: string): Promise<st
 /**
  * Make a compile command's flags acceptable to this clang. A build compiled with
  * gcc carries flags clang rejects (-fconserve-stack, -mindirect-branch=...), and a
- * cross compiler implies a target. First the rules apply (tools/compile-db/rules.json:
- * flags known to break clang or the AST, left out or rewritten). Then the driver is
+ * cross compiler implies a target. First the rules apply (tools/compile-db/rules/: the
+ * compiler's toolchain's file, then common.json; flags known to break clang or the AST,
+ * left out or rewritten). Then the driver is
  * asked with -### (it checks the arguments and runs nothing); what it rejects is
  * dropped, and --target is added when the compiler's name names another target than
  * clang's default (unless `opts.target` is false). `extra` (the user's own flags)
@@ -283,7 +284,7 @@ export function adaptCompileFlags(
   try {
     rules = opts.rules ?? loadFlagRules();
   } catch {
-    rules = { key: 'none', rules: [] };
+    rules = { key: 'none', sets: [] };
   }
   const key = [clangPath, rules.key, opts.target !== false, file, cc.cwd, cc.compiler ?? '', ...cc.flags, '\0', ...extra].join('\n');
   let hit = adaptCache.get(key);

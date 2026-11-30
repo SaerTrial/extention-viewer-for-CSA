@@ -20,12 +20,29 @@ npm run compile`).
 | Option | |
 | --- | --- |
 | `--dst CLANG` | the clang that will analyze the project (default `clang`). What it rejects depends on its version, so it is asked |
-| `--src NAME` | which commands to transform: `gcc` (default: gcc, g++, cc, c++ and cross gccs), `any`, or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are |
+| `--src NAME` | which commands to transform: a toolchain's (`gcc`, the default: gcc, g++, cc, c++ and cross gccs; or one your `--rules` file names), `any`, or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are |
 | `--out FILE` | where to write (default: standard output; the report goes to standard error) |
 | `--map FROM=TO` | replace a path prefix first, for a database made in a container or on another machine (repeatable) |
-| `--rules FILE` | your own rules to delete, replace or add flags (see below), before `rules.json` (repeatable) |
+| `--rules FILE` | your own rules to delete, replace or add flags (see below), before the checked-in ones (repeatable) |
 | `--check` | then run `clang -fsyntax-only` on every entry and list what still fails (exit status 1 if anything does) |
 | `-j N` | parallel clang runs (default: CPUs) |
+
+## Rules by toolchain
+
+Each command gets the rules for its compiler. `rules/` holds one file per
+toolchain, and the file names the compilers it is for:
+
+| File | For |
+| --- | --- |
+| [`rules/gcc.json`](rules/gcc.json) | gcc, g++, cc, c++, with a version (`gcc-13`) or a cross prefix (`arm-none-eabi-gcc`, `x86_64-linux-gnu-g++-13`) |
+| [`rules/common.json`](rules/common.json) | every compiler: flags that stop the AST whatever built the project (`-Werror`, colored diagnostics) |
+
+A command gets your `--rules` files first, then its toolchain's file, then
+`common.json`. The report says which toolchain each compiler was matched to:
+
+```
+Rules by toolchain: gcc for 2 (gcc, x86_64-linux-gnu-gcc-13); none (common.json only) for 1 (clang); iar for 1 (iccarm)
+```
 
 ## Deleting, replacing and adding flags
 
@@ -71,19 +88,19 @@ How they apply:
   argument with `"value": true`, or the regex's first group (`$2`… the next ones).
 * `"value": true`: the flag takes the next argument as its value, and the two
   are deleted or replaced together.
-* `"compilers": "gcc"` applies the rule to gcc, g++, cc, c++ and cross gccs only.
 * `"why"` is shown in the report; without it, the file and rule number are.
-* Your files come first, in the order given, then `rules.json`. The first rule
-  that matches a flag applies, so yours win over the checked-in ones (for
-  example `{ "flag": "-Werror", "replace": ["-Wall"] }`). A flag a rule put
-  in isn't matched again.
+* Your files come first, in the order given, then the checked-in ones. The
+  first rule that matches a flag applies, so yours win (for example
+  `{ "flag": "-Werror", "replace": ["-Wall"] }`). A flag a rule put in isn't
+  matched again.
 
 On `gcc -O2 -march=native -mtune=generic` and `gcc -O2 -march=haswell
--mtune=generic -Werror`, the example above writes `clang -O2 -march=x86-64-v3
+-mtune=generic -Werror`, the example file above writes `clang -O2 -march=x86-64-v3
 -DCSA_ANALYSIS=1` for both, and the report lists each change (the last line is
-from `rules.json`):
+from `common.json`):
 
 ```
+Rules by toolchain: gcc for 2 (gcc)
 Changed by the rules:
   -mtune=generic (2): tuning doesn't matter to the analyzer
   + -DCSA_ANALYSIS=1 (2): my-rules.json #3
@@ -94,8 +111,33 @@ Changed by the rules:
 
 After the rules, the `--dst` clang is asked about what is left (step 5 below);
 whatever it still rejects is left out and listed under "no rule yet". The
-extension itself applies only the checked-in `rules.json` at each run, so for
-your own rules, transform first and open the result.
+extension itself applies only the checked-in `rules/` at each run, so for your
+own rules, transform first and open the result.
+
+### For one toolchain only
+
+A file's rules apply to every compiler, unless the file names a toolchain.
+This one applies only to the commands `rules/gcc.json` is for:
+
+```json
+{ "toolchain": "gcc", "rules": [ { "add": ["-include", "csa-gcc.h"] } ] }
+```
+
+For a toolchain without a file in `rules/`, also say which compilers it is
+(`*` is any text, `?` one character, `[0-9]` one of them). `--src iar` then
+transforms its commands:
+
+```json
+{
+  "toolchain": "iar",
+  "compilers": ["iccarm"],
+  "rules": [
+    { "prefix": "--cpu=", "replace": ["-mcpu=$1"] },
+    { "flag": "-e", "why": "IAR language extensions" },
+    { "add": ["--target=arm-none-eabi", "-D__ICCARM__=1"] }
+  ]
+}
+```
 
 ## What it does to each entry
 
@@ -106,7 +148,8 @@ your own rules, transform first and open the result.
    Objective-C source.
 3. The compiler, launchers (`ccache`, `sccache`, `distcc`, `icecc`), other
    inputs, `-c`, `-o`, dependency-file and linker flags are taken out.
-4. The `--rules` files, then `rules.json`, delete, replace or add flags.
+4. The `--rules` files, then the toolchain's file in `rules/`, then
+   `common.json`, delete, replace or add flags.
 5. `clang --analyze -### <flags> <file>` asks the driver about what is left (it
    checks the arguments and runs nothing, about 25 ms). Whatever it still
    rejects is left out, and the report lists it under "no rule yet".
@@ -124,29 +167,32 @@ CSA Inspector applies steps 3 to 5 by itself to a database that wasn't
 transformed, at each run, and shows what it left out in the Options tab; step 6
 is the transformer's only, since it runs the cross compiler.
 
-## rules.json
+## The checked-in rules
 
-The checked-in rules, in the same format: flags with a known problem in clang,
-so that a transform doesn't depend on what one clang version happens to reject,
-and so that the reason is written down. What they cover now:
+`rules/` holds flags with a known problem in clang, in the same format, so that
+a transform doesn't depend on what one clang version happens to reject, and so
+that the reason is written down. What they cover now:
 
-* flags that make the AST fail with any compiler: `-Werror`, `-Werror=…`,
-  `-pedantic-errors` (clang's own warnings become errors), colored diagnostics
-  (`-fdiagnostics-color=always` can't be parsed);
-* gcc plugins (`-fplugin=`, which clang would load as its own) and gcc's
-  `-fanalyzer`;
-* gcc-only flags clang rejects, many from Linux kernel builds:
-  `-fconserve-stack`, `-mindirect-branch=`, `-mpreferred-stack-boundary=`,
-  `-fno-allow-store-data-races`, …;
-* rewrites: `-fsanitize=bounds-strict` → `-fsanitize=bounds`,
-  `-Wimplicit-fallthrough=N` → `-Wimplicit-fallthrough`;
-* gcc-only warnings and `--param`: clang only warns about them, but the warnings
-  end up in every run's output.
+* `common.json`: flags that make the AST fail with any compiler: `-Werror`,
+  `-Werror=…`, `-pedantic-errors` (clang's own warnings become errors), colored
+  diagnostics (`-fdiagnostics-color=always` can't be parsed).
+* `gcc.json`:
+  * gcc plugins (`-fplugin=`, which clang would load as its own) and gcc's
+    `-fanalyzer`;
+  * gcc-only flags clang rejects, many from Linux kernel builds:
+    `-fconserve-stack`, `-mindirect-branch=`, `-mpreferred-stack-boundary=`,
+    `-fno-allow-store-data-races`, …;
+  * rewrites: `-fsanitize=bounds-strict` → `-fsanitize=bounds`,
+    `-Wimplicit-fallthrough=N` → `-Wimplicit-fallthrough`;
+  * gcc-only warnings and `--param`: clang only warns about them, but the
+    warnings end up in every run's output.
 
-When the report lists a flag under "no rule yet" that every project would hit,
-or `--check` shows a file that still fails, add a rule here rather than in a
-project's file:
+When the report lists a flag under "no rule yet" that every project with that
+toolchain would hit, or `--check` shows a file that still fails, add a rule
+here rather than in a project's file:
 
-1. Add it to `rules.json` with a `why`. Use `flag` or `prefix` when they do.
-2. Add the flag to the `applies the checked-in flag rules` test in
+1. Add it to the toolchain's file with a `why`. Use `flag` or `prefix` when
+   they do. A new toolchain gets a new file with `"toolchain"` and
+   `"compilers"`; write its rules from a real build's database.
+2. Add the flag to the `applies the checked-in flag rules by toolchain` test in
    `test/pipeline.test.ts` and run `npm test`.

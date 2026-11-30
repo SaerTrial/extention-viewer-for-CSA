@@ -1,0 +1,10 @@
+{
+  "description": "For every compiler: flags that stop the AST or the parsing of clang's output. Format: tools/compile-db/README.md.",
+  "rules": [
+    { "flag": "-Werror", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "prefix": "-Werror=", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "flag": "-pedantic-errors", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "prefix": "-fdiagnostics-color", "why": "colored diagnostics can't be parsed" },
+    { "flag": "-fcolor-diagnostics", "why": "colored diagnostics can't be parsed" }
+  ]
+}

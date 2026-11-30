@@ -1,14 +1,10 @@
 {
-  "description": "Compile command flags that are left out or rewritten for clang before the clang driver checks the rest. Format: tools/compile-db/README.md. Checked with clang 18.",
+  "toolchain": "gcc",
+  "description": "gcc, g++ and cross gccs: flags clang rejects or reads differently. Format: tools/compile-db/README.md. Checked with clang 18.",
+  "compilers": ["gcc", "g++", "cc", "c++", "gcc-[0-9]*", "g++-[0-9]*", "*-gcc", "*-g++", "*-cc", "*-c++", "*-gcc-[0-9]*", "*-g++-[0-9]*"],
   "rules": [
-    { "flag": "-Werror", "why": "turns clang's own warnings into errors and stops the AST" },
-    { "prefix": "-Werror=", "why": "turns clang's own warnings into errors and stops the AST" },
-    { "flag": "-pedantic-errors", "why": "turns clang's own warnings into errors and stops the AST" },
-    { "prefix": "-fdiagnostics-color", "why": "colored diagnostics can't be parsed" },
-    { "flag": "-fcolor-diagnostics", "why": "colored diagnostics can't be parsed" },
-
-    { "prefix": "-fplugin=", "compilers": "gcc", "why": "gcc plugin; clang would load it as its own" },
-    { "prefix": "-fplugin-arg-", "compilers": "gcc", "why": "gcc plugin argument" },
+    { "prefix": "-fplugin=", "why": "gcc plugin; clang would load it as its own" },
+    { "prefix": "-fplugin-arg-", "why": "gcc plugin argument" },
     { "flag": "-fanalyzer", "why": "gcc's static analyzer" },
     { "prefix": "-fanalyzer-", "why": "gcc's static analyzer" },
 
@@ -30,7 +26,7 @@
     { "regex": "^-Wimplicit-fallthrough=\\d$", "replace": ["-Wimplicit-fallthrough"], "why": "gcc takes a level, clang doesn't" },
 
     { "regex": "^-W(no-)?(maybe-uninitialized|logical-op|format-truncation=\\d|format-overflow=\\d|format-signedness|stringop-[a-z-]+(=\\d)?|duplicated-cond|duplicated-branches|restrict|jump-misses-init|clobbered|packed-not-aligned|discarded-qualifiers|discarded-array-qualifiers|old-style-declaration|aggressive-loop-optimizations|lto-type-mismatch|nonnull-compare|alloc-size-larger-than=.*|alloca-larger-than=.*|vla-larger-than=.*|suggest-attribute=[a-z]+|unused-const-variable=\\d|array-bounds=\\d|attribute-alias(=\\d)?|dangling-pointer(=\\d)?|use-after-free(=\\d)?|zero-length-bounds|missing-attributes|designated-init|trampolines|enum-int-mismatch)$", "why": "gcc-only warning; clang warns that it doesn't know it (checked with clang 18)" },
-    { "flag": "--param", "value": true, "compilers": "gcc", "why": "gcc tuning parameter" },
-    { "prefix": "--param=", "compilers": "gcc", "why": "gcc tuning parameter" }
+    { "flag": "--param", "value": true, "why": "gcc tuning parameter" },
+    { "prefix": "--param=", "why": "gcc tuning parameter" }
   ]
 }

@@ -8,8 +8,9 @@
 //     path is made absolute, launchers (ccache, distcc, ...) are taken out;
 //   - entries that compile nothing clang can analyze are left out: preprocessing
 //     only (-E, -M, -MM), assembler sources;
-//   - the rules (tools/compile-db/rules.json, then --rules files) leave flags out
-//     or rewrite them, and every other flag the clang driver rejects
+//   - the rules (--rules files, then the file of the compiler's toolchain in
+//     tools/compile-db/rules/, then common.json) leave flags out, rewrite or add
+//     them, and every other flag the clang driver rejects
 //     (clang --analyze -###) is left out, see adaptCompileFlags;
 //   - for a cross compiler, --target=<its -dumpmachine>, --sysroot=<its -print-sysroot>
 //     and the include directories it searches (without its own builtin headers:
@@ -20,19 +21,20 @@ import * as os from 'os';
 import * as path from 'path';
 import { CompileEntry, adaptCompileFlags, compileEntryCommand, crossTarget, differentTarget, splitCommand } from './clangRunner';
 import { mapPath } from './compileDb';
-import { FlagRules, loadFlagRules } from './flagRules';
+import { FlagRules, compilerName, loadFlagRules, toolchainOf } from './flagRules';
 
 export interface TransformOptions {
   /** The clang that will analyze the project. */
   clang: string;
   /**
-   * Which entries to transform, by compiler name: "gcc" (gcc, g++, cc, c++ and their
-   * cross versions), "any", or a part of the name ("arm-none-eabi"). Others are kept as they are.
+   * Which entries to transform, by compiler: a toolchain's ("gcc": gcc, g++, cc, c++ and
+   * cross gccs, or one a --rules file names), "any", or a part of the name ("arm-none-eabi").
+   * Others are kept as they are.
    */
   src?: string;
   /** Path prefixes to replace first, for a database made on another machine. */
   maps?: { from: string; to: string }[];
-  /** Default: tools/compile-db/rules.json. */
+  /** Default: tools/compile-db/rules/. */
   rules?: FlagRules;
   jobs?: number;
 }
@@ -43,6 +45,8 @@ export interface TransformReport {
   transformed: number;
   /** Left out, by reason, with an example file each. */
   skipped: Map<string, { count: number; example: string }>;
+  /** The toolchain whose rules each transformed entry got ("" for none), with its compilers. */
+  toolchains: Map<string, { count: number; compilers: Set<string> }>;
   /** Changes made by rules ("flag → replacement"), in how many entries, and the rule's why. */
   ruled: Map<string, { count: number; why: string }>;
   /** Flags the clang driver rejected (no rule for them yet) and in how many entries. */
@@ -57,16 +61,14 @@ const SOURCE_EXT = /\.(c|cc|cp|cpp|cxx|c\+\+|m|mm|cu|i|ii)$/i;
 const ASM_EXT = /\.(s|sx|asm)$/i;
 const CXX_EXT = /\.(cc|cp|cpp|cxx|c\+\+|mm|ii)$/i;
 
-/** Whether `--src` selects this compiler. */
-export function matchesSrc(compiler: string, src = 'gcc'): boolean {
-  const name = path.basename(compiler).replace(/\.exe$/i, '');
+/** Whether `--src` selects this compiler: by a toolchain's compilers, "any", or part of its name. */
+export function matchesSrc(compiler: string, src = 'gcc', rules: FlagRules = loadFlagRules()): boolean {
   if (src === 'any') {
     return true;
   }
-  if (src === 'gcc') {
-    return /(^|-)(gcc|g\+\+|cc|c\+\+)(-[\d.]+)?$/.test(name);
-  }
-  return name.includes(src);
+  const name = compilerName(compiler);
+  const toolchain = rules.sets.find((s) => s.toolchain === src && s.matches);
+  return toolchain ? toolchain.matches!(name) : name.includes(src);
 }
 
 /** Arguments with each @file replaced by the arguments it holds (relative to `dir`). */
@@ -175,7 +177,7 @@ async function pool<T>(items: T[], jobs: number, fn: (x: T, i: number) => Promis
 }
 
 export async function transformCompileDb(entries: CompileEntry[], o: TransformOptions): Promise<{ entries: CompileEntry[]; report: TransformReport }> {
-  const report: TransformReport = { input: entries.length, output: 0, transformed: 0, skipped: new Map(), ruled: new Map(), probed: new Map(), added: new Map(), missingDirs: new Set() };
+  const report: TransformReport = { input: entries.length, output: 0, transformed: 0, skipped: new Map(), toolchains: new Map(), ruled: new Map(), probed: new Map(), added: new Map(), missingDirs: new Set() };
   const rules = o.rules ?? loadFlagRules();
   const count = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   const skip = (why: string, file: string) => {
@@ -206,7 +208,7 @@ export async function transformCompileDb(entries: CompileEntry[], o: TransformOp
       return;
     }
     const { compiler, flags: parsed } = compileEntryCommand({ directory: dir, file, arguments: argv });
-    if (!matchesSrc(compiler, o.src)) {
+    if (!matchesSrc(compiler, o.src, rules)) {
       out[i] = { directory: dir, file, arguments: argv, ...(e.output ? { output: e.output } : {}) };
       return;
     }
@@ -230,6 +232,10 @@ export async function transformCompileDb(entries: CompileEntry[], o: TransformOp
     }
     // The target is settled above (from -dumpmachine); adaptCompileFlags adds none.
     const a = await adaptCompileFlags(o.clang, { flags: [...added, ...flags], cwd: dir, compiler }, file, [], { target: false, rules });
+    const tc = report.toolchains.get(toolchainOf(compiler, rules) ?? '') ?? { count: 0, compilers: new Set<string>() };
+    tc.count++;
+    tc.compilers.add(compilerName(compiler));
+    report.toolchains.set(toolchainOf(compiler, rules) ?? '', tc);
     for (const c of a.ruled) {
       const k = !c.from ? `+ ${c.to.join(' ')}` : `${c.from}${c.to.length ? ' → ' + c.to.join(' ') : ''}`;
       report.ruled.set(k, { count: (report.ruled.get(k)?.count ?? 0) + 1, why: c.why });
@@ -276,11 +282,21 @@ export function formatReport(r: TransformReport, clang: string): string {
   for (const [why, s] of r.skipped) {
     lines.push(`Left out ${s.count} (${why}), e.g. ${s.example}`);
   }
+  if (r.toolchains.size) {
+    const names = (c: Set<string>) => [...c].slice(0, 4).join(', ') + (c.size > 4 ? ', …' : '');
+    lines.push(
+      'Rules by toolchain: ' +
+        [...r.toolchains]
+          .sort((a, b) => b[1].count - a[1].count)
+          .map(([t, v]) => `${t || 'none (common.json only)'} for ${v.count} (${names(v.compilers)})`)
+          .join('; '),
+    );
+  }
   if (r.ruled.size) {
     lines.push('Changed by the rules:', ...[...r.ruled].sort((a, b) => b[1].count - a[1].count).map(([k, v]) => `  ${k} (${v.count}): ${v.why}`));
   }
   if (r.probed.size) {
-    lines.push(`Left out, ${clang} rejects them (no rule yet; add one to rules.json or a --rules file):`, ...top(r.probed));
+    lines.push(`Left out, ${clang} rejects them (no rule yet; add one to the toolchain's file in rules/ or a --rules file):`, ...top(r.probed));
   }
   if (r.added.size) {
     lines.push('Added for the cross compiler:', ...top(r.added));

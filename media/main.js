@@ -1262,7 +1262,7 @@
         'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found'),
         ' — this file ', o.fromCompileDb ? `uses its compile command${o.compiler ? ' (' + o.compiler + ')' : ''}.` : el('span', { class: 'warn' }, 'is not in it; analyzed with no extra flags.'),
         ' ', link('Use another…', () => post({ type: 'importCompileDb' }))),
-      (o.droppedFlags || []).length ? el('p', { class: 'note', title: 'By a rule in tools/compile-db/rules.json, or because your clang rejects them. tools/compile-db/compiler_cmd_transformer.sh writes a compile_commands.json without them.' },
+      (o.droppedFlags || []).length ? el('p', { class: 'note', title: 'By a rule in tools/compile-db/rules/ (for the compiler\'s toolchain, or every compiler), or because your clang rejects them. tools/compile-db/compiler_cmd_transformer.sh writes a compile_commands.json without them.' },
         'Left out: ', el('code', {}, o.droppedFlags.join(' '))) : null,
       (o.addedFlags || []).length ? el('p', { class: 'note', title: 'A rule\'s replacement, or the target of a cross compiler' }, 'Added: ', el('code', {}, o.addedFlags.join(' '))) : null,
       el('h3', {}, 'Effective analyzer flags for this file'),

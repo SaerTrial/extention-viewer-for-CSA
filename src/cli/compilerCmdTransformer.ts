@@ -9,18 +9,20 @@ import { checkCompileDb, formatReport, transformCompileDb } from '../transform';
 
 const USAGE = `usage: compiler_cmd_transformer.sh [options] compile_commands.json
 
-Writes a copy of a compile_commands.json from a gcc build that the given clang
-takes as it is.
+Writes a copy of a compile_commands.json that the given clang takes as it is.
+Each command gets the rules of its compiler's toolchain (tools/compile-db/rules/).
 
   --dst CLANG      the clang that will analyze the project (default: clang)
-  --src NAME       which commands to transform, by compiler: gcc (default: gcc,
-                   g++, cc, c++ and cross gccs), any, or part of a name such as
+  --src NAME       which commands to transform: a toolchain's (gcc, the default:
+                   gcc, g++, cc, c++ and cross gccs; or one a --rules file
+                   names), any, or part of a compiler name such as
                    arm-none-eabi. Other commands are copied as they are.
   --out FILE       where to write it (default: standard output)
   --map FROM=TO    replace the path prefix FROM with TO first, for a database
                    made on another machine or in a container (repeatable)
-  --rules FILE     your own rules to delete, replace or add flags, applied
-                   before tools/compile-db/rules.json (repeatable)
+  --rules FILE     your own rules to delete, replace or add flags, for every
+                   compiler or one toolchain's, applied before the ones in
+                   tools/compile-db/rules/ (repeatable)
   --check          then compile every entry with clang -fsyntax-only and list
                    what still fails (exit status 1 if anything does)
   -j N             parallel clang runs (default: number of CPUs)

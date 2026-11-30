@@ -67,8 +67,9 @@ A gcc build's commands are gcc's: flags such as `-fconserve-stack`,
 thing, and `-Werror` turns clang's own warnings into errors. The
 [transformer](../tools/compile-db/README.md) writes a copy your clang takes as it
 is: it applies your own rules (`--rules`, to delete, replace or add flags) and
-the checked-in ones
-([tools/compile-db/rules.json](../tools/compile-db/rules.json)), asks
+the checked-in ones for the command's toolchain
+([tools/compile-db/rules/](../tools/compile-db/rules), one file per toolchain
+such as gcc, and one for every compiler), asks
 `clang --analyze -###` about the rest, and for a cross gcc adds its target,
 sysroot and include directories. `--check` then compiles every entry.
 

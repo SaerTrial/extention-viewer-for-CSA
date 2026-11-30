@@ -52,8 +52,8 @@ commands with flags clang rejects (and an `arm-none-eabi-gcc` one) and check tha
 the views, and the CTU index, are built from them anyway; the transformer tests
 run `tools/compile-db/compiler_cmd_transformer.sh` itself, with a fake cross gcc
 (a shell script that answers `-dumpmachine`, `-print-sysroot` and `-E -v`). A new
-rule in `tools/compile-db/rules.json` gets a line in the `applies the checked-in
-flag rules` test. Tested with
+rule in `tools/compile-db/rules/` gets a line in the `applies the checked-in
+flag rules by toolchain` test. Tested with
 clang 18 and checked with clang 13 and 19.
 
 Fixtures (`test/fixtures/src`):

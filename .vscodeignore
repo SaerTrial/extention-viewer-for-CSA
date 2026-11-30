@@ -11,4 +11,4 @@ scripts/**
 *.vsix
 docs/
 tools/**
-!tools/compile-db/rules.json
+!tools/compile-db/rules/*.json
