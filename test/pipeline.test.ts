@@ -7,13 +7,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 import { ClangRunner, compileFlagsFor, filterCompileFlags, splitCommand } from '../src/clangRunner';
+import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex } from '../src/ctu';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot, wrappedList } from '../src/dot';
-import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
+import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
 import {
+  analysisTimeMs,
   checkerActivity,
   compileErrors,
+  countExplodedGraph,
   egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
@@ -165,6 +168,40 @@ describe('analyzer options', () => {
     assert.equal(ipa?.type, 'string');
     assert.ok(opts.find((o) => o.name === 'max-inlinable-size'));
     assert.equal(opts.find((o) => o.name === 'experimental-enable-naive-ctu-analysis')?.defaultValue, 'false');
+  });
+
+  it('reads the values an option takes, for dropdowns', async () => {
+    const opts = parseAnalyzerConfigHelp(await runner.configHelp());
+    const by = (n: string) => opts.find((o) => o.name === n);
+    assert.deepEqual(by('ipa')?.values, ['none', 'basic-inlining', 'inlining', 'dynamic', 'dynamic-bifurcate']);
+    assert.ok(by('exploration_strategy')?.values?.includes('dfs'));
+    assert.deepEqual(by('ctu-phase1-inlining')?.values, ['none', 'small', 'all']);
+    assert.deepEqual(by('mode')?.values, ['deep', 'shallow']);
+    // clang 18 prints mode's type twice: "(string) (string) Controls ..."
+    assert.match(by('mode')?.description ?? '', /^Controls/);
+    assert.equal(by('prune-paths')?.type, 'bool');
+    assert.equal(by('support-symbolic-integer-casts')?.type, 'bool');
+    assert.equal(by('max-nodes')?.type, 'unsigned');
+    assert.equal(numericDefault(by('max-nodes')!), 225000); // "75000 in shallow mode, 225000 in deep mode"
+    assert.equal(by('ctu-import-threshold')?.defaultValue, '24'); // clang prints "24u"
+    assert.ok(opts.every((o) => !o.checker));
+    assert.deepEqual(enumValues('Value: "a", "b".'), ['a', 'b']);
+    assert.deepEqual(enumValues('Values:\n "KnownsOnly", "All". (default: All)'), ['KnownsOnly', 'All']);
+    assert.equal(enumValues('A path, e.g. "foo".'), undefined);
+  });
+
+  it('reads checker options with their types', async () => {
+    const lists = await runner.checkerOptionHelp();
+    const opts = lists.flatMap((t) => parseAnalyzerConfigHelp(t));
+    assert.ok(opts.length >= 20, `found ${opts.length} checker options`);
+    const by = (n: string) => opts.find((o) => o.name === n);
+    assert.equal(by('unix.DynamicMemoryModeling:Optimistic')?.type, 'bool');
+    assert.equal(by('unix.DynamicMemoryModeling:Optimistic')?.checker, 'unix.DynamicMemoryModeling');
+    // alpha options start with "(Enable only for development!)" before the type
+    assert.equal(by('alpha.clone.CloneChecker:MinimumCloneComplexity')?.type, 'int');
+    assert.equal(by('alpha.clone.CloneChecker:MinimumCloneComplexity')?.developmentOnly, true);
+    assert.deepEqual(by('cplusplus.Move:WarnOn')?.values, ['KnownsOnly', 'KnownsAndLocals', 'All']);
+    assert.ok(opts.every((o) => o.checker && o.name.startsWith(o.checker + ':')));
   });
 
   it('merges per-file options over defaults and passes them to clang', async (t) => {
@@ -470,6 +507,79 @@ describe('liveness IN/OUT', () => {
     assert.deepEqual(parseParams('int obj(int n, int &out, void (*cb)(int), ...)').map((p) => [p.name, p.isRef]), [['n', false], ['out', true], ['cb', false]]);
     assert.deepEqual(parseParams('template<> int tsum<int>(int a, int b)').map((p) => p.name), ['a', 'b']);
     assert.deepEqual(parseParams('void f(void)'), []);
+  });
+});
+
+describe('compare values of an option', () => {
+  const fo = { analyzerConfig: {}, cc1Args: [], extraArgs: [] };
+
+  it('runs a function once per value and lines the results up', async () => {
+    const res = await compareOptionValues({
+      runner,
+      file: path.join(fixtures, 'loops.c'),
+      functionName: 'sum_to_eight',
+      fileOptions: fo,
+      checkers: ['core', 'debug.ExprInspection'],
+      option: 'unroll-loops',
+      values: ['true', 'false'],
+    });
+    assert.equal(res.effective, 'false');
+    assert.deepEqual(res.rows.map((r) => [r.value, r.current]), [['true', false], ['false', true]]);
+    const [on, off] = res.rows;
+    // Without unrolling the analyzer gives up on the loop: a sink, the eval never reached.
+    assert.deepEqual(off.limits, ['max-loop']);
+    assert.deepEqual(on.limits, []);
+    assert.equal(off.reports.length, 0);
+    assert.deepEqual(on.newReports, ['TRUE (loops.c:9)']);
+    assert.ok(on.ms === undefined || on.ms >= 0);
+    if (!res.noEgraph) {
+      assert.ok(on.nodes! > off.nodes!, `${on.nodes} vs ${off.nodes}`);
+      assert.equal(off.sinks, 1);
+    }
+  });
+
+  it('adds the current value and reports a value clang rejects', async () => {
+    const res = await compareOptionValues({
+      runner,
+      file: path.join(fixtures, 'loops.c'),
+      functionName: 'sum_to_eight',
+      fileOptions: { ...fo, analyzerConfig: { 'max-nodes': '50000' } },
+      checkers: ['core'],
+      option: 'max-nodes',
+      values: ['10', 'lots'],
+    });
+    assert.deepEqual(res.rows.map((r) => r.value), ['50000', '10', 'lots']);
+    assert.ok(res.rows[0].current);
+    assert.ok(res.rows[1].limits?.includes('max-nodes'));
+    assert.match(res.rows[2].error ?? '', /max-nodes.*unsigned/);
+  });
+
+  it('counts exploded graph nodes like the full parser', async (t) => {
+    const r = await runner.runExplodedGraph(path.join(fixtures, 'leak.c'), 'process', false, { ...fo, checkers: ['core', 'unix.Malloc'] });
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
+    assert.deepEqual(countExplodedGraph(dot), {
+      nodes: g.nodes.length,
+      sinks: g.nodes.filter((n) => n.isSink).length,
+      calls: g.nodes.reduce((k, n) => k + n.points.filter((p) => p.kind === 'CallEnter').length, 0),
+    });
+  });
+
+  it('reads the analysis time', () => {
+    const timers = [
+      '===-------------------------------------------------------------------------===',
+      '                                Analyzer timers',
+      '   ---User Time---   --System Time--   --User+System--   ---Wall Time---  --- Name ---',
+      '   0.0023 ( 96.2%)   0.0000 (  0.0%)   0.0023 ( 94.3%)   0.0024 ( 94.4%)  Path exploration time',
+      '   0.0001 (  3.8%)   0.0000 (100.0%)   0.0001 (  5.7%)   0.0001 (  5.5%)  Syntax-based analysis time',
+    ].join('\n');
+    assert.equal(analysisTimeMs(timers, 'f'), 2.4);
+    // Columns with a zero total are left out; wall time is always last.
+    assert.equal(analysisTimeMs('   0.0150 (100.0%)   0.0152 (100.0%)  Path exploration time', 'f'), 15.2);
+    const lines = 'ANALYZE (Syntax): a.c f : 0.1 ms\nANALYZE (Path,  Inline_Regular): a.c f : 1.6 ms\nANALYZE (Path,  Inline_Regular): a.c g : 9.0 ms';
+    assert.equal(analysisTimeMs(lines, 'f'), 1.6);
+    assert.equal(analysisTimeMs('nothing', 'f'), undefined);
   });
 });
 

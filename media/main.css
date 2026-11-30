@@ -194,3 +194,18 @@ details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }
 .lv-use { color: #4caf50; white-space: nowrap; }
 .lv-def { color: #ef5350; white-space: nowrap; }
 .eg-list td:first-child { white-space: nowrap; }
+
+/* ---- Options: typed controls and "Compare values" ---- */
+.opt-ctl { display: flex; gap: 4px; align-items: center; }
+.opt-ctl select, .opt-ctl input { flex: 1; min-width: 0; }
+.opt-eff { color: var(--vscode-textLink-foreground); }
+button.icon { padding: 2px 6px; }
+.cmp { border: 1px solid var(--border); border-radius: 3px; padding: 4px 10px 8px; margin: 10px 0; }
+.cmp h3 { margin: 6px 0; }
+.cmp select { max-width: 320px; }
+.cmp-values label { margin-right: 10px; white-space: nowrap; }
+.cmp input.cmp-text { width: 260px; }
+.cmp-table td, .cmp-table th { white-space: nowrap; }
+.cmp-table tr.cur td { font-weight: 600; }
+.cmp .add { color: #4caf50; }
+.cmp .del { color: #ef5350; }

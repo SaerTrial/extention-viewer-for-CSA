@@ -17,7 +17,7 @@ their output and their reports.
 | `debug.AnalysisOrder` | Trace: every checker callback in order (runs with `debug.AnalysisOrder:*=true`) |
 | `debug.ExprInspection` | On by default. Results are in the Reports tab, and `printState` output is a state tree. *Copy clang_analyzer_\* declarations* gives you the prototypes. |
 | `debug.Stats` | On by default (`csaInspector.collectStats`). Shown in the header and the Reports tab, and sink points go to the Problems view. |
-| `debug.ConfigDumper` | Options tab: the effective `-analyzer-config`. Checker options (`unix.DynamicMemoryModeling:Optimistic`, …) become editable. |
+| `debug.ConfigDumper` | Options tab: the effective `-analyzer-config`, next to each option. *Compare values* uses it to mark the value clang uses now. |
 | `debug.TaintTest` | Run once, or add to the run. Tainted expressions show up as reports. It needs a taint checker in the run. |
 | `debug.ReportStmts` | Run once, or add to the run. Gives one report per statement. |
 | `debug.ErrnoTest`, `debug.DebugContainerModeling`, `debug.DebugIteratorModeling`, `debug.StdCLibraryFunctionsTester`, `debug.StreamTester`, `debug.DebugLifetimeModeling` | Add to the run. Their test helpers report in the Reports tab. |

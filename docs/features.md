@@ -138,20 +138,43 @@ loop options on a function without loops).
 ## Analyzer options per file
 
 The **Options** tab edits analyzer options for **this file** or for the **project
-defaults**. The option list comes from your clang's own `-analyzer-config-help`,
-so it matches the version you run. The usual knobs are listed first:
+defaults**. The list comes from your clang: `-analyzer-config-help` for analyzer
+options and `-analyzer-checker-option-help` (plus `-alpha` and `-developer`) for
+checker options such as `unix.DynamicMemoryModeling:Optimistic`, so it matches the
+version you run. Options with a fixed set of values (booleans, `ipa`,
+`exploration_strategy`, `ctu-phase1-inlining`, `mode`, `c++-inlining`,
+`cplusplus.Move:WarnOn`, …) are dropdowns; the empty choice leaves clang's
+default. The usual knobs come first, by topic:
 
 * inlining: `mode`, `ipa`, `max-inlinable-size`, `ipa-always-inline-size`,
-  `max-times-inline-large`, `c++-inlining`
-* budget: `max-nodes`, `exploration_strategy`, `unroll-loops`, `widen-loops`
+  `max-times-inline-large`, `c++-inlining`, `c++-stdlib-inlining`, …
+* budget and exploration: `max-nodes`, `exploration_strategy`, `unroll-loops`,
+  `widen-loops`, `max-symbol-complexity`, `graph-trim-interval`
+* paths and reports: `prune-paths`, `track-conditions`, `suppress-null-return-paths`,
+  `suppress-inlined-defensive-checks`, `suppress-c++-stdlib`, `crosscheck-with-z3`, …
+* modeling: `eagerly-assume`, `support-symbolic-integer-casts`,
+  `aggressive-binary-operation-simplification`, …
 * CTU: `experimental-enable-naive-ctu-analysis`, `ctu-dir`, `ctu-import-threshold`,
   `ctu-import-cpp-threshold`, `ctu-max-nodes-pct`, `ctu-max-nodes-min`,
   `ctu-phase1-inlining`
 
 You can also set the checkers for the path-sensitive run, extra driver flags and
 extra `-cc1` flags (for example `-analyzer-inline-max-stack-depth=3`).
-*Show the config clang actually uses* runs `debug.ConfigDumper`; checker options
-it lists (`unix.DynamicMemoryModeling:Optimistic`, …) become editable.
+*Show the config clang actually uses* runs `debug.ConfigDumper`; each option then
+shows the value clang used.
+
+### Compare values
+
+**Compare values** (top of the Options tab, or ⇄ on any option) runs the current
+function once per value of one option, with the file's other saved options and
+the path-sensitive checkers, and shows the runs side by side: exploded graph
+nodes, sinks, calls stepped into, reports (new or gone against the current
+value), blocks not reached, whether `max-nodes` or the block visit limit
+(`max-loop`) was hit, and the analysis time. Booleans and listed values are all
+tried by default; numbers get a few values around the default. The row for the
+value clang uses now (from `debug.ConfigDumper`) is marked *current*. A value
+clang rejects shows its error. *Use for this file* saves a value and re-runs.
+Nothing is saved until then.
 
 Options are saved to `.vscode/csa-inspector.json`, so they can be versioned or
 edited by hand. Options for **this file** only apply when that file is analyzed:

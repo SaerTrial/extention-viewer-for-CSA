@@ -11,6 +11,7 @@ import {
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
+import { compareOptionValues } from './compare';
 import { buildCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
@@ -18,6 +19,7 @@ import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { deriveLiveness } from './liveness';
 import {
   AnalyzerConfigOption,
+  FEATURED_GROUPS,
   FEATURED_OPTIONS,
   OptionSet,
   effectiveOptions,
@@ -375,9 +377,13 @@ async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined
   return vscode.window.showQuickPick(fns, { placeHolder: 'Function to inspect (as named by -analyze-function)' });
 }
 
+/** -analyzer-config options and checker options of the configured clang, with types and defaults. */
 async function getConfigHelp(): Promise<AnalyzerConfigOption[]> {
   if (!configHelpCache) {
-    configHelpCache = parseAnalyzerConfigHelp(await getRunner().configHelp());
+    const r = getRunner();
+    const [analyzer, checkers] = await Promise.all([r.configHelp(), r.checkerOptionHelp()]);
+    const all = [...parseAnalyzerConfigHelp(analyzer), ...checkers.flatMap((t) => parseAnalyzerConfigHelp(t))];
+    configHelpCache = all.filter((o, i) => all.findIndex((x) => x.name === o.name) === i);
   }
   return configHelpCache;
 }
@@ -430,6 +436,7 @@ async function optionsModel(file: string): Promise<OptionsModel> {
     effective: fileOptionsFor(file),
     available: await getConfigHelp(),
     featured: FEATURED_OPTIONS,
+    groups: FEATURED_GROUPS,
     compileCommands: findCompileCommands(readConfig(file)),
     fromCompileDb: cc.fromCompileDb,
     compileFlags: cc.flags,
@@ -770,6 +777,65 @@ async function patchFileOptions(file: string, patch: Partial<OptionSet>) {
   saveOptions(root, opts);
 }
 
+let compareRunning = false;
+
+/**
+ * Options tab, "Compare values": run the current function once per value of one
+ * option, with the file's other options, and show the runs side by side.
+ */
+async function compareOption(option: string, values: string[]) {
+  const panel = InspectorPanel.current;
+  if (!panel || compareRunning) {
+    return;
+  }
+  if (!last?.fn) {
+    panel.send({ type: 'compareResult', error: 'Open a function first: a comparison runs one function.' });
+    return;
+  }
+  const { uri, fn } = last;
+  const file = uri.fsPath;
+  const pc = pathCheckersFor(file);
+  compareRunning = true;
+  try {
+    panel.send({ type: 'compareProgress', option, done: 0, total: values.length });
+    const result = await compareOptionValues({
+      runner: getRunner(file),
+      file,
+      functionName: fn,
+      fileOptions: fileOptionsFor(file),
+      checkers: [...pc.base, ...pc.extra],
+      option,
+      values,
+      onProgress: (done, total) => panel.send({ type: 'compareProgress', option, done, total }),
+    });
+    for (const r of result.rows) {
+      output.appendLine(
+        `[compare ${path.basename(file)} :: ${fn}] ${option}=${r.value}${r.current ? ' (current)' : ''}: ` +
+          `${r.nodes ?? '?'} nodes, ${r.sinks ?? '?'} sinks, ${r.reports.length} reports, ` +
+          `${r.limits?.length ? 'hit ' + r.limits.join(', ') : 'within budget'}, ${r.ms ?? '?'} ms` +
+          (r.error ? `, error: ${r.error}` : ''),
+      );
+    }
+    panel.send({ type: 'compareResult', result });
+  } catch (e) {
+    panel.send({ type: 'compareResult', error: (e as Error).message });
+  } finally {
+    compareRunning = false;
+  }
+}
+
+/** Set one analyzer-config option for the current file and re-run. */
+async function setFileOption(option: string, value: string) {
+  if (!last) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const root = rootFor(file);
+  const current = root ? safeLoadOptions(root).files?.[fileKey(root, file)]?.analyzerConfig ?? {} : {};
+  await patchFileOptions(file, { analyzerConfig: { ...current, [option]: value } });
+  await inspect(last.uri, last.fn, { pushHistory: false, rerun: true });
+}
+
 /** Run one debug checker on the current function on top of the path-sensitive checkers. */
 async function runDebugCheckerOnce(checker: string) {
   const panel = InspectorPanel.current;
@@ -1082,6 +1148,16 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'saveLayout':
       if (msg.layout && typeof msg.layout === 'object') {
         await extensionContext?.globalState.update(LAYOUT_KEY, msg.layout);
+      }
+      break;
+    case 'compareOption':
+      if (typeof msg.option === 'string' && Array.isArray(msg.values)) {
+        await compareOption(msg.option, (msg.values as unknown[]).map(String));
+      }
+      break;
+    case 'setFileOption':
+      if (typeof msg.option === 'string' && typeof msg.value === 'string') {
+        await setFileOption(msg.option, msg.value);
       }
       break;
     case 'checkToolchain':

@@ -42,8 +42,11 @@ export interface OptionsModel {
   defaults: OptionSet;
   file: OptionSet;
   effective: FileOptions;
+  /** -analyzer-config options and checker options of this clang. */
   available: AnalyzerConfigOption[];
   featured: string[];
+  /** The featured options by topic. */
+  groups: { title: string; names: string[] }[];
   compileCommands?: string;
   fromCompileDb: boolean;
   compileFlags: string[];

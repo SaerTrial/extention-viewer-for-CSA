@@ -34,6 +34,8 @@
     // "<tab>:graphOnly". Saved by the extension, so they survive reloads.
     layout: {},
     layoutLoaded: false,
+    // Options tab, "Compare values": option, chosen values, progress and result.
+    cmp: { option: '', values: null, text: null, running: false, done: 0, total: 0, result: null, error: null },
   };
 
   const TABS = [
@@ -1155,33 +1157,55 @@
     const byName = new Map(available.map((a) => [a.name, a]));
     const input = (a) => {
       const val = d.analyzerConfig[a.name] ?? '';
-      const ph = inherited[a.name] !== undefined ? `project: ${inherited[a.name]}` : a.defaultValue !== undefined ? `default: ${a.defaultValue}` : '';
-      if (a.type === 'bool') {
-        const sel = el('select', { onchange: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } },
+      const ph = inherited[a.name] !== undefined ? `project: ${inherited[a.name]}` : a.defaultValue !== undefined && a.defaultValue !== '' ? `default: ${a.defaultValue}` : '';
+      const choices = a.type === 'bool' ? ['true', 'false'] : a.values;
+      if (choices && choices.length) {
+        const known = val === '' || choices.includes(val);
+        return el('select', { onchange: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } },
           el('option', { value: '' }, ph ? `(${ph})` : '(default)'),
-          el('option', { value: 'true', selected: val === 'true' || undefined }, 'true'),
-          el('option', { value: 'false', selected: val === 'false' || undefined }, 'false'));
-        return sel;
+          choices.map((c) => el('option', { value: c, selected: val === c || undefined }, c)),
+          known ? null : el('option', { value: val, selected: true }, val));
       }
       return el('input', { type: 'text', value: val, placeholder: ph, oninput: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } });
     };
+    const cmpBtn = (a) => {
+      const b = btn('⇄', () => {
+        S.cmp = Object.assign(S.cmp, { option: a.name, values: null, text: null, error: null });
+        render();
+        const sec = document.getElementById('cmp');
+        if (sec) sec.scrollIntoView({ block: 'start' });
+      }, 'icon', m.functionName ? `Compare values of ${a.name} on ${m.functionName}` : 'Open a function to compare values');
+      b.disabled = !m.functionName;
+      return b;
+    };
     const row = (a) => el('tr', { class: 'opt-row' + (d.analyzerConfig[a.name] ? ' set' : '') },
-      el('td', { class: 'mono' }, a.name, el('div', { class: 'opt-desc' }, `(${a.type}) ${a.description}`)),
-      el('td', { style: 'width:40%' }, input(a)));
+      el('td', { class: 'mono' }, a.name,
+        el('div', { class: 'opt-desc' }, `(${a.type}${a.developmentOnly ? ', development only' : ''}) ${a.description}`,
+          dumped[a.name] !== undefined ? el('span', { class: 'opt-eff', title: 'What clang used (debug.ConfigDumper)' }, ` clang: ${dumped[a.name] === '' ? '""' : dumped[a.name]}`) : null)),
+      el('td', { style: 'width:40%' }, el('div', { class: 'opt-ctl' }, input(a), cmpBtn(a))));
 
-    const featured = o.featured.map((n) => byName.get(n)).filter(Boolean);
+    const featuredNames = new Set(o.featured);
+    const groups = (o.groups && o.groups.length ? o.groups : [{ title: 'Common options', names: o.featured }])
+      .map((g) => ({ title: g.title, opts: g.names.map((n) => byName.get(n)).filter(Boolean) }))
+      .filter((g) => g.opts.length);
     const allBox = el('tbody');
+    const checkerBox = el('tbody');
+    let checkerCount = 0;
     const fillAll = () => {
       allBox.innerHTML = '';
+      checkerBox.innerHTML = '';
+      checkerCount = 0;
       const f = S.optFilter.toLowerCase();
       for (const a of available) {
-        if (o.featured.includes(a.name)) continue;
+        const isChecker = !!a.checker || a.name.includes(':');
+        if (isChecker) checkerCount++;
+        if (!isChecker && featuredNames.has(a.name)) continue;
         if (f && !(a.name + ' ' + a.description).toLowerCase().includes(f)) continue;
-        allBox.append(row(a));
+        (isChecker ? checkerBox : allBox).append(row(a));
       }
     };
     fillAll();
-    const filter = el('input', { type: 'text', placeholder: 'Filter all analyzer-config options…', value: S.optFilter, oninput: (e) => { S.optFilter = e.target.value; fillAll(); } });
+    const filter = el('input', { type: 'text', placeholder: 'Filter analyzer and checker options…', value: S.optFilter, oninput: (e) => { S.optFilter = e.target.value; fillAll(); } });
     const eff = o.effective;
     const effFlags = Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => `-analyzer-config ${k}=${v}`);
 
@@ -1216,8 +1240,8 @@
       S.configDump ? el('details', {}, el('summary', {}, 'Effective -analyzer-config (bold = set by you)'),
         el('table', { class: 'mono' }, Object.entries(dumped).map(([k, v]) =>
           el('tr', { class: eff.analyzerConfig[k] !== undefined ? 'opt-row set' : '' }, el('td', {}, k), el('td', {}, v))))) : null,
-      el('h3', {}, 'Common options (inlining, budget, CTU)'),
-      el('table', {}, featured.map(row)),
+      compareSection(m, available, byName),
+      groups.map((g) => [el('h3', {}, g.title), el('table', {}, g.opts.map(row))]),
       el('div', { class: 'toolbar', style: 'margin-top:8px' },
         btn('Build CTU index from compile_commands.json', () => post({ type: 'buildCtu' })),
         el('span', { class: 'note' }, 'Dumps an AST per TU and runs clang-extdef-mapping, then turns on naive CTU with ctu-dir in the project defaults.')),
@@ -1230,9 +1254,103 @@
       el('h3', {}, 'Extra -cc1 flags'),
       el('p', { class: 'note' }, 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.'),
       el('textarea', { oninput: (e) => { d.cc1Args = e.target.value; refreshDirty(); } }, d.cc1Args),
-      el('h3', {}, `All analyzer-config options (${available.length}, from this clang)`),
+      el('h3', {}, `All options (from this clang)`),
       filter,
+      el('h4', {}, 'Analyzer options'),
       el('table', {}, allBox),
+      el('h4', {}, `Checker options (${checkerCount})`),
+      el('table', {}, checkerBox),
+    );
+  }
+
+  // ---------- Options: compare values of one option ----------
+  /** Values to try by default: the listed ones, both booleans, or some around a numeric default. */
+  function suggestedValues(a) {
+    if (!a) return [];
+    if (a.values && a.values.length) return a.values.slice();
+    if (a.type === 'bool') return ['true', 'false'];
+    if (a.type === 'unsigned' || a.type === 'int') {
+      const d = a.defaultValue || '';
+      const mm = /^(\d+)$/.exec(d) || /(\d+) in deep mode/.exec(d);
+      if (mm) {
+        const n = Number(mm[1]);
+        return [...new Set([Math.round(n / 10), Math.round(n / 2), n, n * 2].filter((x) => x >= 0))].map(String);
+      }
+    }
+    return [];
+  }
+  function compareSection(m, available, byName) {
+    const c = S.cmp;
+    const a = byName.get(c.option);
+    const choices = a ? (a.type === 'bool' ? ['true', 'false'] : a.values) : null;
+    if (a && !c.values) c.values = suggestedValues(a);
+    const fnName = m.functionName;
+    const pick = el('select', { onchange: (e) => { S.cmp = Object.assign(S.cmp, { option: e.target.value, values: null, text: null, error: null }); render(); } },
+      el('option', { value: '' }, 'Choose an option…'),
+      (m.options.groups || []).map((g) => el('optgroup', { label: g.title },
+        g.names.filter((n) => byName.has(n)).map((n) => el('option', { value: n, selected: n === c.option || undefined }, n)))),
+      el('optgroup', { label: 'Other analyzer options' }, available.filter((x) => !x.checker && !x.name.includes(':') && !(m.options.featured || []).includes(x.name))
+        .map((x) => el('option', { value: x.name, selected: x.name === c.option || undefined }, x.name))),
+      el('optgroup', { label: 'Checker options' }, available.filter((x) => x.checker || x.name.includes(':'))
+        .map((x) => el('option', { value: x.name, selected: x.name === c.option || undefined }, x.name))));
+    let values = null;
+    if (a && choices && choices.length) {
+      values = el('span', { class: 'cmp-values' }, choices.map((v) => el('label', {},
+        el('input', { type: 'checkbox', checked: c.values.includes(v) || undefined, onchange: (e) => {
+          c.values = e.target.checked ? [...new Set([...c.values, v])] : c.values.filter((x) => x !== v);
+          runBtn.disabled = !canRun();
+        } }), ' ' + v)));
+    } else if (a) {
+      values = el('input', { type: 'text', class: 'cmp-text', placeholder: 'Values, comma-separated', value: c.text ?? c.values.join(', '),
+        oninput: (e) => { c.text = e.target.value; c.values = e.target.value.split(',').map((x) => x.trim()).filter(Boolean); runBtn.disabled = !canRun(); } });
+    }
+    const canRun = () => !!(fnName && a && c.values && c.values.length && !c.running);
+    const runBtn = btn(c.running ? `Running ${c.done}/${c.total}…` : fnName ? `Compare on ${fnName}` : 'Compare', () => {
+      c.running = true; c.done = 0; c.total = c.values.length; c.error = null;
+      post({ type: 'compareOption', option: c.option, values: c.values });
+      render();
+    }, 'primary', 'One clang run per value, with this file\'s other saved options and the path-sensitive checkers');
+    runBtn.disabled = !canRun();
+    return el('div', { id: 'cmp', class: 'cmp' },
+      el('h3', {}, 'Compare values'),
+      fnName ? null : el('p', { class: 'note' }, 'Open a function to compare: each value is one run of that function.'),
+      el('div', { class: 'toolbar' }, pick, values, runBtn),
+      c.error ? el('p', { class: 'warn' }, c.error) : null,
+      c.result ? compareTable(m, c.result) : null);
+  }
+  function compareTable(m, r) {
+    const base = r.rows.find((x) => x.current);
+    const delta = (v, b) => (v === undefined || v === null ? '?' : b === undefined || b === null || v === b ? String(v) : `${v} (${v > b ? '+' : '−'}${Math.abs(v - b)})`);
+    const stale = r.functionName !== m.functionName || r.file !== m.file;
+    return el('div', {},
+      el('p', { class: 'note' }, el('code', {}, r.option), ` on ${r.functionName}`, stale ? el('span', { class: 'warn' }, ' (another function; compare again for this one)') : null,
+        ` · checkers: ${r.checkers.join(', ')}`, r.effective !== undefined ? ` · current value: ${r.effective === '' ? '""' : r.effective}` : ''),
+      r.noEgraph ? el('p', { class: 'note' }, 'No node counts: ' + r.noEgraph) : null,
+      el('table', { class: 'cmp-table' },
+        el('tr', {}, ['Value', 'Nodes', 'Sinks', 'Calls', 'Reports', 'Not reached', 'Budget', 'Time', ''].map((h) => el('th', {}, h))),
+        r.rows.map((x) => el('tr', { class: x.current ? 'cur' : '' },
+          el('td', { class: 'mono' }, x.value, x.current ? el('span', { class: 'badge' }, 'current') : null,
+            x.error && x.nodes !== undefined ? el('span', { class: 'warn', title: x.error }, ' ⚠') : null),
+          x.error && x.nodes === undefined
+            ? el('td', { colspan: 7, class: 'warn' }, x.error)
+            : [
+                el('td', {}, delta(x.nodes, base && base.nodes)),
+                el('td', {}, delta(x.sinks, base && base.sinks)),
+                el('td', {}, delta(x.calls, base && base.calls)),
+                el('td', { title: [...x.newReports.map((t) => '+ ' + t), ...x.goneReports.map((t) => '− ' + t)].join('\n') },
+                  String(x.reports.length), x.newReports.length ? el('span', { class: 'add' }, ` +${x.newReports.length}`) : null,
+                  x.goneReports.length ? el('span', { class: 'del' }, ` −${x.goneReports.length}`) : null),
+                el('td', {}, x.totalBlocks !== undefined ? `${x.unreachableBlocks}/${x.totalBlocks}` : '?'),
+                el('td', { class: x.limits && x.limits.length ? 'warn' : '' }, x.limits ? (x.limits.length ? x.limits.join(', ') : 'within') : '?'),
+                el('td', {}, x.ms !== undefined ? `${x.ms} ms` : `${x.wallMs} ms (run)`),
+              ],
+          el('td', {}, x.current || (x.error && x.nodes === undefined) ? null : btn('Use for this file', () => post({ type: 'setFileOption', option: r.option, value: x.value }), '', `Save ${r.option}=${x.value} for this file and re-run`)))),
+      ),
+      r.rows.some((x) => x.newReports.length || x.goneReports.length)
+        ? el('details', {}, el('summary', {}, 'Reports that differ from the current value'),
+            el('ul', { class: 'plain mono' }, r.rows.filter((x) => x.newReports.length || x.goneReports.length).map((x) =>
+              el('li', {}, el('b', {}, x.value + ': '), x.newReports.map((t) => el('div', { class: 'add' }, '+ ' + t)), x.goneReports.map((t) => el('div', { class: 'del' }, '− ' + t))))))
+        : null,
     );
   }
 
@@ -1321,6 +1439,12 @@
       S.debugSel = msg.result.checker;
       S.traceFilter = '';
       if (S.tab === 'debug') render();
+    } else if (msg.type === 'compareProgress') {
+      Object.assign(S.cmp, { running: msg.done < msg.total, done: msg.done, total: msg.total });
+      if (S.tab === 'options') render();
+    } else if (msg.type === 'compareResult') {
+      Object.assign(S.cmp, { running: false, result: msg.result || S.cmp.result, error: msg.error || null });
+      if (S.tab === 'options') render();
     } else if (msg.type === 'configDump') {
       S.configDump = { values: msg.values, exitCode: msg.exitCode };
       if (S.tab === 'options') render();

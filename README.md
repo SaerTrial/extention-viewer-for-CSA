@@ -19,9 +19,11 @@ in a panel beside your code.
 | Budget and coverage per function | `debug.Stats` |
 | The `-analyzer-config` clang actually used | `debug.ConfigDumper` |
 
-Analyzer options (inlining, budget, CTU, checkers) can be set per file, and a
-re-run says what each change did. It works over Remote-SSH: clang runs on the
-host, graphs are laid out locally.
+Analyzer and checker options can be set per file from dropdowns that list what
+your clang accepts. *Compare values* runs a function once per value of an option
+and shows the results side by side, and a re-run says what each saved change
+did. It works over Remote-SSH: clang runs on the host, graphs are laid out
+locally.
 
 ## Quickstart
 

@@ -97,28 +97,69 @@ export interface AnalyzerConfigOption {
   type: string; // bool, string, unsigned, int, ...
   description: string;
   defaultValue?: string;
+  /** The values the help lists (`Value: "dfs", "bfs", …`); the panel offers them in a dropdown. */
+  values?: string[];
+  /** For a checker option (`unix.DynamicMemoryModeling:Optimistic`), the checker or package. */
+  checker?: string;
+  /** clang marks the option "(Enable only for development!)". */
+  developmentOnly?: boolean;
 }
 
-/** Parse `clang -cc1 -analyzer-config-help`, so the UI matches the user's clang. */
+/** `Value: "a", "b", "c".` (or `Values:`) in an option's description. */
+export function enumValues(description: string): string[] | undefined {
+  const m = /\bValues?:\s*((?:"[^"]*"\s*,?\s*)+)/.exec(description);
+  if (!m) {
+    return undefined;
+  }
+  const values = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+  return values.length >= 2 ? values : undefined;
+}
+
+/**
+ * Parse `clang -cc1 -analyzer-config-help`, or one of the
+ * `-analyzer-checker-option-help*` lists (same layout), so the UI matches the
+ * user's clang.
+ */
 export function parseAnalyzerConfigHelp(text: string): AnalyzerConfigOption[] {
   const out: AnalyzerConfigOption[] = [];
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((l) => /^OPTIONS:/.test(l));
+  if (start < 0) {
+    return out;
+  }
   let cur: { name: string; body: string[] } | undefined;
   const flush = () => {
     if (!cur) {
       return;
     }
-    const body = cur.body.join(' ').replace(/\s+/g, ' ').trim();
+    let body = cur.body.join(' ').replace(/\s+/g, ' ').trim();
+    const dev = /^\(Enable only for development!\)\s*/.exec(body);
+    if (dev) {
+      body = body.slice(dev[0].length);
+    }
     const t = /^\((\w+)\)\s*(.*)$/.exec(body);
-    const desc = t ? t[2] : body;
+    // clang 18 prints the type of `mode` twice: "(string) (string) Controls …".
+    const desc = t ? t[2].replace(new RegExp(`^\\(${t[1]}\\)\\s*`), '') : body;
     const def = /\(default: (.*)\)\s*$/.exec(desc);
-    out.push({
-      name: cur.name,
-      type: t ? t[1] : 'string',
-      description: def ? desc.slice(0, def.index).trim() : desc,
-      defaultValue: def ? def[1].replace(/^"(.*)"$/, '$1') : undefined,
-    });
+    const description = def ? desc.slice(0, def.index).trim() : desc;
+    const type = t ? t[1] : 'string';
+    let defaultValue = def ? def[1].replace(/^"(.*)"$/, '$1') : undefined;
+    if (defaultValue && (type === 'unsigned' || type === 'int')) {
+      defaultValue = defaultValue.replace(/^(\d+)[uU]$/, '$1'); // "24u"
+    }
+    const colon = cur.name.indexOf(':');
+    const o: AnalyzerConfigOption = { name: cur.name, type, description, defaultValue };
+    const values = enumValues(description);
+    if (values) {
+      o.values = values;
+    }
+    if (colon > 0) {
+      o.checker = cur.name.slice(0, colon);
+    }
+    if (dev) {
+      o.developmentOnly = true;
+    }
+    out.push(o);
     cur = undefined;
   };
   for (const line of lines.slice(start + 1)) {
@@ -136,26 +177,76 @@ export function parseAnalyzerConfigHelp(text: string): AnalyzerConfigOption[] {
   return out;
 }
 
-/** Options shown at the top of the options UI because they are the usual knobs. */
-export const FEATURED_OPTIONS = [
-  'mode',
-  'ipa',
-  'max-inlinable-size',
-  'ipa-always-inline-size',
-  'max-times-inline-large',
-  'min-cfg-size-treat-functions-as-large',
-  'c++-inlining',
-  'max-nodes',
-  'exploration_strategy',
-  'unroll-loops',
-  'widen-loops',
-  'experimental-enable-naive-ctu-analysis',
-  'ctu-dir',
-  'ctu-index-name',
-  'ctu-import-threshold',
-  'ctu-import-cpp-threshold',
-  'ctu-max-nodes-pct',
-  'ctu-max-nodes-min',
-  'ctu-phase1-inlining',
-  'display-ctu-progress',
+/**
+ * The default as a number, for suggesting values to compare. Mode-dependent
+ * defaults ("75000 in shallow mode, 225000 in deep mode") use deep mode, the
+ * analyzer's default.
+ */
+export function numericDefault(o: AnalyzerConfigOption): number | undefined {
+  const d = o.defaultValue ?? '';
+  const m = /^(\d+)$/.exec(d) ?? /(\d+) in deep mode/.exec(d);
+  return m ? Number(m[1]) : undefined;
+}
+
+/** Options shown at the top of the options UI, by topic, because they are the usual knobs. */
+export const FEATURED_GROUPS: { title: string; names: string[] }[] = [
+  {
+    title: 'Inlining',
+    names: [
+      'mode',
+      'ipa',
+      'max-inlinable-size',
+      'ipa-always-inline-size',
+      'max-times-inline-large',
+      'min-cfg-size-treat-functions-as-large',
+      'c++-inlining',
+      'c++-stdlib-inlining',
+      'c++-container-inlining',
+      'inline-lambdas',
+    ],
+  },
+  {
+    title: 'Budget and exploration',
+    names: ['max-nodes', 'exploration_strategy', 'unroll-loops', 'widen-loops', 'max-symbol-complexity', 'graph-trim-interval'],
+  },
+  {
+    title: 'Paths and reports',
+    names: [
+      'prune-paths',
+      'track-conditions',
+      'suppress-null-return-paths',
+      'suppress-inlined-defensive-checks',
+      'suppress-c++-stdlib',
+      'avoid-suppressing-null-argument-paths',
+      'crosscheck-with-z3',
+      'silence-checkers',
+    ],
+  },
+  {
+    title: 'Modeling',
+    names: [
+      'eagerly-assume',
+      'support-symbolic-integer-casts',
+      'aggressive-binary-operation-simplification',
+      'assume-controlled-environment',
+      'region-store-small-struct-limit',
+      'region-store-small-array-limit',
+    ],
+  },
+  {
+    title: 'CTU',
+    names: [
+      'experimental-enable-naive-ctu-analysis',
+      'ctu-dir',
+      'ctu-index-name',
+      'ctu-import-threshold',
+      'ctu-import-cpp-threshold',
+      'ctu-max-nodes-pct',
+      'ctu-max-nodes-min',
+      'ctu-phase1-inlining',
+      'display-ctu-progress',
+    ],
+  },
 ];
+
+export const FEATURED_OPTIONS = FEATURED_GROUPS.flatMap((g) => g.names);

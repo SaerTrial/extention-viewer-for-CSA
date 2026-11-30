@@ -434,9 +434,58 @@ export function parseAnalyzedFunctions(text: string): string[] {
   return [...names];
 }
 
+/**
+ * Time the analyzer spent exploring paths, in ms, from the output of a run with
+ * `-analyzer-display-progress` on one function. clang 18 prints an "Analyzer
+ * timers" table whose "Path exploration time" covers the function and everything
+ * inlined into it; otherwise use the function's `ANALYZE (Path, …): f.c fn : 1.6 ms`
+ * line. (With ipa=none, clang 18 prints that line without the mode, broken in two.)
+ */
+export function analysisTimeMs(text: string, fn: string): number | undefined {
+  const lines = text.split(/\r?\n/);
+  const timer = lines.find((l) => /\bPath exploration time\s*$/.test(l));
+  if (timer) {
+    // Columns: [user] [system] [user+system] wall, each "0.0024 ( 94.4%)"; wall is always last.
+    const cols = [...timer.matchAll(/([\d.]+) \(\s*[\d.]+%\)/g)];
+    if (cols.length) {
+      return Math.round(Number(cols[cols.length - 1][1]) * 1e4) / 10;
+    }
+  }
+  let total: number | undefined;
+  for (const line of lines) {
+    const m = /^ANALYZE \(Path[^)]*\): (.+?) (.+) : ([\d.]+) ms$/.exec(line.trim());
+    if (m && m[2] === fn) {
+      total = (total ?? 0) + Number(m[3]);
+    }
+  }
+  return total;
+}
+
 // ---------------------------------------------------------------------------
 // Exploded graph (`-analyzer-dump-egraph=<file>`, or debug.ViewExplodedGraph)
 // ---------------------------------------------------------------------------
+
+/**
+ * Node, sink and CallEnter counts of an exploded graph dot file, without
+ * decoding the labels: fast enough for graphs too big to parse, and the same
+ * numbers parseExplodedGraphDot() gives.
+ */
+export function countExplodedGraph(dot: string): { nodes: number; sinks: number; calls: number } {
+  let nodes = 0;
+  let sinks = 0;
+  let calls = 0;
+  for (const line of dot.split('\n')) {
+    if (!/^\s*Node0x[0-9a-fA-F]+ \[/.test(line)) {
+      continue;
+    }
+    nodes++;
+    if (/is_sink\\": 1/.test(line) || /\bcolor="?red\b/.test(line)) {
+      sinks++;
+    }
+    calls += line.match(/\\"kind\\": \\"CallEnter\\"/g)?.length ?? 0;
+  }
+  return { nodes, sinks, calls };
+}
 
 export interface ProgramPoint {
   kind: string;

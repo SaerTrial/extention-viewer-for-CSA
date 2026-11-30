@@ -34,10 +34,11 @@ binary.
 | --- | --- |
 | `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, history (← Back), caches |
 | `src/clangRunner.ts` | Finds the compile command for a file, builds every clang command line, runs clang, collects stdout/stderr |
-| `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` |
+| `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values) |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
 | `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
+| `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `cg-<name>`) |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json` |
@@ -85,6 +86,18 @@ Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
 
 Every command line and its output is kept in the model's `raw` list (Raw tab) and
 printed to the *CSA Inspector* output channel.
+
+### Compare values
+
+`compareOptionValues()` first runs `debug.ConfigDumper` with the file's options to
+learn the value clang uses now (the *current* row, added if the user didn't pick
+it). Then it runs the exploded graph run once per value, in parallel (up to the
+number of CPUs, at most 8), with the same checkers plus `debug.Stats` and
+`-analyzer-display-progress`. Each run is reduced to counts right away:
+`countExplodedGraph()` counts nodes, sinks and CallEnter points without decoding
+labels, and the dot file is deleted; `debug.Stats` gives the budget and blocks not
+reached; `analysisTimeMs()` reads the path exploration time from clang's timer
+table. Nothing is saved until the user picks *Use for this file*.
 
 ### The clang command line
 
@@ -134,12 +147,15 @@ Host → webview:
 | `toolchain` | a new `ToolchainReport` |
 | `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
 | `configDump` | `debug.ConfigDumper` output |
+| `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`,
+`compareOption` (option and values to compare), `setFileOption` (save one value
+for this file and re-run),
 `saveLayout` (panel sizes, kept in the extension's global state and sent back in
 every model as `layout`).
 
@@ -151,7 +167,7 @@ webview state.
 
 | What | Key | Cleared |
 | --- | --- | --- |
-| `-analyzer-config-help` options | — | when `csaInspector.clangPath` changes |
+| analyzer and checker options (`-analyzer-config-help`, `-analyzer-checker-option-help*`) | — | when `csaInspector.clangPath` changes |
 | checker catalog (stable, alpha, developer) | — | when `csaInspector.clangPath` changes |
 | toolchain report | clang path + mtime, extdef-mapping path + mtime | when either setting changes, or *Check Toolchain* |
 | parsed `compile_commands.json` | file path + mtime | automatically |

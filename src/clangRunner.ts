@@ -300,6 +300,18 @@ export class ClangRunner {
     return { stable, alpha, developer };
   }
 
+  /**
+   * Checker options with their types, descriptions and defaults, for stable,
+   * alpha and developer checkers. Each text has the `-analyzer-config-help` layout.
+   */
+  checkerOptionHelp(): Promise<string[]> {
+    return Promise.all([
+      this.cc1Help('-analyzer-checker-option-help'),
+      this.cc1Help('-analyzer-checker-option-help-alpha'),
+      this.cc1Help('-analyzer-checker-option-help-developer'),
+    ]);
+  }
+
   private cc1Help(flag: string): Promise<string> {
     return new Promise((resolve) => {
       execFile(this.cfg.clangPath, ['-cc1', flag], { maxBuffer: 16 * 1024 * 1024 }, (_e, so, se) => resolve(so + se));
