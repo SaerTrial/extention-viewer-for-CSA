@@ -69,6 +69,8 @@ export interface InspectorModel {
     actors: CheckerActor[];
     trimmed: boolean;
   };
+  /** Set when a function was analyzed but no exploded graph could be written. */
+  egraphUnavailable?: string;
   diagnostics: Diagnostic[];
   reports: BugReport[];
   stats: FunctionStats[];

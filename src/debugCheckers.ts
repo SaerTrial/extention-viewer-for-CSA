@@ -13,7 +13,9 @@ export type Coverage =
   /** Shown in the Options tab. */
   | 'options'
   /** Opens an external viewer in clang; replaced by a built-in view. */
-  | 'replaced';
+  | 'replaced'
+  /** No output of its own, and running it would change the analysis; never run. */
+  | 'none';
 
 export interface DebugCheckerCoverage {
   coverage: Coverage;
@@ -94,7 +96,23 @@ export const DEBUG_CHECKERS: Record<string, DebugCheckerCoverage> = {
     summary: 'Test hooks for StdLibraryFunctionsChecker summaries; results in the Reports tab.',
   },
   'debug.StreamTester': { coverage: 'path', tab: 'reports', summary: 'StreamTesterChecker_make_feof_stream / _make_ferror_stream helpers for StreamChecker; results in the Reports tab.' },
+  'debug.DebugLifetimeModeling': {
+    coverage: 'path',
+    tab: 'reports',
+    summary: 'clang_analyzer_dumpLifetimeOriginsOf(x) helper for lifetime annotation modeling (newer clangs); results in the Reports tab.',
+  },
+  'debug.CheckerDocumentation': {
+    coverage: 'none',
+    summary:
+      'Documents the checker interface (clang 19+). Its callbacks are empty, but its evalCall claims every call, so running it would turn all calls into no-ops. CSA Inspector never runs it; debug.AnalysisOrder shows the callbacks in order.',
+  },
 };
+
+/** False for checkers that must never be part of a run (external viewers, debug.CheckerDocumentation). */
+export function isRunnableChecker(name: string): boolean {
+  const c = DEBUG_CHECKERS[name];
+  return !c || (c.coverage !== 'replaced' && c.coverage !== 'none');
+}
 
 export function coverageFor(name: string): DebugCheckerCoverage {
   return (

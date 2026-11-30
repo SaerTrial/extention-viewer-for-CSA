@@ -5,13 +5,14 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, type TestContext } from 'node:test';
 import { ClangRunner, compileFlagsFor, filterCompileFlags, splitCommand } from '../src/clangRunner';
 import { buildCtuIndex } from '../src/ctu';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from '../src/dot';
 import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
 import {
   checkerActivity,
+  egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
   parseCallGraphDump,
@@ -37,6 +38,17 @@ let layout: (dot: string) => string;
 
 function text(r: { stdout: string; stderr: string }) {
   return r.stdout + '\n' + r.stderr;
+}
+
+/** The exploded graph of a run, or skip the test when this clang can't dump one. */
+function egraphOrSkip(t: TestContext, r: { dotPath: string; stderr: string }): string | undefined {
+  if (fs.existsSync(r.dotPath)) {
+    return fs.readFileSync(r.dotPath, 'utf8');
+  }
+  const why = egraphDumpProblem(r.stderr);
+  assert.ok(why, `no exploded graph written:\n${r.stderr.slice(0, 2000)}`);
+  t.skip(why);
+  return undefined;
 }
 
 before(async () => {
@@ -106,15 +118,17 @@ describe('C function views', () => {
     assert.match(layout(cfgToDot(cfg[0])), /id="cfg(-|&#45;)B\d+"/);
   });
 
-  it('exploded graph with program states and ExprInspection output', async () => {
+  it('exploded graph with program states and ExprInspection output', async (t) => {
     const r = await runner.runExplodedGraph(file(), 'compute', false);
-    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    const diags = parseClangDiagnostics(r.stderr);
+    assert.ok(diags.some((d) => d.checker === 'debug.ExprInspection' && /TRUE|FALSE/.test(d.message)));
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
     assert.ok(g.nodes.length > 10);
     assert.ok(g.edges.length >= g.nodes.length - 1);
     assert.equal(g.nodes.filter((n) => n.raw).length, 0, 'every node label parses as JSON');
     assert.ok(g.nodes.some((n) => n.state && (n.state as any).store));
-    const diags = parseClangDiagnostics(r.stderr);
-    assert.ok(diags.some((d) => d.checker === 'debug.ExprInspection' && /TRUE|FALSE/.test(d.message)));
     assert.match(layout(egraphToDot(g)), /id="eg(-|&#45;)Node0x/);
   });
 
@@ -148,7 +162,7 @@ describe('analyzer options', () => {
     assert.equal(opts.find((o) => o.name === 'experimental-enable-naive-ctu-analysis')?.defaultValue, 'false');
   });
 
-  it('merges per-file options over defaults and passes them to clang', async () => {
+  it('merges per-file options over defaults and passes them to clang', async (t) => {
     const file = path.join(fixtures, 'sample.c');
     const eff = effectiveOptions(
       {
@@ -162,13 +176,15 @@ describe('analyzer options', () => {
     // ipa=none: helper() is not inlined, so the egraph never enters it.
     const r = await runner.runExplodedGraph(file, 'compute', false, eff);
     assert.ok(r.args.join(' ').includes('ipa=none'));
-    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
     assert.ok(!g.nodes.some((n) => n.points.some((p) => p.kind === 'CallEnter')));
   });
 });
 
 describe('CTU', () => {
-  it('builds an index that clang can load', async () => {
+  it('builds an index that clang can load', async (t) => {
     const ctuDir = path.join(work, 'ctu');
     const res = await buildCtuIndex({
       clangPath: CLANG,
@@ -177,6 +193,10 @@ describe('CTU', () => {
       ctuDir,
       jobs: 2,
     });
+    if (res.toolMissing) {
+      t.skip(`set CSA_EXTDEF: ${res.toolMissing}`);
+      return;
+    }
     assert.deepEqual(res.failures, []);
     const index = fs.readFileSync(res.indexPath, 'utf8');
     assert.match(index, /c:@F@maybe_null ast\/.*other\.c\.ast/);
@@ -189,6 +209,19 @@ describe('CTU', () => {
       },
     });
     assert.match(r.stderr, /CTU loaded AST file: .*other\.c\.ast/);
+  });
+
+  it('stops before dumping ASTs when clang-extdef-mapping is missing', async () => {
+    const ctuDir = path.join(work, 'ctu-missing');
+    const res = await buildCtuIndex({
+      clangPath: CLANG,
+      extdefMappingPath: path.join(work, 'no-such-clang-extdef-mapping'),
+      compileCommands: path.join(work, 'compile_commands.json'),
+      ctuDir,
+      jobs: 1,
+    });
+    assert.match(res.toolMissing ?? '', /ENOENT/);
+    assert.equal(fs.existsSync(path.join(ctuDir, 'ast')), false);
   });
 });
 
@@ -210,13 +243,30 @@ describe('debug checker coverage', () => {
     assert.ok(all.some((c) => c.name === 'unix.Malloc'));
     assert.ok(all.some((c) => c.name === 'core.UndefinedBinaryOperatorResult' && c.description.length > 0));
   });
+
+  it('never runs external viewers or debug.CheckerDocumentation', async () => {
+    const r = await runner.runExplodedGraph(path.join(fixtures, 'sample.c'), 'compute', false, {
+      analyzerConfig: {},
+      cc1Args: [],
+      extraArgs: [],
+      checkers: ['core', 'debug.ViewExplodedGraph', 'debug.CheckerDocumentation'],
+    });
+    const flag = r.args.find((a) => a.startsWith('-analyzer-checker='));
+    assert.equal(flag, '-analyzer-checker=core');
+    assert.equal(r.code, 0, r.stderr);
+  });
+
+  it('explains a missing exploded graph from a release clang 14 or older', () => {
+    assert.match(egraphDumpProblem('Warning: dumping graph requires assertions\n') ?? '', /clang 15 or newer/);
+    assert.equal(egraphDumpProblem('warning: something else'), undefined);
+  });
 });
 
 describe('checker behavior', () => {
   const file = () => path.join(fixtures, 'leak.c');
   const fo = { analyzerConfig: {}, cc1Args: [], extraArgs: [], checkers: ['core', 'unix.Malloc', 'debug.ExprInspection'] };
 
-  it('groups a report with its bug path, collects stats and printState output', async () => {
+  it('groups a report with its bug path, collects stats and printState output', async (t) => {
     const r = await runner.runExplodedGraph(file(), 'process', false, fo, ['debug.Stats']);
     const diags = parseClangDiagnostics(r.stderr);
     const reports = groupReports(diags).filter((x) => x.checker !== 'debug.Stats');
@@ -234,7 +284,9 @@ describe('checker behavior', () => {
     assert.ok(states.length >= 1);
     assert.ok('store' in states[0]);
 
-    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return;
+    const g = parseExplodedGraphDot(dot);
     const actors = checkerActivity(g);
     const modeling = actors.find((a) => a.name === 'unix.DynamicMemoryModeling');
     assert.ok(modeling && modeling.stateChanges >= 1, 'malloc state changes are tracked');

@@ -54,6 +54,16 @@ if "$clang" -cc1 -analyzer-checker-help 2>/dev/null | grep -q 'optin.taint.Gener
   taint="optin.taint.GenericTaint"
 fi
 
+# Can this clang dump the exploded graph? Release builds of clang 14 and older can't.
+probe="$(mktemp -d)"
+printf 'int f(int x) { return x + 1; }\n' > "$probe/p.c"
+egraph="yes"
+if ! "$clang" --analyze -Xclang -analyzer-checker=core -Xclang "-analyzer-dump-egraph=$probe/p.dot" \
+     -o "$probe/p.plist" "$probe/p.c" >/dev/null 2>&1 || [ ! -s "$probe/p.dot" ]; then
+  egraph="no: this clang can't dump it (use clang 15+ or a build with assertions)"
+fi
+rm -rf "$probe"
+
 mkdir -p "$target"
 target="$(cd "$target" && pwd)"
 if [ "$target" != "$here" ]; then
@@ -111,6 +121,7 @@ CSA Inspector demo ready in $target
   clang:                $clang ($version)
   clang-extdef-mapping: ${extdef:-not found (needed only for the CTU index)}
   taint checker:        $taint
+  exploded graph:       $egraph
 
 Open that folder in VS Code (Remote-SSH on this machine), open src/buffer.c,
 put the cursor in fill_buffer and run "CSA Inspector: Inspect Function at Cursor".

@@ -488,7 +488,7 @@
   // ---------- Exploded graph ----------
   function tabEGraph(m) {
     const eg = m.egraph;
-    if (!eg) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, 'No exploded graph was written (the function may not have been analyzed path-sensitively). See the Raw tab.'));
+    if (!eg) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, m.egraphUnavailable || 'No exploded graph was written (the function may not have been analyzed path-sensitively). See the Raw tab.'));
     const byId = new Map(eg.nodes.map((n) => [n.id, n]));
     const preds = new Map();
     for (const [a, b] of eg.edges) {
@@ -731,7 +731,8 @@
 
   // ---------- Checkers ----------
   function tabCheckers(m) {
-    const all = (m.catalog && m.catalog.all) || [];
+    const neverRun = new Set(((m.catalog && m.catalog.debug) || []).filter((d) => d.coverage === 'replaced' || d.coverage === 'none').map((d) => d.name));
+    const all = ((m.catalog && m.catalog.all) || []).filter((c) => !neverRun.has(c.name));
     if (!S.checkerDraft) S.checkerDraft = [...m.pathCheckers];
     const draft = S.checkerDraft;
     const changed = JSON.stringify(draft) !== JSON.stringify(m.pathCheckers);
@@ -777,7 +778,7 @@
         actor.events.length > 400 ? el('p', { class: 'note' }, `${actor.events.length - 400} more events not shown.`) : null,
       );
     } else {
-      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph. Add checkers on the left and re-run.' : 'No exploded graph for this function.'));
+      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph. Add checkers on the left and re-run.' : (m.egraphUnavailable || 'No exploded graph for this function.')));
     }
 
     const left = el('div', { class: 'pane narrow' },
@@ -808,7 +809,7 @@
   }
 
   // ---------- Debug checkers ----------
-  const COVERAGE_LABEL = { view: 'built-in view', replaced: 'replaced by a view', trace: 'trace', path: 'run with path checkers', options: 'Options tab' };
+  const COVERAGE_LABEL = { view: 'built-in view', replaced: 'replaced by a view', trace: 'trace', path: 'run with path checkers', options: 'Options tab', none: 'never run' };
   function tabDebug(m) {
     const cat = (m.catalog && m.catalog.debug) || [];
     if (!S.debugSel && cat.length) S.debugSel = cat.find((d) => d.coverage === 'trace' && d.inThisClang)?.name || cat[0].name;

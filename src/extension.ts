@@ -31,6 +31,7 @@ import {
   checkerActivity,
   groupReports,
   parseAnalyzedFunctions,
+  egraphDumpProblem,
   parseCallGraphDump,
   parseCfgDump,
   parseCheckerHelp,
@@ -381,6 +382,7 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         canGoBack: history.length > 0,
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
         egraph: egraphModel,
+        egraphUnavailable: fn && !egraphModel ? egraphDumpProblem(eg.stderr) : undefined,
         diagnostics: diags,
         reports,
         stats,
@@ -544,6 +546,9 @@ async function runDebugCheckerOnce(checker: string) {
     panel.showTab(cov.tab ?? 'cfg');
     return;
   }
+  if (cov.coverage === 'none') {
+    return;
+  }
   panel.send({ type: 'debugRunning', checker });
   const r = getRunner(file);
   const fo = fileOptionsFor(file);
@@ -611,8 +616,19 @@ async function buildCtu(): Promise<void> {
       });
     },
   );
+  if (result.toolMissing) {
+    vscode.window.showErrorMessage(`CSA Inspector: ${result.toolMissing}`);
+    return;
+  }
   for (const f of result.failures) {
     output.appendLine(`[ctu] failed: ${f.file}\n${f.error}`);
+  }
+  if (result.mappedSymbols === 0) {
+    output.show(true);
+    vscode.window.showWarningMessage(
+      `CSA Inspector: the CTU index is empty (${result.failures.length} failures, see the output), so CTU was not turned on.`,
+    );
+    return;
   }
   // Point the project defaults at the new index so the next run uses CTU.
   const opts = safeLoadOptions(root);

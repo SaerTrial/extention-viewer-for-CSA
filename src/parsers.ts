@@ -325,6 +325,21 @@ export function parseExplodedGraphDot(dot: string): EGraph {
 }
 
 /** One-line summary of a program point for graph labels. */
+/**
+ * Why -analyzer-dump-egraph wrote no file, when clang says so. Release builds of
+ * clang 14 and older print this warning instead of dumping the graph.
+ */
+export function egraphDumpProblem(output: string): string | undefined {
+  if (/dumping graph requires assertions/.test(output)) {
+    return (
+      'This clang cannot dump the exploded graph: it was built without assertions, and clang 14 and older ' +
+      'need them for the dump. Reports, stats and the other views still work. For the exploded graph and ' +
+      'the checker timelines, use clang 15 or newer, or a clang built with LLVM_ENABLE_ASSERTIONS=ON.'
+    );
+  }
+  return undefined;
+}
+
 export function summarizePoint(p: ProgramPoint): string {
   switch (p.kind) {
     case 'Statement': {

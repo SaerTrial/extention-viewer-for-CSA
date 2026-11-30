@@ -151,6 +151,16 @@ remote host needs no Graphviz.
 3. Set `csaInspector.clangPath` in the *Remote* settings tab to the clang you want
    to debug, for example your own `~/llvm-project/build/bin/clang`.
 
+### Which clang
+
+* The exploded graph (and with it the checker timelines) needs clang 15 or newer,
+  or any clang built with `LLVM_ENABLE_ASSERTIONS=ON`. Release builds of clang 14
+  and older print `Warning: dumping graph requires assertions` instead; the
+  Exploded graph and Checkers tabs then say so, and the other views work.
+* CTU needs the `clang-extdef-mapping` of the same version
+  (`csaInspector.extdefMappingPath`). Ubuntu ships it in `clang-tools-<version>`;
+  the LLVM release archives have it in `bin/`.
+
 ## Settings
 
 | Setting | Default | |
@@ -190,7 +200,8 @@ then see their output and their reports.
 | `debug.ConfigDumper` | Options tab: the effective `-analyzer-config`. Checker options (`unix.DynamicMemoryModeling:Optimistic`, …) become editable. |
 | `debug.TaintTest` | Run once, or add to the run. Tainted expressions show up as reports. It needs a taint checker in the run. |
 | `debug.ReportStmts` | Run once, or add to the run. Gives one report per statement. |
-| `debug.ErrnoTest`, `debug.DebugContainerModeling`, `debug.DebugIteratorModeling`, `debug.StdCLibraryFunctionsTester`, `debug.StreamTester` | Add to the run. Their test helpers report in the Reports tab. |
+| `debug.ErrnoTest`, `debug.DebugContainerModeling`, `debug.DebugIteratorModeling`, `debug.StdCLibraryFunctionsTester`, `debug.StreamTester`, `debug.DebugLifetimeModeling` | Add to the run. Their test helpers report in the Reports tab. |
+| `debug.CheckerDocumentation` (clang 19+) | Never run. Its callbacks are empty, but its `evalCall` claims every call, so it would turn all calls into no-ops. `debug.AnalysisOrder` shows the callbacks instead. |
 
 ## How it runs clang
 
@@ -212,6 +223,8 @@ node test/fixtures/make-compile-commands.js       # compile_commands.json for th
 
 Press F5 in VS Code to start an Extension Development Host on `test/fixtures`.
 
-Tested with clang 18. The parsers follow the text formats of the `debug.*`
-checkers, which change from time to time between LLVM releases. If a view is
-empty, the Raw tab shows what clang printed.
+Tested with clang 18, and checked with clang 13 and 19. Tests that need the
+exploded graph or `clang-extdef-mapping` are skipped, with the reason, when the
+clang under test can't provide them. The parsers follow the text formats of the
+`debug.*` checkers, which change from time to time between LLVM releases. If a
+view is empty, the Raw tab shows what clang printed.

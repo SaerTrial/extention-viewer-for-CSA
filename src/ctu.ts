@@ -24,6 +24,18 @@ export interface CtuBuildResult {
   astCount: number;
   failures: { file: string; error: string }[];
   mappedSymbols: number;
+  /** Set when clang-extdef-mapping can't be run at all; nothing was built. */
+  toolMissing?: string;
+}
+
+/** ENOENT / EACCES when `cmd` can't be started. */
+function cannotStart(cmd: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(cmd, ['--version'], (err) => {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      resolve(code === 'ENOENT' || code === 'EACCES' ? code : undefined);
+    });
+  });
 }
 
 function exec(cmd: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -43,6 +55,19 @@ function astPathFor(ctuDir: string, absSource: string): { abs: string; rel: stri
 }
 
 export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult> {
+  // Check the mapping tool first, so a missing one doesn't cost a full AST dump.
+  const problem = await cannotStart(o.extdefMappingPath);
+  if (problem) {
+    return {
+      indexPath: '',
+      astCount: 0,
+      failures: [],
+      mappedSymbols: 0,
+      toolMissing:
+        `can't run clang-extdef-mapping ("${o.extdefMappingPath}": ${problem}). Use the one that matches your clang ` +
+        '(Ubuntu: package clang-tools-<version>; LLVM release archives: bin/) and set csaInspector.extdefMappingPath.',
+    };
+  }
   const entries: CompileEntry[] = readCompileCommands(o.compileCommands);
   fs.mkdirSync(o.ctuDir, { recursive: true });
   const failures: CtuBuildResult['failures'] = [];

@@ -4,6 +4,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isRunnableChecker } from './debugCheckers';
 import { analyzerConfigFlags } from './options';
 
 export interface RunnerConfig {
@@ -250,7 +251,7 @@ export class ClangRunner {
     extraCheckers: string[] = [],
   ): Promise<RunResult & { dotPath: string }> {
     const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
-    const checkers = [...new Set([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers])];
+    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
     const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`];
     if (trim) {
       flags.push('-trim-egraph');
@@ -291,11 +292,17 @@ export class ClangRunner {
     analyzeFunction: string | undefined,
     fileOptions?: FileOptions,
   ): Promise<RunResult> {
-    const checkers = [...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers];
+    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
     const fo: FileOptions = {
       ...(fileOptions ?? NO_FILE_OPTIONS),
       analyzerConfig: { ...(fileOptions?.analyzerConfig ?? {}), ...extraConfig },
     };
-    return this.run(file, [`-analyzer-checker=${[...new Set(checkers)].join(',')}`], { analyzeFunction, fileOptions: fo });
+    return this.run(file, [`-analyzer-checker=${checkers.join(',')}`], { analyzeFunction, fileOptions: fo });
+  }
+
+  /** Dedupe and drop checkers that must never run (debug.View*, debug.CheckerDocumentation). */
+  private runnable(checkers: string[]): string[] {
+    const list = [...new Set(checkers)].filter(isRunnableChecker);
+    return list.length ? list : ['core'];
   }
 }

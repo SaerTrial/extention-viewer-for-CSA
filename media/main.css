@@ -131,3 +131,4 @@ ol.timeline li.state > .link:first-child { color: #b388ff; }
 .badge.cov-trace { background: #7b3fd055; color: inherit; }
 .badge.cov-path { background: #2e7d3255; color: inherit; }
 .badge.cov-options { background: #b2770055; color: inherit; }
+.badge.cov-none { background: #8884; color: inherit; }
