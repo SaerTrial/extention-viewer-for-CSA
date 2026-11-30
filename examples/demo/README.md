@@ -1,0 +1,24 @@
+# CSA Inspector demo project
+
+A small C/C++ project with known analyzer findings, for trying CSA Inspector.
+
+```sh
+examples/demo/setup.sh --clang /path/to/your/clang ~/Development/csa-inspector-demo
+```
+
+`setup.sh` copies the project, writes `compile_commands.json` with absolute paths,
+and writes `.vscode/settings.json` (which clang to use) and
+`.vscode/csa-inspector.json` (per-file checkers). Open the folder in VS Code
+(with Remote-SSH, on the machine where clang lives).
+
+| File | What to look at |
+| --- | --- |
+| `src/buffer.c` | `unix.Malloc`: a leak on an error path and a use after free. **Checkers** tab → `unix.DynamicMemoryModeling` timeline (Allocated → Released). **Reports** → step through both paths. |
+| `src/report.c` | `core.DivideZero` that only CTU finds, because `scale_factor()` is in `table.c`. **Options** → *Build CTU index*, re-run, and the bug path steps into `table.c`. |
+| `src/inspect.c` | `debug.ExprInspection`: `clang_analyzer_eval`, `dump`, `explain`, `numTimesReached`, `printState`. Results and the state tree are in **Reports**. |
+| `src/loops.c` | Budget: at default settings the loop hits the block visit limit (`-analyzer-max-loop`, 4 by default), and the header and the Reports tab show where the analyzer stopped. Add the -cc1 flags `-analyzer-max-loop` and `16` in **Options** and the node budget (`max-nodes`) runs out instead. |
+| `src/taint.c` | Taint: an index from `getenv` used unchecked. `debug.TaintTest` marks every tainted expression. |
+| `src/shapes.cpp` | C++ names and overloads in the **Call graph**. A division by zero is reached through an inlined method. |
+| `src/main.c` | Calls the rest; a good start for the call graph. |
+
+`make` builds the program, but the analysis doesn't need a build.

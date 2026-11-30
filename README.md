@@ -22,6 +22,22 @@ in a panel beside your code.
 Every `debug.*` checker of your clang is listed in the **Debug checkers** tab. See
 [Debug checker coverage](#debug-checker-coverage) for how each one is shown.
 
+## Try it
+
+On the machine where your clang is (the SSH host, if you use Remote-SSH):
+
+```sh
+git clone https://github.com/SaerTrial/extention-viewer-for-CSA
+cd extention-viewer-for-CSA
+scripts/install-vscode-server.sh     # builds the extension, installs it into the VS Code Server
+examples/demo/setup.sh --clang /path/to/clang ~/csa-inspector-demo
+```
+
+Open `~/csa-inspector-demo` in VS Code (over Remote-SSH) and follow
+[examples/demo/README.md](examples/demo/README.md). It has a leak and a use after
+free, a bug that only CTU finds, taint, a loop that runs out of budget and
+`clang_analyzer_*` calls.
+
 ## Using it
 
 1. Open the project folder. The extension reads `compile_commands.json` from the
@@ -129,8 +145,9 @@ layout runs locally in the webview (Graphviz compiled to WebAssembly), so the
 remote host needs no Graphviz.
 
 1. Connect to the host with Remote-SSH and open the project folder there.
-2. Install CSA Inspector **in the SSH host** (the Extensions view offers
-   "Install in SSH: <host>").
+2. Install CSA Inspector **in the SSH host**: run `scripts/install-vscode-server.sh`
+   in a checkout on the host, or run "Extensions: Install from VSIX..." in the
+   Remote-SSH window (the Extensions view shows it under "SSH: <host>").
 3. Set `csaInspector.clangPath` in the *Remote* settings tab to the clang you want
    to debug, for example your own `~/llvm-project/build/bin/clang`.
 

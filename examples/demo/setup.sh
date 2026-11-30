@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Set up the CSA Inspector demo project.
+#
+#   examples/demo/setup.sh [--clang /path/to/clang] [TARGET_DIR]
+#
+# Copies the demo to TARGET_DIR (default: ./csa-inspector-demo), writes a
+# compile_commands.json with absolute paths, and writes .vscode/settings.json
+# (which clang to use) and .vscode/csa-inspector.json (demo analyzer options).
+# Existing .vscode files are kept unless --clang is given (settings.json) or
+# --force is given (both).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+clang="${CSA_CLANG:-}"
+target=""
+force=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --clang) clang="$2"; explicit_clang=1; shift 2 ;;
+    --force) force=1; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *) target="$1"; shift ;;
+  esac
+done
+target="${target:-$PWD/csa-inspector-demo}"
+
+# Pick a clang: --clang, $CSA_CLANG, `clang`, then the newest clang-NN on PATH.
+if [ -z "$clang" ]; then
+  if command -v clang >/dev/null 2>&1; then
+    clang="$(command -v clang)"
+  else
+    clang="$(compgen -c clang- | grep -E '^clang-[0-9]+$' | sort -t- -k2 -n | tail -1 || true)"
+    [ -n "$clang" ] && clang="$(command -v "$clang")"
+  fi
+fi
+if [ -z "$clang" ] || ! "$clang" --version >/dev/null 2>&1; then
+  echo "error: no working clang found; pass --clang /path/to/clang" >&2
+  exit 1
+fi
+clang="$(cd "$(dirname "$clang")" && pwd)/$(basename "$clang")"
+version="$("$clang" --version | head -1)"
+major="$(echo "$version" | grep -oE 'version [0-9]+' | grep -oE '[0-9]+' || true)"
+
+# clang-extdef-mapping (for the CTU index): next to clang, then on PATH.
+extdef=""
+for cand in "$(dirname "$clang")/clang-extdef-mapping" "$(dirname "$clang")/clang-extdef-mapping-$major" \
+            "$(command -v "clang-extdef-mapping-$major" 2>/dev/null || true)" "$(command -v clang-extdef-mapping 2>/dev/null || true)"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then extdef="$cand"; break; fi
+done
+
+# The taint checker was renamed (alpha.security.taint.TaintPropagation -> optin.taint.GenericTaint).
+taint="alpha.security.taint.TaintPropagation"
+if "$clang" -cc1 -analyzer-checker-help 2>/dev/null | grep -q 'optin.taint.GenericTaint'; then
+  taint="optin.taint.GenericTaint"
+fi
+
+mkdir -p "$target"
+target="$(cd "$target" && pwd)"
+if [ "$target" != "$here" ]; then
+  cp -R "$here/src" "$here/include" "$here/Makefile" "$here/README.md" "$target/"
+fi
+
+# compile_commands.json with absolute paths.
+{
+  echo "["
+  first=1
+  for f in "$target"/src/*.c "$target"/src/*.cpp; do
+    [ -e "$f" ] || continue
+    rel="src/$(basename "$f")"
+    case "$f" in
+      *.cpp) args="\"c++\", \"-std=c++17\"" ;;
+      *) args="\"cc\", \"-std=c11\"" ;;
+    esac
+    [ $first = 1 ] || echo ","
+    first=0
+    printf '  {"directory": "%s", "file": "%s", "arguments": [%s, "-Iinclude", "-Wall", "-O0", "-g", "-c", "%s", "-o", "%s.o"]}' \
+      "$target" "$rel" "$args" "$rel" "${rel%.*}"
+  done
+  echo
+  echo "]"
+} > "$target/compile_commands.json"
+
+mkdir -p "$target/.vscode"
+if [ ! -e "$target/.vscode/settings.json" ] || [ "${explicit_clang:-0}" = 1 ] || [ $force = 1 ]; then
+  cat > "$target/.vscode/settings.json" <<JSON
+{
+  "csaInspector.clangPath": "$clang",
+  "csaInspector.extdefMappingPath": "${extdef:-clang-extdef-mapping}",
+  "csaInspector.compileCommandsPath": "compile_commands.json"
+}
+JSON
+fi
+if [ ! -e "$target/.vscode/csa-inspector.json" ] || [ $force = 1 ]; then
+  cat > "$target/.vscode/csa-inspector.json" <<JSON
+{
+  "defaults": {
+    "analyzerConfig": {}
+  },
+  "files": {
+    "src/buffer.c": { "checkers": ["core", "unix.Malloc", "debug.ExprInspection"] },
+    "src/taint.c": { "checkers": ["core", "$taint", "debug.TaintTest"] },
+    "src/inspect.c": { "checkers": ["core", "debug.ExprInspection"] },
+    "src/shapes.cpp": { "checkers": ["core", "cplusplus"] }
+  }
+}
+JSON
+fi
+
+cat <<MSG
+CSA Inspector demo ready in $target
+  clang:                $clang ($version)
+  clang-extdef-mapping: ${extdef:-not found (needed only for the CTU index)}
+  taint checker:        $taint
+
+Open that folder in VS Code (Remote-SSH on this machine), open src/buffer.c,
+put the cursor in fill_buffer and run "CSA Inspector: Inspect Function at Cursor".
+MSG

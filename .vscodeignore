@@ -4,3 +4,8 @@ out/test/**
 node_modules/**
 tsconfig.json
 **/*.map
+examples/**
+scripts/**
+.vscode/**
+.gitignore
+*.vsix
