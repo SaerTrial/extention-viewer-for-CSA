@@ -1,0 +1,186 @@
+// End-to-end checks of the non-VS Code parts: run the real clang, parse every
+// dump, generate dot and lay it out with the same Graphviz wasm the webview uses.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { ClangRunner, compileFlagsFor, filterCompileFlags, splitCommand } from '../src/clangRunner';
+import { buildCtuIndex } from '../src/ctu';
+import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from '../src/dot';
+import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
+import {
+  parseAnalyzedFunctions,
+  parseCallGraphDump,
+  parseCfgDump,
+  parseClangDiagnostics,
+  parseExplodedGraphDot,
+  parseLivenessDump,
+  parsePairsDump,
+} from '../src/parsers';
+
+const CLANG = process.env.CSA_CLANG || 'clang';
+const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
+const root = path.resolve(__dirname, '..', '..');
+const fixtures = path.join(root, 'test', 'fixtures', 'src');
+let work: string;
+let runner: ClangRunner;
+let layout: (dot: string) => string;
+
+function text(r: { stdout: string; stderr: string }) {
+  return r.stdout + '\n' + r.stderr;
+}
+
+before(async () => {
+  work = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-test-'));
+  const cc = path.join(work, 'compile_commands.json');
+  execFileSync('node', [path.join(root, 'test', 'fixtures', 'make-compile-commands.js'), cc]);
+  runner = new ClangRunner({
+    clangPath: CLANG,
+    extraArgs: [],
+    pathCheckers: ['core', 'debug.ExprInspection'],
+    compileCommands: cc,
+    workspaceRoots: [work],
+    timeoutMs: 60_000,
+  });
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const dynImport = new Function('s', 'return import(s)') as (s: string) => Promise<any>;
+  const { Graphviz } = await dynImport(path.join(root, 'node_modules/@hpcc-js/wasm-graphviz/dist/index.js'));
+  const gv = await Graphviz.load();
+  layout = (dot) => gv.dot(dot);
+});
+
+after(() => {
+  runner.dispose();
+  fs.rmSync(work, { recursive: true, force: true });
+});
+
+describe('compile_commands handling', () => {
+  it('splits and filters a command', () => {
+    const argv = splitCommand('cc -DA="x y" -I inc -c foo.c -o foo.o -MD -MF foo.d');
+    assert.deepEqual(filterCompileFlags(argv, 'foo.c', '/p'), ['-DA=x y', '-I', 'inc']);
+  });
+  it('finds the entry for a fixture', () => {
+    const r = compileFlagsFor(runner.config, path.join(fixtures, 'sample.c'));
+    assert.equal(r.fromCompileDb, true);
+    assert.ok(r.flags.includes('-DCSA_FIXTURE=1'));
+  });
+});
+
+describe('C function views', () => {
+  const file = () => path.join(fixtures, 'sample.c');
+
+  it('lists analyzable functions', async () => {
+    const fns = parseAnalyzedFunctions(text(await runner.listFunctions(file())));
+    assert.deepEqual(fns.sort(), ['compute', 'deref', 'helper']);
+  });
+
+  it('CFG + liveness + dominators for one function', async () => {
+    const cfg = parseCfgDump(text(await runner.runDebugChecker(file(), 'debug.DumpCFG', 'compute')));
+    assert.equal(cfg.length, 1);
+    assert.match(cfg[0].signature, /compute/);
+    const entry = cfg[0].blocks.find((b) => b.isEntry)!;
+    assert.ok(entry && entry.succs.length === 1);
+    assert.ok(cfg[0].blocks.some((b) => b.terminator?.startsWith('if')));
+    assert.ok(cfg[0].blocks.some((b) => b.terminator?.startsWith('for')));
+
+    const lv = parseLivenessDump(text(await runner.runDebugChecker(file(), 'debug.DumpLiveVars', 'compute')));
+    assert.equal(lv.length, 1);
+    assert.ok(lv[0].some((e) => e.items.some((i) => i.name === 'b')));
+
+    const dom = parsePairsDump(text(await runner.runDebugChecker(file(), 'debug.DumpDominators', 'compute')));
+    assert.equal(dom.length, 1);
+    assert.equal(dom[0].pairs.length, cfg[0].blocks.length);
+
+    for (const dot of [cfgToDot(cfg[0]), cfgToDot(cfg[0], { liveVars: lv[0] }), pairsToDot(dom[0], cfg[0])]) {
+      assert.match(layout(dot), /<svg/);
+    }
+    assert.match(layout(cfgToDot(cfg[0])), /id="cfg(-|&#45;)B\d+"/);
+  });
+
+  it('exploded graph with program states and ExprInspection output', async () => {
+    const r = await runner.runExplodedGraph(file(), 'compute', false);
+    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    assert.ok(g.nodes.length > 10);
+    assert.ok(g.edges.length >= g.nodes.length - 1);
+    assert.equal(g.nodes.filter((n) => n.raw).length, 0, 'every node label parses as JSON');
+    assert.ok(g.nodes.some((n) => n.state && (n.state as any).store));
+    const diags = parseClangDiagnostics(r.stderr);
+    assert.ok(diags.some((d) => d.checker === 'debug.ExprInspection' && /TRUE|FALSE/.test(d.message)));
+    assert.match(layout(egraphToDot(g)), /id="eg(-|&#45;)Node0x/);
+  });
+
+  it('call graph of the TU', async () => {
+    const cg = parseCallGraphDump(text(await runner.runDebugChecker(file(), 'debug.DumpCallGraph')));
+    assert.ok(cg.edges.some((e) => e.caller === 'compute' && e.callee === 'helper'));
+    const svg = layout(callGraphToDot(cg.nodes, cg.edges, 'compute', ['compute', 'helper', 'deref']));
+    assert.match(svg, /id="cg(-|&#45;)compute"/);
+  });
+});
+
+describe('C++', () => {
+  it('uses qualified analyzer names and drills into overloads', async () => {
+    const file = path.join(fixtures, 'shapes.cpp');
+    const fns = parseAnalyzedFunctions(text(await runner.listFunctions(file)));
+    assert.ok(fns.includes('geo::area(int)'));
+    assert.ok(fns.includes('geo::Rect::size()'));
+    const cfg = parseCfgDump(text(await runner.runDebugChecker(file, 'debug.DumpCFG', 'geo::Rect::size()')));
+    assert.equal(cfg.length, 1);
+    const cg = parseCallGraphDump(text(await runner.runDebugChecker(file, 'debug.DumpCallGraph')));
+    assert.ok(cg.edges.some((e) => e.caller === 'main' && e.callee === 'geo::Rect::size'));
+  });
+});
+
+describe('analyzer options', () => {
+  it('parses -analyzer-config-help', async () => {
+    const opts = parseAnalyzerConfigHelp(await runner.configHelp());
+    const ipa = opts.find((o) => o.name === 'ipa');
+    assert.equal(ipa?.type, 'string');
+    assert.ok(opts.find((o) => o.name === 'max-inlinable-size'));
+    assert.equal(opts.find((o) => o.name === 'experimental-enable-naive-ctu-analysis')?.defaultValue, 'false');
+  });
+
+  it('merges per-file options over defaults and passes them to clang', async () => {
+    const file = path.join(fixtures, 'sample.c');
+    const eff = effectiveOptions(
+      {
+        defaults: { analyzerConfig: { ipa: 'inlining', 'max-nodes': '1000' } },
+        files: { 'src/sample.c': { analyzerConfig: { ipa: 'none' } } },
+      },
+      path.join(root, 'test', 'fixtures'),
+      file,
+    );
+    assert.deepEqual(eff.analyzerConfig, { ipa: 'none', 'max-nodes': '1000' });
+    // ipa=none: helper() is not inlined, so the egraph never enters it.
+    const r = await runner.runExplodedGraph(file, 'compute', false, eff);
+    assert.ok(r.args.join(' ').includes('ipa=none'));
+    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    assert.ok(!g.nodes.some((n) => n.points.some((p) => p.kind === 'CallEnter')));
+  });
+});
+
+describe('CTU', () => {
+  it('builds an index that clang can load', async () => {
+    const ctuDir = path.join(work, 'ctu');
+    const res = await buildCtuIndex({
+      clangPath: CLANG,
+      extdefMappingPath: EXTDEF,
+      compileCommands: path.join(work, 'compile_commands.json'),
+      ctuDir,
+      jobs: 2,
+    });
+    assert.deepEqual(res.failures, []);
+    const index = fs.readFileSync(res.indexPath, 'utf8');
+    assert.match(index, /c:@F@maybe_null ast\/.*other\.c\.ast/);
+    const r = await runner.run(path.join(fixtures, 'sample.c'), ['-analyzer-checker=core'], {
+      analyzeFunction: 'deref',
+      fileOptions: {
+        analyzerConfig: { 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': ctuDir, 'display-ctu-progress': 'true' },
+        cc1Args: [],
+        extraArgs: [],
+      },
+    });
+    assert.match(r.stderr, /CTU loaded AST file: .*other\.c\.ast/);
+  });
+});

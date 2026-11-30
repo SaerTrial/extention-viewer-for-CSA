@@ -1,0 +1,169 @@
+{
+  "name": "csa-inspector",
+  "displayName": "CSA Inspector",
+  "description": "Inspect Clang Static Analyzer internals (call graph, CFG, liveness, dominators, exploded graph, program states) next to your code.",
+  "version": "0.1.0",
+  "publisher": "saertrial",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SaerTrial/extention-viewer-for-CSA"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Programming Languages",
+    "Visualization"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "onLanguage:objective-c",
+    "onLanguage:objective-cpp"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "csaInspector.inspectFunction",
+        "title": "Inspect Function at Cursor",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.pickFunction",
+        "title": "Inspect Function…",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.showCallGraph",
+        "title": "Show Call Graph of File",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.openFromCompileDb",
+        "title": "Open Translation Unit from compile_commands.json…",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.editFileOptions",
+        "title": "Edit Analyzer Options for This File",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.buildCtuIndex",
+        "title": "Build CTU Index",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.refresh",
+        "title": "Re-run Analysis",
+        "category": "CSA Inspector"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "csaInspector.inspectFunction",
+          "when": "editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
+          "group": "navigation@90"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "csaInspector.inspectFunction",
+        "key": "ctrl+alt+i",
+        "mac": "cmd+alt+i",
+        "when": "editorTextFocus && editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/"
+      }
+    ],
+    "configuration": {
+      "title": "CSA Inspector",
+      "properties": {
+        "csaInspector.clangPath": {
+          "type": "string",
+          "default": "clang",
+          "description": "clang used for analysis (on the remote host when using Remote-SSH). Use your own build, e.g. ~/llvm-project/build/bin/clang."
+        },
+        "csaInspector.compileCommandsPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to compile_commands.json (absolute or relative to the workspace folder). Empty: look in the workspace root, build/, out/ and cmake-build-debug/."
+        },
+        "csaInspector.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra driver flags for every run, after the compile_commands.json flags."
+        },
+        "csaInspector.pathSensitiveCheckers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "core",
+            "debug.ExprInspection"
+          ],
+          "description": "Checkers enabled for the path-sensitive run that produces the exploded graph."
+        },
+        "csaInspector.trimExplodedGraph": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass -trim-egraph so the exploded graph only keeps paths to bug reports."
+        },
+        "csaInspector.maxExplodedGraphNodes": {
+          "type": "number",
+          "default": 2000,
+          "description": "Above this many nodes the exploded graph is shown as a searchable list only."
+        },
+        "csaInspector.refreshOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Re-run when the inspected file or the options file is saved."
+        },
+        "csaInspector.timeoutSeconds": {
+          "type": "number",
+          "default": 120,
+          "description": "Timeout for each clang run."
+        },
+        "csaInspector.ctuDir": {
+          "type": "string",
+          "default": ".csa-ctu",
+          "description": "Where Build CTU Index writes ASTs and externalDefMap.txt (relative to the workspace folder)."
+        },
+        "csaInspector.extdefMappingPath": {
+          "type": "string",
+          "default": "clang-extdef-mapping",
+          "description": "clang-extdef-mapping binary (must match clangPath version)."
+        },
+        "csaInspector.ctuJobs": {
+          "type": "number",
+          "default": 0,
+          "description": "Parallel AST dumps when building the CTU index. 0 = number of CPUs."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "copy-media": "node -e \"require('fs').copyFileSync('node_modules/@hpcc-js/wasm-graphviz/dist/index.js','media/graphviz.js')\"",
+    "compile": "npm run copy-media && tsc -p .",
+    "watch": "tsc -watch -p .",
+    "test": "npm run compile && node --test out/test/*.test.js",
+    "vscode:prepublish": "npm run compile",
+    "package": "npx @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@hpcc-js/wasm-graphviz": "^1.30.0",
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,6 @@
+node_modules/
+out/
+media/graphviz.js
+*.vsix
+.csa-ctu/
+test/fixtures/compile_commands.json

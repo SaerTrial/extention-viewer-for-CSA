@@ -1,0 +1,145 @@
+import * as vscode from 'vscode';
+import type { FileOptions } from './clangRunner';
+import type { AnalyzerConfigOption, OptionSet } from './options';
+import type { CallGraphEdge, CfgBlock, Diagnostic, EGraphNode, LivenessEntry } from './parsers';
+
+export interface OptionsModel {
+  workspaceRoot?: string;
+  optionsFile?: string;
+  fileKey?: string;
+  defaults: OptionSet;
+  file: OptionSet;
+  effective: FileOptions;
+  available: AnalyzerConfigOption[];
+  featured: string[];
+  compileCommands?: string;
+  fromCompileDb: boolean;
+  compileFlags: string[];
+  pathCheckers: string[];
+}
+
+export interface InspectorModel {
+  file: string;
+  fileName: string;
+  functionName?: string;
+  functions: string[];
+  canGoBack: boolean;
+  initialTab?: string;
+  options: OptionsModel;
+  cfg?: { signature: string; blocks: CfgBlock[]; dot: string; dotWithLiveness: string };
+  liveness: { vars: LivenessEntry[]; exprs: LivenessEntry[] };
+  trees: { title: string; pairs: [number, number][]; dot: string }[];
+  callGraph: { dot: string; nodes: string[]; edges: CallGraphEdge[] };
+  egraph?: {
+    dotPath: string;
+    nodeCount: number;
+    tooLarge: boolean;
+    dot: string;
+    nodes: EGraphNode[];
+    edges: [string, string][];
+  };
+  diagnostics: Diagnostic[];
+  raw: { name: string; command: string; exitCode: number | null; output: string }[];
+}
+
+type Handler = (msg: { type: string; [k: string]: unknown }) => void;
+
+/** The single "CSA Inspector" webview, opened beside the editor. */
+export class InspectorPanel {
+  private static ctx: vscode.ExtensionContext;
+  static current: InspectorPanel | undefined;
+  private ready = false;
+  private pending: unknown[] = [];
+
+  static init(ctx: vscode.ExtensionContext) {
+    InspectorPanel.ctx = ctx;
+  }
+
+  static isOpen(): boolean {
+    return !!InspectorPanel.current;
+  }
+
+  static show(onMessage: Handler): InspectorPanel {
+    if (InspectorPanel.current) {
+      InspectorPanel.current.panel.reveal(vscode.ViewColumn.Beside, true);
+      return InspectorPanel.current;
+    }
+    const media = vscode.Uri.joinPath(InspectorPanel.ctx.extensionUri, 'media');
+    const panel = vscode.window.createWebviewPanel(
+      'csaInspector',
+      'CSA Inspector',
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] },
+    );
+    InspectorPanel.current = new InspectorPanel(panel, media, onMessage);
+    return InspectorPanel.current;
+  }
+
+  private constructor(
+    private panel: vscode.WebviewPanel,
+    media: vscode.Uri,
+    onMessage: Handler,
+  ) {
+    const wv = panel.webview;
+    const uri = (f: string) => wv.asWebviewUri(vscode.Uri.joinPath(media, f)).toString();
+    const nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    wv.html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${wv.cspSource} data:; style-src ${wv.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval' ${wv.cspSource}; connect-src ${wv.cspSource};">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${uri('main.css')}">
+<title>CSA Inspector</title>
+</head>
+<body>
+<div id="app"><div class="empty">Run <b>CSA Inspector: Inspect Function at Cursor</b> from a C/C++ file.</div></div>
+<script nonce="${nonce}" type="module">
+  import { Graphviz } from '${uri('graphviz.js')}';
+  window.__graphvizPromise = Graphviz.load();
+</script>
+<script nonce="${nonce}" src="${uri('main.js')}"></script>
+</body>
+</html>`;
+    wv.onDidReceiveMessage((m) => {
+      if (m?.type === 'ready') {
+        this.ready = true;
+        for (const p of this.pending) {
+          wv.postMessage(p);
+        }
+        this.pending = [];
+        return;
+      }
+      onMessage(m);
+    });
+    panel.onDidDispose(() => {
+      InspectorPanel.current = undefined;
+    });
+  }
+
+  private post(msg: unknown) {
+    if (this.ready) {
+      this.panel.webview.postMessage(msg);
+    } else {
+      this.pending.push(msg);
+    }
+  }
+
+  setLoading(text: string) {
+    this.post({ type: 'loading', text });
+  }
+
+  setOptions(options: OptionsModel) {
+    this.post({ type: 'options', options });
+  }
+
+  showTab(tab: string) {
+    this.panel.reveal(vscode.ViewColumn.Beside, false);
+    this.post({ type: 'tab', tab });
+  }
+
+  setModel(model: InspectorModel) {
+    this.panel.title = `CSA: ${model.functionName ?? model.fileName}`;
+    this.post({ type: 'model', model });
+  }
+}

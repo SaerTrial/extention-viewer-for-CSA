@@ -1,0 +1,735 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import {
+  ClangRunner,
+  FileOptions,
+  RunnerConfig,
+  RunResult,
+  compileFlagsFor,
+  findCompileCommands,
+  readCompileCommands,
+} from './clangRunner';
+import { buildCtuIndex } from './ctu';
+import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
+import {
+  AnalyzerConfigOption,
+  FEATURED_OPTIONS,
+  OptionSet,
+  effectiveOptions,
+  fileKey,
+  loadOptions,
+  optionsPath,
+  parseAnalyzerConfigHelp,
+  saveOptions,
+} from './options';
+import { InspectorModel, InspectorPanel, OptionsModel } from './panel';
+import {
+  parseAnalyzedFunctions,
+  parseCallGraphDump,
+  parseCfgDump,
+  parseClangDiagnostics,
+  parseExplodedGraphDot,
+  parseLivenessDump,
+  parsePairsDump,
+} from './parsers';
+
+let runner: ClangRunner | undefined;
+let diagnostics: vscode.DiagnosticCollection;
+let output: vscode.OutputChannel;
+let last: { uri: vscode.Uri; fn?: string } | undefined;
+let configHelpCache: AnalyzerConfigOption[] | undefined;
+
+const SUPPORTED = new Set(['c', 'cpp', 'objective-c', 'objective-cpp', 'cuda']);
+
+function settings() {
+  return vscode.workspace.getConfiguration('csaInspector');
+}
+
+/** The workspace folder that owns a file (falls back to the first folder). */
+function rootFor(file?: string): string | undefined {
+  if (file) {
+    const wf = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
+    if (wf) {
+      return wf.uri.fsPath;
+    }
+  }
+  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+}
+
+function safeLoadOptions(root: string | undefined) {
+  if (!root) {
+    return {};
+  }
+  try {
+    return loadOptions(root);
+  } catch (e) {
+    vscode.window.showErrorMessage(`CSA Inspector: ${(e as Error).message}`);
+    return {};
+  }
+}
+
+function readConfig(file?: string): RunnerConfig {
+  const c = settings();
+  const root = rootFor(file);
+  const fromOptions = safeLoadOptions(root).compileCommands;
+  return {
+    clangPath: c.get<string>('clangPath', 'clang'),
+    extraArgs: c.get<string[]>('extraArgs', []),
+    pathCheckers: c.get<string[]>('pathSensitiveCheckers', ['core', 'debug.ExprInspection']),
+    compileCommands: c.get<string>('compileCommandsPath') || fromOptions || undefined,
+    workspaceRoots: [...(root ? [root] : []), ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)],
+    timeoutMs: c.get<number>('timeoutSeconds', 120) * 1000,
+  };
+}
+
+function getRunner(file?: string): ClangRunner {
+  if (!runner) {
+    runner = new ClangRunner(readConfig(file));
+  } else {
+    runner.updateConfig(readConfig(file));
+  }
+  return runner;
+}
+
+function fileOptionsFor(file: string): FileOptions {
+  const root = rootFor(file);
+  if (!root) {
+    return { analyzerConfig: {}, cc1Args: [], extraArgs: [] };
+  }
+  return effectiveOptions(safeLoadOptions(root), root, file);
+}
+
+function activeSource(): vscode.TextEditor | undefined {
+  let ed = vscode.window.activeTextEditor;
+  // When invoked from the inspector panel, focus is on the webview: fall back
+  // to the editor showing the last inspected file.
+  if (!ed && last) {
+    ed = vscode.window.visibleTextEditors.find((e) => e.document.uri.fsPath === last!.uri.fsPath);
+  }
+  if (!ed || ed.document.uri.scheme !== 'file') {
+    vscode.window.showWarningMessage('CSA Inspector: open a C/C++/Objective-C source file first.');
+    return undefined;
+  }
+  if (!SUPPORTED.has(ed.document.languageId)) {
+    vscode.window.showWarningMessage(`CSA Inspector: "${ed.document.languageId}" files are not supported.`);
+    return undefined;
+  }
+  return ed;
+}
+
+/** Strip compiler diagnostics so they don't get mixed into checker dumps. */
+function dumpText(r: RunResult): string {
+  return (r.stdout + '\n' + r.stderr)
+    .split(/\r?\n/)
+    .filter(
+      (l) =>
+        !/^\S.*:\d+:\d+: (warning|error|note|remark): /.test(l) &&
+        !/^\d+ (warnings?|errors?)( and \d+ \w+)? generated\.$/.test(l) &&
+        !/^CTU loaded AST file/.test(l) &&
+        !/^(Every top-level function was skipped\.|Pass the -analyzer-display-progress)/.test(l),
+    )
+    .join('\n');
+}
+
+/** The innermost function/method symbol around the cursor, if a symbol provider (e.g. clangd) exists. */
+async function functionAtCursor(ed: vscode.TextEditor): Promise<string | undefined> {
+  let symbols: vscode.DocumentSymbol[] | undefined;
+  try {
+    symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+      'vscode.executeDocumentSymbolProvider',
+      ed.document.uri,
+    );
+  } catch {
+    return undefined;
+  }
+  const pos = ed.selection.active;
+  const kinds = new Set([vscode.SymbolKind.Function, vscode.SymbolKind.Method, vscode.SymbolKind.Constructor]);
+  let best: vscode.DocumentSymbol | undefined;
+  const walk = (list: vscode.DocumentSymbol[] | undefined) => {
+    for (const s of list ?? []) {
+      if (s.range && s.range.contains(pos)) {
+        if (kinds.has(s.kind)) {
+          best = s;
+        }
+        walk(s.children);
+      }
+    }
+  };
+  walk(symbols);
+  return best?.name;
+}
+
+/** Match a symbol name ("m", "S::m", "m(int)") against analyzer names ("n::S::m(int)"). */
+export function matchAnalyzerName(symbol: string, candidates: string[]): string[] {
+  const base = symbol.replace(/\(.*$/, '').trim();
+  return candidates.filter((c) => {
+    const cBase = c.replace(/\(.*$/, '');
+    return cBase === base || cBase.endsWith('::' + base) || c === symbol;
+  });
+}
+
+async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined, forcePick: boolean) {
+  const file = uri.fsPath;
+  const r = getRunner(file);
+  const list = await r.listFunctions(file, fileOptionsFor(file));
+  const fns = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+  if (!fns.length) {
+    output.appendLine(list.args.join(' '));
+    output.appendLine(list.stderr);
+    output.show(true);
+    vscode.window.showErrorMessage('CSA Inspector: the analyzer reported no functions for this file (see output).');
+    return undefined;
+  }
+  if (!forcePick && ed) {
+    const sym = await functionAtCursor(ed);
+    if (sym) {
+      const hits = matchAnalyzerName(sym, fns);
+      if (hits.length === 1) {
+        return hits[0];
+      }
+      if (hits.length > 1) {
+        return vscode.window.showQuickPick(hits, { placeHolder: `Several analyzer functions match "${sym}"` });
+      }
+    }
+  }
+  return vscode.window.showQuickPick(fns, { placeHolder: 'Function to inspect (as named by -analyze-function)' });
+}
+
+async function getConfigHelp(): Promise<AnalyzerConfigOption[]> {
+  if (!configHelpCache) {
+    configHelpCache = parseAnalyzerConfigHelp(await getRunner().configHelp());
+  }
+  return configHelpCache;
+}
+
+async function optionsModel(file: string): Promise<OptionsModel> {
+  const root = rootFor(file);
+  const opts = safeLoadOptions(root);
+  const key = root ? fileKey(root, file) : undefined;
+  const cc = compileFlagsFor(readConfig(file), file);
+  return {
+    workspaceRoot: root,
+    optionsFile: root ? optionsPath(root) : undefined,
+    fileKey: key,
+    defaults: opts.defaults ?? {},
+    file: (key && opts.files?.[key]) || {},
+    effective: fileOptionsFor(file),
+    available: await getConfigHelp(),
+    featured: FEATURED_OPTIONS,
+    compileCommands: findCompileCommands(readConfig(file)),
+    fromCompileDb: cc.fromCompileDb,
+    compileFlags: cc.flags,
+    pathCheckers: readConfig(file).pathCheckers,
+  };
+}
+
+const history: { uri: vscode.Uri; fn?: string }[] = [];
+
+async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHistory?: boolean; tab?: string } = {}) {
+  const file = uri.fsPath;
+  if (opts.pushHistory !== false && last && (last.uri.fsPath !== file || last.fn !== fn)) {
+    history.push(last);
+    if (history.length > 50) {
+      history.shift();
+    }
+  }
+  const r = getRunner(file);
+  const trim = settings().get<boolean>('trimExplodedGraph', false);
+  const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
+  const fo = fileOptionsFor(file);
+  last = { uri, fn };
+
+  const panel = InspectorPanel.show(onWebviewMessage);
+  panel.setLoading(`Analyzing ${path.basename(file)}${fn ? ' :: ' + fn : ''} ...`);
+
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: running analyzer' },
+    async () => {
+      // Without a function we only build the TU-level views (call graph, function list).
+      const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
+      const skip = <T>(p: Promise<T>, fallback: T) => (fn ? p : Promise.resolve(fallback));
+      const [cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list, eg] = await Promise.all([
+        skip(r.runDebugChecker(file, 'debug.DumpCFG', fn, fo), empty),
+        skip(r.runDebugChecker(file, 'debug.DumpLiveVars', fn, fo), empty),
+        skip(r.runDebugChecker(file, 'debug.DumpLiveExprs', fn, fo), empty),
+        skip(r.runDebugChecker(file, 'debug.DumpDominators', fn, fo), empty),
+        skip(r.runDebugChecker(file, 'debug.DumpPostDominators', fn, fo), empty),
+        skip(r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo), empty),
+        r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo),
+        r.listFunctions(file, fo),
+        skip(r.runExplodedGraph(file, fn, trim, fo), { ...empty, dotPath: '' }),
+      ]);
+      const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+
+      const runs: Record<string, RunResult> = fn
+        ? {
+            'debug.DumpCFG': cfg,
+            'debug.DumpLiveVars': liveVars,
+            'debug.DumpLiveExprs': liveExprs,
+            'debug.DumpDominators': dom,
+            'debug.DumpPostDominators': pdom,
+            'debug.DumpControlDependencies': cdep,
+            'debug.DumpCallGraph': cg,
+            'exploded graph + path checkers': eg,
+          }
+        : { 'debug.DumpCallGraph': cg, 'function list': list };
+      for (const [name, res] of Object.entries(runs)) {
+        output.appendLine(`[${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
+      }
+
+      const cfgFns = parseCfgDump(dumpText(cfg));
+      const lv = parseLivenessDump(dumpText(liveVars));
+      const le = parseLivenessDump(dumpText(liveExprs));
+      // With -analyze-function there is a single body.
+      const cfgFn = cfgFns[0];
+      const trees = [...parsePairsDump(dumpText(dom)), ...parsePairsDump(dumpText(pdom)), ...parsePairsDump(dumpText(cdep))]
+        // Without -analyze-function each tree repeats per body; keep the first of each title.
+        .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
+      const callGraph = parseCallGraphDump(dumpText(cg));
+
+      let egraphModel: InspectorModel['egraph'];
+      if (eg.dotPath && fs.existsSync(eg.dotPath)) {
+        const g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
+        egraphModel = {
+          dotPath: eg.dotPath,
+          nodeCount: g.nodes.length,
+          tooLarge: g.nodes.length > maxNodes,
+          dot: g.nodes.length > maxNodes ? '' : egraphToDot(g),
+          nodes: g.nodes,
+          edges: g.edges,
+        };
+      }
+
+      const diags = parseClangDiagnostics(eg.stderr);
+      if (fn) {
+        publishDiagnostics(uri, eg.cwd, diags);
+      }
+
+      const model: InspectorModel = {
+        file,
+        fileName: path.basename(file),
+        functionName: fn,
+        cfg: cfgFn
+          ? {
+              signature: cfgFn.signature,
+              blocks: cfgFn.blocks,
+              dot: cfgToDot(cfgFn),
+              dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0] }),
+            }
+          : undefined,
+        liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [] },
+        trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
+        callGraph: {
+          dot: callGraphToDot(callGraph.nodes, callGraph.edges, fn?.replace(/\(.*$/, ''), functions),
+          nodes: callGraph.nodes,
+          edges: callGraph.edges,
+        },
+        functions,
+        canGoBack: history.length > 0,
+        initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
+        egraph: egraphModel,
+        diagnostics: diags,
+        options: await optionsModel(file),
+        raw: Object.entries(runs).map(([name, res]) => ({
+          name,
+          command: `cd ${res.cwd} && ${res.args.join(' ')}`,
+          exitCode: res.code,
+          output: (res.stdout + res.stderr).slice(0, 200_000),
+        })),
+      };
+      panel.setModel(model);
+    },
+  );
+}
+
+function publishDiagnostics(uri: vscode.Uri, cwd: string, diags: ReturnType<typeof parseClangDiagnostics>) {
+  const byFile = new Map<string, vscode.Diagnostic[]>();
+  for (const d of diags) {
+    if (d.severity === 'note') {
+      continue;
+    }
+    const f = path.resolve(cwd, d.file);
+    const pos = new vscode.Position(Math.max(0, d.line - 1), Math.max(0, d.column - 1));
+    const diag = new vscode.Diagnostic(
+      new vscode.Range(pos, pos.translate(0, 1)),
+      d.message,
+      d.checker?.startsWith('debug.') ? vscode.DiagnosticSeverity.Information : vscode.DiagnosticSeverity.Warning,
+    );
+    diag.source = d.checker ? `CSA ${d.checker}` : 'CSA';
+    if (!byFile.has(f)) {
+      byFile.set(f, []);
+    }
+    byFile.get(f)!.push(diag);
+  }
+  diagnostics.clear();
+  for (const [f, list] of byFile) {
+    diagnostics.set(vscode.Uri.file(f), list);
+  }
+}
+
+function cleanOptionSet(s: OptionSet): OptionSet | undefined {
+  const out: OptionSet = {};
+  const cfg = Object.fromEntries(
+    Object.entries(s.analyzerConfig ?? {}).filter(([, v]) => v !== undefined && String(v).trim() !== ''),
+  );
+  if (Object.keys(cfg).length) {
+    out.analyzerConfig = cfg;
+  }
+  if (s.cc1Args?.length) {
+    out.cc1Args = s.cc1Args;
+  }
+  if (s.extraArgs?.length) {
+    out.extraArgs = s.extraArgs;
+  }
+  if (s.checkers?.length) {
+    out.checkers = s.checkers;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+async function saveOptionsFromPanel(scope: 'file' | 'defaults', set: OptionSet, rerun: boolean) {
+  if (!last) {
+    return;
+  }
+  const root = rootFor(last.uri.fsPath);
+  if (!root) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to save analyzer options.');
+    return;
+  }
+  const opts = safeLoadOptions(root);
+  const cleaned = cleanOptionSet(set);
+  if (scope === 'defaults') {
+    if (cleaned) {
+      opts.defaults = cleaned;
+    } else {
+      delete opts.defaults;
+    }
+  } else {
+    const key = fileKey(root, last.uri.fsPath);
+    opts.files = opts.files ?? {};
+    if (cleaned) {
+      opts.files[key] = cleaned;
+    } else {
+      delete opts.files[key];
+    }
+  }
+  saveOptions(root, opts);
+  if (rerun) {
+    await inspect(last.uri, last.fn);
+  } else {
+    InspectorPanel.current?.setOptions(await optionsModel(last.uri.fsPath));
+  }
+}
+
+async function buildCtu(): Promise<void> {
+  const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const cfg = readConfig(file);
+  const cc = findCompileCommands(cfg);
+  if (!cc) {
+    vscode.window.showErrorMessage('CSA Inspector: no compile_commands.json found. Set csaInspector.compileCommandsPath.');
+    return;
+  }
+  const root = rootFor(file) ?? path.dirname(cc);
+  const ctuDir = path.resolve(root, settings().get<string>('ctuDir') || '.csa-ctu');
+  const extdef = settings().get<string>('extdefMappingPath') || 'clang-extdef-mapping';
+  const result = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'CSA Inspector: building CTU index', cancellable: true },
+    (progress, token) => {
+      let lastPct = 0;
+      return buildCtuIndex({
+        clangPath: cfg.clangPath,
+        extdefMappingPath: extdef,
+        compileCommands: cc,
+        ctuDir,
+        jobs: Math.max(1, settings().get<number>('ctuJobs', 0) || os.cpus().length),
+        isCancelled: () => token.isCancellationRequested,
+        onProgress: (done, total, f) => {
+          const pct = Math.round((done / total) * 100);
+          progress.report({ increment: pct - lastPct, message: `${done}/${total} ${path.basename(f)}` });
+          lastPct = pct;
+        },
+      });
+    },
+  );
+  for (const f of result.failures) {
+    output.appendLine(`[ctu] failed: ${f.file}\n${f.error}`);
+  }
+  // Point the project defaults at the new index so the next run uses CTU.
+  const opts = safeLoadOptions(root);
+  opts.defaults = opts.defaults ?? {};
+  opts.defaults.analyzerConfig = {
+    ...(opts.defaults.analyzerConfig ?? {}),
+    'experimental-enable-naive-ctu-analysis': 'true',
+    'ctu-dir': ctuDir,
+  };
+  saveOptions(root, opts);
+  const msg = `CSA Inspector: CTU index has ${result.mappedSymbols} symbols from ${result.astCount} ASTs (${result.failures.length} failures). CTU is now on in the project defaults.`;
+  if (result.failures.length) {
+    output.show(true);
+    vscode.window.showWarningMessage(msg);
+  } else {
+    vscode.window.showInformationMessage(msg);
+  }
+  if (last && InspectorPanel.current) {
+    InspectorPanel.current.setOptions(await optionsModel(last.uri.fsPath));
+  }
+}
+
+async function openFromCompileDb() {
+  const cfg = readConfig(vscode.window.activeTextEditor?.document.uri.fsPath);
+  const cc = findCompileCommands(cfg);
+  if (!cc) {
+    vscode.window.showErrorMessage('CSA Inspector: no compile_commands.json found. Set csaInspector.compileCommandsPath.');
+    return;
+  }
+  const root = rootFor(cc) ?? path.dirname(cc);
+  const items = [...new Set(readCompileCommands(cc).map((e) => path.resolve(e.directory, e.file)))].map((f) => ({
+    label: path.basename(f),
+    description: path.relative(root, path.dirname(f)),
+    file: f,
+  }));
+  const pick = await vscode.window.showQuickPick(items, {
+    placeHolder: `Translation unit from ${path.relative(root, cc) || cc}`,
+    matchOnDescription: true,
+  });
+  if (!pick) {
+    return;
+  }
+  const doc = await vscode.workspace.openTextDocument(pick.file);
+  const ed = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+  const fn = await chooseFunction(doc.uri, ed, true);
+  if (fn) {
+    await inspect(doc.uri, fn);
+  }
+}
+
+/** Jump to a function's definition: document symbols, then workspace symbols, then a text search. */
+async function gotoFunction(name: string) {
+  if (!name || !last) {
+    return;
+  }
+  const base = name.replace(/\(.*$/, '');
+  const short = base.split('::').pop() ?? base;
+  const doc = await vscode.workspace.openTextDocument(last.uri);
+  const show = (uri: vscode.Uri, range: vscode.Range) =>
+    vscode.window.showTextDocument(uri, { viewColumn: vscode.ViewColumn.One, selection: range });
+
+  try {
+    const syms = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+      'vscode.executeDocumentSymbolProvider',
+      doc.uri,
+    );
+    let found: vscode.DocumentSymbol | undefined;
+    const walk = (list: vscode.DocumentSymbol[] | undefined) => {
+      for (const s of list ?? []) {
+        if (!found && (s.name === short || s.name === base || s.name.replace(/\(.*$/, '') === short)) {
+          found = s;
+        }
+        walk(s.children);
+      }
+    };
+    walk(syms);
+    if (found) {
+      await show(doc.uri, found.selectionRange);
+      return;
+    }
+    const ws = await vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+      'vscode.executeWorkspaceSymbolProvider',
+      short,
+    );
+    const hit = ws?.find(
+      (s) =>
+        (s.kind === vscode.SymbolKind.Function || s.kind === vscode.SymbolKind.Method) &&
+        (s.name === short || s.name.replace(/\(.*$/, '') === short),
+    );
+    if (hit) {
+      await show(hit.location.uri, hit.location.range);
+      return;
+    }
+  } catch {
+    // no symbol provider: fall through to text search
+  }
+  // Fallback guess: a line where the name is followed by "(" and the line doesn't end with ";".
+  const re = new RegExp(`\\b${short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+  for (let i = 0; i < doc.lineCount; i++) {
+    const t = doc.lineAt(i).text;
+    const m = re.exec(t);
+    if (m && !/;\s*$/.test(t) && !/^\s*(return|if|while|for)\b/.test(t)) {
+      await show(doc.uri, new vscode.Range(i, m.index, i, m.index + short.length));
+      return;
+    }
+  }
+  vscode.window.showInformationMessage(`CSA Inspector: could not find a definition of "${name}".`);
+}
+
+async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
+  switch (msg.type) {
+    case 'reveal': {
+      const file = String(msg.file ?? '');
+      const line = Number(msg.line ?? 1);
+      const col = Number(msg.column ?? 1);
+      let target = last?.uri;
+      if (file) {
+        const base = last ? path.dirname(last.uri.fsPath) : '';
+        const abs = path.isAbsolute(file) ? file : path.resolve(base, file);
+        if (fs.existsSync(abs)) {
+          target = vscode.Uri.file(abs);
+        }
+      }
+      if (!target) {
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument(target);
+      const pos = new vscode.Position(Math.max(0, line - 1), Math.max(0, col - 1));
+      await vscode.window.showTextDocument(doc, {
+        viewColumn: vscode.ViewColumn.One,
+        selection: new vscode.Range(pos, pos),
+      });
+      break;
+    }
+    case 'refresh':
+      if (last) {
+        await inspect(last.uri, last.fn);
+      }
+      break;
+    case 'pickFunction':
+      if (last) {
+        const fn = await chooseFunction(last.uri, undefined, true);
+        if (fn) {
+          await inspect(last.uri, fn);
+        }
+      }
+      break;
+    case 'drill': {
+      // From the call graph: inspect another function of this TU.
+      if (!last) {
+        return;
+      }
+      const name = String(msg.name ?? '');
+      const fns = (msg.functions as string[] | undefined) ?? [];
+      const hits = fns.includes(name) ? [name] : matchAnalyzerName(name, fns);
+      const fn =
+        hits.length === 1
+          ? hits[0]
+          : hits.length > 1
+            ? await vscode.window.showQuickPick(hits, { placeHolder: `"${name}" is overloaded; pick one` })
+            : undefined;
+      if (!fn) {
+        if (!hits.length) {
+          vscode.window.showInformationMessage(
+            `CSA Inspector: "${name}" has no body in this translation unit, so there is no CFG for it here.`,
+          );
+        }
+        return;
+      }
+      await inspect(last.uri, fn, { tab: typeof msg.tab === 'string' ? msg.tab : 'cfg' });
+      break;
+    }
+    case 'gotoFunction':
+      await gotoFunction(String(msg.name ?? ''));
+      break;
+    case 'tuView':
+      if (last) {
+        await inspect(last.uri, undefined, { tab: 'callgraph' });
+      }
+      break;
+    case 'back': {
+      const prev = history.pop();
+      if (prev) {
+        await inspect(prev.uri, prev.fn, { pushHistory: false });
+      }
+      break;
+    }
+    case 'openFromCompileDb':
+      await openFromCompileDb();
+      break;
+    case 'saveOptions':
+      await saveOptionsFromPanel(msg.scope === 'defaults' ? 'defaults' : 'file', (msg.set ?? {}) as OptionSet, !!msg.rerun);
+      break;
+    case 'buildCtu':
+      await buildCtu();
+      break;
+    case 'openOptionsJson': {
+      const root = rootFor(last?.uri.fsPath);
+      if (root) {
+        const p = optionsPath(root);
+        if (!fs.existsSync(p)) {
+          saveOptions(root, {});
+        }
+        await vscode.window.showTextDocument(vscode.Uri.file(p), { viewColumn: vscode.ViewColumn.One });
+      }
+      break;
+    }
+    case 'openEGraphDot':
+      if (typeof msg.path === 'string' && fs.existsSync(msg.path)) {
+        await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: vscode.ViewColumn.One });
+      }
+      break;
+  }
+}
+
+export function activate(context: vscode.ExtensionContext) {
+  diagnostics = vscode.languages.createDiagnosticCollection('csa-inspector');
+  output = vscode.window.createOutputChannel('CSA Inspector');
+  context.subscriptions.push(diagnostics, output);
+  InspectorPanel.init(context);
+
+  const inspectCmd = (forcePick: boolean) => async () => {
+    const ed = activeSource();
+    if (!ed) {
+      return;
+    }
+    const fn = await chooseFunction(ed.document.uri, ed, forcePick);
+    if (fn) {
+      await inspect(ed.document.uri, fn);
+    }
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('csaInspector.inspectFunction', inspectCmd(false)),
+    vscode.commands.registerCommand('csaInspector.pickFunction', inspectCmd(true)),
+    vscode.commands.registerCommand('csaInspector.openFromCompileDb', openFromCompileDb),
+    vscode.commands.registerCommand('csaInspector.showCallGraph', async () => {
+      const ed = activeSource();
+      if (ed) {
+        await inspect(ed.document.uri, undefined, { tab: 'callgraph' });
+      }
+    }),
+    vscode.commands.registerCommand('csaInspector.buildCtuIndex', buildCtu),
+    vscode.commands.registerCommand('csaInspector.editFileOptions', async () => {
+      if (!last) {
+        await inspectCmd(false)();
+      }
+      InspectorPanel.current?.showTab('options');
+    }),
+    vscode.commands.registerCommand('csaInspector.refresh', async () => {
+      if (last) {
+        await inspect(last.uri, last.fn);
+      } else {
+        await inspectCmd(false)();
+      }
+    }),
+    vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      if (!last || !InspectorPanel.isOpen() || !settings().get<boolean>('refreshOnSave', true)) {
+        return;
+      }
+      const root = rootFor(last.uri.fsPath);
+      const isOptions = root && doc.uri.fsPath === optionsPath(root);
+      if (doc.uri.fsPath === last.uri.fsPath || isOptions) {
+        await inspect(last.uri, last.fn);
+      }
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('csaInspector.clangPath')) {
+        configHelpCache = undefined;
+      }
+    }),
+    { dispose: () => runner?.dispose() },
+  );
+}
+
+export function deactivate() {
+  runner?.dispose();
+}
