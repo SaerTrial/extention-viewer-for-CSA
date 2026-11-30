@@ -25,6 +25,7 @@ import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
+import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
@@ -1227,6 +1228,237 @@ describe('why a call was not inlined', () => {
     assert.deepEqual(heap!.map((r) => [r.kind, r.info, r.callee]), [['allocator', true, 'operator new']]);
     const cross = await calls('cross_tu(int)');
     assert.deepEqual(cross!.map((r) => [r.kind, r.callee]), [['no-body', 'geo::scale']]);
+  });
+});
+
+describe('where the analysis stops', () => {
+  const pathsDir = path.join(root, 'test', 'fixtures', 'paths');
+  let pathRunner: ClangRunner;
+  let pathsCfg: ConstructorParameters<typeof ClangRunner>[0];
+
+  before(() => {
+    const dir = fs.mkdtempSync(path.join(work, 'paths-'));
+    const db = path.join(dir, 'compile_commands.json');
+    // sys/ is a system include directory: clang treats quiet.h like a library header.
+    fs.writeFileSync(db, JSON.stringify([{ directory: pathsDir, file: 'paths.cpp', arguments: ['c++', '-std=c++17', '-isystem', 'sys', '-c', 'paths.cpp'] }]));
+    pathsCfg = { clangPath: CLANG, extraArgs: [], pathCheckers: ['core', 'debug.Stats'], compileCommands: db, workspaceRoots: [pathsDir], timeoutMs: 60_000 };
+    pathRunner = new ClangRunner(pathsCfg);
+  });
+  after(() => pathRunner?.dispose());
+
+  /** One function of paths.cpp, with what the extension derives from its exploded graph. */
+  async function stops(t: TestContext, fn: string, config: Record<string, string> = {}) {
+    const file = path.join(pathsDir, 'paths.cpp');
+    const fo = { analyzerConfig: config, cc1Args: [], extraArgs: [] };
+    const r = await pathRunner.runExplodedGraph(file, fn, false, fo);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const g = parseExplodedGraphDot(dot);
+    const calls = egraphCalls(g, { top: fn.replace(/\(.*$/, '') });
+    const diags = parseClangDiagnostics(r.stderr);
+    const reports = groupReports(diags).filter((x) => x.checker !== 'debug.Stats');
+    const stats = parseStats(diags)[0];
+    const cfg = parseCfgDump(text(await pathRunner.runDebugChecker(file, 'debug.DumpCFG', fn, fo)))[0];
+    const ends = pathEnds(g, calls, config);
+    const dropped = droppedReports(g, calls, {
+      reports,
+      config,
+      system: systemHeaderTest({ cwd: r.cwd, roots: [pathsDir], flags: compileFlagsFor(pathsCfg, file).flags }),
+      resolve: (f) => path.resolve(r.cwd, f),
+    });
+    const coverage = blockCoverage(cfg.blocks, calls, ends, { budget: stats?.emptyWorkList === false });
+    const block = (re: RegExp) => cfg.blocks.find((b) => re.test(b.stmts.join('\n') + '\n' + (b.terminator ?? '')))!;
+    return { g, calls, reports, stats, cfg, ends: Object.values(ends), dropped, coverage, block };
+  }
+
+  it('ends a path at throw and never enters the handler', async (t) => {
+    const x = await stops(t, 'throw_caught(int)');
+    if (!x) return;
+    assert.deepEqual(x.ends.map((e) => [e.kind, !!e.info]), [['throw', false]]);
+    assert.equal(x.reports.length, 0, 'the null dereference in the handler is not seen');
+    const thrown = x.block(/throw/);
+    const handler = x.block(/catch \(int\)/);
+    assert.equal(x.ends[0].block, thrown.id);
+    assert.ok(x.coverage.reached.includes(thrown.id) && !x.coverage.reached.includes(handler.id));
+    const gap = x.coverage.gaps[handler.id];
+    assert.equal(gap.kind, 'paths-end');
+    assert.deepEqual(gap.from, [thrown.id]);
+    assert.equal(gap.nodes?.length, 1);
+    assert.match(gap.text, new RegExp(`end in B${thrown.id}: throw`));
+    // The same blocks debug.Stats counts.
+    assert.equal(x.cfg.blocks.length - x.coverage.reached.length, x.stats.unreachableBlocks);
+    assert.equal(Object.keys(x.coverage.gaps).length, x.stats.unreachableBlocks);
+  });
+
+  it('says the CFG has no edge from a throwing call to its handler', async (t) => {
+    const x = await stops(t, 'callee_throws(int)');
+    if (!x) return;
+    assert.equal(x.ends.length, 0);
+    const handler = x.block(/catch \(\.\.\.\)/);
+    assert.equal(x.coverage.gaps[handler.id].kind, 'no-cfg-path');
+    assert.match(x.coverage.gaps[handler.id].text, /no edge from a call that may throw/);
+    assert.equal(x.reports.length, 0);
+  });
+
+  it('ends a path at a statement the analyzer does not model', async (t) => {
+    const x = await stops(t, 'noexcept_stops()');
+    if (!x) return;
+    assert.deepEqual(x.ends.map((e) => e.kind), ['unsupported']);
+    assert.match(x.ends[0].text, /does not model noexcept\(…\) \(CXXNoexceptExpr\)/);
+    assert.doesNotMatch(x.ends[0].text, /inlined/);
+    assert.equal(x.reports.length, 0, 'return *n is never reached');
+    const deref = x.block(/\*\[B\d+\.\d+\]/);
+    assert.equal(x.coverage.gaps[deref.id].kind, 'paths-end');
+    assert.match(x.coverage.gaps[deref.id].text, /noexcept\(…\), not modeled/);
+    // noexcept(e) is a constant for the CFG: the other branch is pruned.
+    const one = x.block(/^1: 1$/m);
+    assert.equal(x.coverage.gaps[one.id].kind, 'no-cfg-path');
+    assert.match(x.coverage.gaps[one.id].text, /constant/);
+  });
+
+  it('explains the block visit limit and offers the loop options', async (t) => {
+    const x = await stops(t, 'loop_bound()');
+    if (!x) return;
+    assert.deepEqual(x.ends.map((e) => e.kind), ['loop']);
+    assert.deepEqual(x.ends[0].fixes, [[{ option: 'unroll-loops', value: 'true' }], [{ option: 'widen-loops', value: 'true' }]]);
+    assert.equal(x.reports.length, 0);
+    assert.ok(x.stats.exhausted);
+    const after = x.block(/s == 10|\[B\d+\.\d+\] == \[B\d+\.\d+\]/);
+    assert.equal(x.coverage.gaps[after.id].kind, 'paths-end');
+    assert.match(x.coverage.gaps[after.id].text, /block visit limit/);
+    assert.deepEqual(x.coverage.gaps[after.id].from, [x.ends[0].block]);
+
+    // With the loop unrolled the code after it is analyzed, and its bug reported.
+    const y = await stops(t, 'loop_bound()', { 'unroll-loops': 'true' });
+    if (!y) return;
+    assert.deepEqual(y.reports.map((r) => r.checker), ['core.NullDereference']);
+    assert.equal(y.ends.filter((e) => e.kind === 'loop').length, 0);
+    assert.equal(y.dropped.length, 0);
+  });
+
+  it('finds a report clang dropped after a system-header call with a branch', async (t) => {
+    const x = await stops(t, 'dropped_after_call()');
+    if (!x) return;
+    assert.equal(x.reports.length, 0);
+    assert.ok(x.g.nodes.some((n) => n.hasReport), 'the node has the report');
+    assert.equal(x.dropped.length, 1);
+    assert.equal(x.dropped[0].kind, 'system-call');
+    assert.equal(x.dropped[0].checker, 'core.NullDereference');
+    assert.match(x.dropped[0].text, /Probably .*NoStoreFuncVisitor.*a system-header function with branches \(quiet::branchy\)/);
+    assert.equal(x.dropped[0].fixes, undefined, 'c++-stdlib-inlining would not change a non-std callee');
+    assert.match(x.dropped[0].loc?.file ?? '', /paths\.cpp$/);
+    // Like debug.Stats, the exit counts as reached although every path ends at the report.
+    assert.equal(x.cfg.blocks.length - x.coverage.reached.length, x.stats.unreachableBlocks);
+    assert.deepEqual(x.coverage.gaps, {});
+    assert.ok(x.calls.frames.find((f) => f.callee === 'quiet::branchy')?.branches);
+
+    // No branch in the callee: the same report is emitted, and nothing is flagged.
+    const kept = await stops(t, 'kept_after_call()');
+    if (!kept) return;
+    assert.deepEqual(kept.reports.map((r) => r.checker), ['core.NullDereference']);
+    assert.equal(kept.dropped.length, 0);
+    assert.ok(!kept.calls.frames.find((f) => f.callee === 'quiet::linear')?.branches);
+  });
+
+  it('finds a report dropped inside std::, and the option that keeps it', async (t) => {
+    const x = await stops(t, 'dropped_in_std()');
+    if (!x) return;
+    assert.equal(x.reports.length, 0);
+    assert.equal(x.dropped.length, 1);
+    assert.equal(x.dropped[0].kind, 'std');
+    assert.match(x.dropped[0].text, /inside std::quiet_deref/);
+    assert.deepEqual(x.dropped[0].fixes, [[{ option: 'suppress-c++-stdlib', value: 'false' }]]);
+    const y = await stops(t, 'dropped_in_std()', { 'suppress-c++-stdlib': 'false' });
+    if (!y) return;
+    assert.deepEqual(y.reports.map((r) => r.checker), ['core.NullDereference']);
+    assert.equal(y.dropped.length, 0);
+  });
+
+  it('does not take ordinary sinks for gaps', async (t) => {
+    const x = await stops(t, 'stops_normally(int *, int)');
+    if (!x) return;
+    assert.deepEqual(x.ends.map((e) => e.kind).sort(), ['noreturn', 'null']);
+    assert.ok(x.ends.every((e) => e.info));
+    assert.deepEqual(x.coverage.gaps, {});
+    assert.equal(x.coverage.reached.length, x.cfg.blocks.length);
+    assert.equal(x.dropped.length, 0);
+  });
+
+  it('tells a pruned branch from one the analysis did not take', async (t) => {
+    const x = await stops(t, 'constant_branch(int)');
+    if (!x) return;
+    const dead = x.block(/x\+\+|\[B\d+\.\d+\]\+\+/);
+    assert.equal(x.coverage.gaps[dead.id].kind, 'no-cfg-path');
+    assert.match(x.coverage.gaps[dead.id].text, /constant, and clang pruned the edge/);
+
+    // Synthetic: B3 → {B2, B1} → B0, only B3 → B1 → B0 explored, nothing ended in B3.
+    const blk = (id: number, preds: number[], succs: number[], extra = {}) => ({ id, label: `B${id}`, isEntry: false, isExit: false, stmts: [], preds, succs, ...extra });
+    const blocks = [blk(4, [], [3], { isEntry: true }), blk(3, [4], [2, 1], { terminator: 'if [B3.1]' }), blk(2, [3], [0]), blk(1, [3], [0]), blk(0, [2, 1], [], { isExit: true })];
+    const seen = { reached: [4, 3, 1, 0], blockEdges: [[4, 3], [3, 1], [1, 0]] as [number, number][], nodeBlock: {} };
+    const untaken = blockCoverage(blocks, seen, {});
+    assert.deepEqual(Object.keys(untaken.gaps), ['2']);
+    assert.equal(untaken.gaps[2].kind, 'not-taken');
+    assert.match(untaken.gaps[2].text, /Branch B3 → B2 never taken/);
+    assert.equal(blockCoverage(blocks, seen, {}, { budget: true }).gaps[2].kind, 'budget');
+    // A path that gave up in B3 explains it, even though other paths left B3.
+    const end = { n1: { ...explainSink({ id: 'n1', points: [{ kind: 'BlockEntrance', block_id: 3, tag: LOOP_TAG, is_sink: 1 }], state: null, isSink: true, hasReport: false }), block: 3 } };
+    const cut = blockCoverage(blocks, { ...seen, nodeBlock: { n1: 3 } }, end);
+    assert.equal(cut.gaps[2].kind, 'paths-end');
+    assert.deepEqual(cut.gaps[2].nodes, ['n1']);
+  });
+
+  it('names what ends a path from the sink point alone', () => {
+    const sink = (p: Record<string, unknown>, hasReport = false) => ({ id: 'n', points: [{ kind: 'Statement', is_sink: 1, ...p }], state: null, isSink: true, hasReport });
+    assert.equal(explainSink(sink({ stmt_kind: 'CXXTypeidExpr', stmt_point_kind: 'PostStmt' })).label, 'typeid, not modeled');
+    assert.equal(explainSink(sink({ stmt_kind: 'CoawaitExpr' })).kind, 'unsupported');
+    assert.equal(explainSink(sink({ stmt_kind: 'OMPParallelDirective' })).label, 'OpenMP, not modeled');
+    assert.doesNotMatch(explainSink(sink({ stmt_kind: 'CoyieldExpr' }), { inlined: true }).text, /inlin/);
+    // Only the loop bound makes clang evaluate an inlined call again.
+    assert.match(explainSink(sink({ kind: 'BlockEntrance', block_id: 2, tag: LOOP_TAG }), { inlined: true }).text, /evaluated again without inlining/);
+    assert.doesNotMatch(explainSink(sink({ kind: 'BlockEntrance', block_id: 2, tag: LOOP_TAG })).text, /inlin/);
+    assert.equal(explainSink(sink({ stmt_kind: 'CXXThrowExpr' })).kind, 'throw');
+    // A checker's own sink on a statement the engine does model is the checker's.
+    assert.deepEqual(
+      [explainSink(sink({ stmt_kind: 'CallExpr', tag: 'core.builtin.NoReturnFunctions' })).kind, explainSink(sink({ stmt_kind: 'CallExpr', tag: 'core.NonNullParamChecker' })).kind],
+      ['noreturn', 'checker'],
+    );
+    assert.equal(explainSink(sink({ stmt_kind: 'CallExpr', tag: 'core.NonNullParamChecker' })).label, 'core.NonNullParamChecker');
+    assert.equal(explainSink(sink({ stmt_kind: 'ImplicitCastExpr', tag: 'core.NullDereference' }, true)).kind, 'report');
+    assert.equal(explainSink(sink({ stmt_kind: 'ImplicitCastExpr' })).kind, 'sink');
+    // Options already set are not offered again.
+    const loop = explainSink(sink({ kind: 'BlockEntrance', block_id: 2, tag: LOOP_TAG }), { config: { 'unroll-loops': 'true' } });
+    assert.deepEqual(loop.fixes, [[{ option: 'widen-loops', value: 'true' }]]);
+    assert.equal(tagChecker('core.CallAndMessage : some message'), 'core.CallAndMessage');
+    assert.equal(tagChecker(null), undefined);
+  });
+
+  it('takes a file for a system header from the compile command', () => {
+    const sys = systemHeaderTest({ cwd: '/w/proj/build', roots: ['/w/proj'], flags: ['-Iinc', '-isystem', '../third_party', '-isystem/opt/sdk/include', '-std=c++17'] });
+    assert.equal(sys('/usr/include/c++/13/bits/allocator.h'), true);
+    assert.equal(sys('/usr/bin/../lib/gcc/x86_64-linux-gnu/13/../../../../include/c++/13/vector'), true);
+    assert.equal(sys('../src/a.cpp'), false);
+    assert.equal(sys('/w/proj/inc/a.h'), false);
+    assert.equal(sys('/w/proj/third_party/lib.h'), true, 'under -isystem, although inside the project');
+    assert.equal(sys('/opt/sdk/include/x.h'), true);
+    assert.equal(sys('gen.h'), false, 'relative to the compile directory');
+  });
+
+  it('does not flag a report whose warning is on another line', () => {
+    // A leak: the node is at the last statement, the warning at the closing brace.
+    const node = (id: string, p: Record<string, unknown>) => ({ id, points: [{ kind: 'Statement', has_report: 1, ...p }], state: null, isSink: false, hasReport: true });
+    const calls = { frames: [{ id: 0, depth: 0, callee: 'f', enters: [], nodes: 1 }], nodeFrame: {}, sites: [], reached: [], blockEdges: [], nodeBlock: {} };
+    const leak = node('a', { stmt_point_kind: 'PostStmtPurgeDeadSymbols', stmt_kind: 'CompoundStmt', location: { file: 'f.c', line: 9, column: 14 }, tag: 'MallocChecker : DeadSymbolsLeak' });
+    const warning = (checker: string, line: number) => ({ checker, severity: 'warning', message: 'm', file: 'f.c', line, column: 1, path: [] });
+    assert.equal(droppedReports({ nodes: [leak], edges: [] }, calls, { reports: [warning('unix.Malloc', 12)] }).length, 0);
+    assert.equal(droppedReports({ nodes: [leak], edges: [] }, calls, { reports: [] }).length, 1);
+    // An operator on its own line: same checker, other line.
+    const div = node('b', { stmt_point_kind: 'PreStmt', stmt_kind: 'BinaryOperator', location: { file: 'f.c', line: 3, column: 10 }, tag: 'core.DivideZero' });
+    assert.equal(droppedReports({ nodes: [div], edges: [] }, calls, { reports: [warning('core.DivideZero', 4)] }).length, 0);
+    // Another checker's warning elsewhere does not account for it.
+    const lost = droppedReports({ nodes: [div], edges: [] }, calls, { reports: [warning('core.NullDereference', 4)] });
+    assert.deepEqual(lost.map((d) => [d.node, d.kind, d.checker]), [['b', 'unknown', 'core.DivideZero']]);
+    // A warning on the node's line is its own, whatever the spelling of the path.
+    assert.equal(droppedReports({ nodes: [div], edges: [] }, calls, { reports: [{ ...warning('core.DivideZero', 3), file: './f.c' }], resolve: (f) => path.resolve('/w', f) }).length, 0);
   });
 });
 

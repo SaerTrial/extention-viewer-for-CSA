@@ -123,6 +123,22 @@ variables, live expressions, immediate (post-)dominator and control
 dependencies. Block links in the side panel move around the graph. Dashed grey
 edges are edges clang pruned as never taken (`if (0)`).
 
+Blocks no path of the exploded graph entered are dashed and grey, and the
+toolbar counts them (*3 blocks not reached*, click to go through them; the
+header badge leads here too). They are the blocks `debug.Stats` counts. Each
+says what kept the analysis out:
+
+* *The paths toward it end in B5: throw*, with links to the block and to the
+  node where the path ends (see [Where a path ends](#where-a-path-ends));
+* *Branch B3 → B1 never taken*: the condition did not hold on any explored path;
+* *No path from the entry in clang's CFG*: a `catch` block (the CFG has no edge
+  from a throwing call to its handler), or a branch clang pruned as constant;
+* *Not reached before the node budget ran out* (`max-nodes`).
+
+A block where a path was given up has an orange border and lists those paths.
+With *only paths to reports* the graph has no other paths, and coverage is not
+shown.
+
 ### Liveness
 
 Live variables as a backward dataflow problem:
@@ -220,6 +236,46 @@ made from outside the analyzer: clang doesn't say why it did not inline a
 call. Calls that are only informative are grey: the ones inlined on another
 path, `operator new`, compiler builtins. *never inlined* in the filter leaves
 those out.
+
+#### Where a path ends
+
+A sink node says why the path stops, under *Path ends here*. Orange is a path
+the analyzer gave up on; the toolbar counts those (*paths cut short*, click to
+go through them):
+
+| The path ends at | Because | Changes it |
+| --- | --- | --- |
+| `throw` | exceptions are not modeled, and no path enters a `catch` block | nothing |
+| `typeid`, `noexcept(e)`, `co_await`, `__try`, an OpenMP directive | the engine has no transfer function for the statement | nothing |
+| the entrance of a block, tagged *Block count exceeded* | the block was entered more than `-analyzer-max-loop` times (4) on this path; inside an inlined call, the call is then evaluated again without inlining | *Set unroll-loops=true*, *Set widen-loops=true* |
+
+Grey is the analyzer working as intended: a report, a call that does not
+return, the null half of a pointer nothing is known about (dropped without a
+report), a checker's own sink.
+
+#### Reports found but not emitted
+
+A red node carries a report. When clang printed no warning for it, the header
+and the toolbar say so (*1 report not emitted*), the node says why under
+*Report not emitted*, and the Reports tab lists it under *Found but not
+emitted*:
+
+* *The error is inside std::…*: clang drops reports located in `std::`
+  (*Set suppress-c++-stdlib=false*).
+* *Probably dropped by clang's NoStoreFuncVisitor*: the path ran through an
+  inlined system-header function that has a branch and did not write the
+  tracked variable. A null dereference after `std::make_shared` goes this way.
+  For `std::` callees there is *Set c++-stdlib-inlining=false*.
+* Otherwise one of the other report visitors dropped it
+  (`suppress-null-return-paths`, `suppress-inlined-defensive-checks`).
+
+A system header is a file under an `-isystem` directory of the compile
+command, or outside both the workspace and the compile directory. A warning on
+another line can still belong to a node (a leak is reported where the path
+ends): then nothing is flagged.
+
+[What the analyzer misses on C++](cxx-gaps.md) has these and the calls that
+are not inlined in one list, with an example each.
 
 Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list is
 shown. With clang's default budget (`max-nodes=225000`) one function can write

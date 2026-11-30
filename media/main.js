@@ -388,10 +388,21 @@
         !st.emptyWorkList ? 'node budget ran out (max-nodes)' : null,
         st.exhausted ? `block visit limit hit at ${st.sinkPoints.length} point${st.sinkPoints.length === 1 ? '' : 's'} (-analyzer-max-loop)` : null,
       ].filter(Boolean);
+      const missed = unreachedBlocks(m);
       header.append(el('span', {
-        class: 'badge ' + (st.budgetHit ? 'bad' : 'good'),
-        title: 'debug.Stats: ' + (st.budgetHit ? 'the analyzer stopped exploring some paths: ' + why.join('; ') + '. Unreachable counts then include blocks it never got to. Details in the Reports tab.' : 'every path was explored within budget.'),
+        class: 'badge clickable ' + (st.budgetHit ? 'bad' : 'good'),
+        title: 'debug.Stats: ' + (st.budgetHit ? 'the analyzer stopped exploring some paths: ' + why.join('; ') + '. Unreachable counts then include blocks it never got to. Details in the Reports tab.' : 'every path was explored within budget.') +
+          (missed.length ? ' Click for the blocks no path entered, in the CFG.' : ''),
+        onclick: () => { S.tab = 'cfg'; if (missed.length) S.selected.cfg = missed[0]; render(); },
       }, `${st.totalBlocks} blocks · ${st.unreachableBlocks} not reached · ${st.budgetHit ? why.join(', ') : 'within budget'}`));
+    }
+    const dropped = droppedReports(m);
+    if (dropped.length) {
+      header.append(el('span', {
+        class: 'badge warn clickable',
+        title: 'The analyzer found ' + (dropped.length === 1 ? 'a bug' : 'bugs') + ' on a path, then printed no warning. ' + dropped[0][0].text + ' Click for the node.',
+        onclick: () => gotoEGraphNode(dropped[0][0].node, true),
+      }, `${dropped.length} report${dropped.length === 1 ? '' : 's'} not emitted`));
     }
     const tc = m.toolchain;
     if (tc && tc.problems.length) {
@@ -564,6 +575,26 @@
     if (!m.cfg) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, 'No CFG was produced. See the Raw tab.'));
     const side = el('div', { class: 'side' });
     const blockLink = (n) => link('B' + n, () => select(n, true));
+    // What the exploded graph says about each block: entered or not, and the paths that end in it.
+    const cov = m.egraph && m.egraph.coverage;
+    const missed = unreachedBlocks(m);
+    const ends = (m.egraph && m.egraph.ends) || {};
+    const endsIn = {};
+    for (const [node, e] of Object.entries(ends)) if (e.block !== undefined) (endsIn[e.block] = endsIn[e.block] || []).push(node);
+    const nodeLinks = (ids) => ids.slice(0, 4).map((n) => [' ', link(ids.length > 1 ? `node ${ids.indexOf(n) + 1}` : 'node', () => gotoEGraphNode(n, true))]);
+    const coverageInfo = (id) => {
+      const gap = cov && cov.gaps[id];
+      const here = endsIn[id] || [];
+      const labels = [...new Set(here.map((n) => ends[n].label))];
+      return [
+        gap ? el('div', { class: 'eg-why' }, el('b', {}, 'No path entered it. '), gap.text,
+          gap.from && gap.from.length ? [' See ', gap.from.map((b) => [blockLink(b), ' '])] : null,
+          gap.nodes ? ['·', nodeLinks(gap.nodes)] : null) : null,
+        here.length ? el('div', { class: here.some((n) => !ends[n].info) ? 'eg-why' : 'note' },
+          `${here.length} path${here.length === 1 ? ' ends' : 's end'} here: ${labels.join(', ')}.`, nodeLinks(here),
+          here.length === 1 && !ends[here[0]].info ? el('div', {}, ends[here[0]].text, fixButtons(ends[here[0]].fixes, 'cfg')) : null) : null,
+      ];
+    };
     const showInfo = (id) => {
       side.innerHTML = '';
       const info = id === undefined ? null : blockInfo(m, id);
@@ -574,6 +605,7 @@
       const { b } = info;
       add(side, 
         el('h3', {}, b.label),
+        coverageInfo(id),
         notesSection('cfg', id),
         el('h4', {}, 'Predecessors'), el('div', { class: 'mono' }, b.preds.length ? b.preds.map((p) => [blockLink(p), ' ']) : '—'),
         el('h4', {}, 'Successors'), el('div', { class: 'mono' }, b.succs.length ? b.succs.map((s) => [s === null ? 'NULL' : blockLink(s), ' ']) : '—'),
@@ -588,14 +620,27 @@
         el('h4', {}, 'Control dependent on'), el('div', { class: 'mono' }, info.controlDeps.length ? info.controlDeps.map((d) => [blockLink(d), ' ']) : '—'),
       );
     };
+    let nextMissed = -1;
     const toolbar = el('div', { class: 'subtabs' },
       el('label', {}, el('input', { type: 'checkbox', checked: S.cfgLiveness || undefined, onchange: (e) => { S.cfgLiveness = e.target.checked; render(); } }), ' show liveness in blocks'),
+      missed.length ? el('span', {
+        class: 'badge warn clickable',
+        title: 'Blocks no path of the exploded graph entered (dashed). Click to go through them: each says what kept the analysis out.',
+        onclick: () => { nextMissed = (nextMissed + 1) % missed.length; select(missed[nextMissed], true); },
+      }, `${missed.length} block${missed.length === 1 ? '' : 's'} not reached`) : null,
+      cov && !missed.length ? el('span', { class: 'badge good', title: 'Some path of the exploded graph entered every block' }, 'every block reached') : null,
+      m.egraph && !cov && m.egraph.trimmed ? el('span', { class: 'note', title: 'The graph only has the paths to reports (-trim-egraph)' }, 'coverage unknown: trimmed graph') : null,
     );
     const view = graphView(S.cfgLiveness ? m.cfg.dotWithLiveness : m.cfg.dot, {
       layoutKey: 'cfg',
       onClick: (id) => select(Number(id.replace(/^cfg-B/, ''))),
       onReady: () => {
         markNotes(view, 'cfg');
+        for (const id of missed) { const g = view.node('cfg-B' + id); if (g) g.classList.add('unreached'); }
+        for (const id of Object.keys(endsIn)) {
+          const g = view.node('cfg-B' + id);
+          if (g && endsIn[id].some((n) => !ends[n].info)) g.classList.add('cut');
+        }
         if (S.selected.cfg !== undefined) select(S.selected.cfg, true);
       },
     });
@@ -773,11 +818,7 @@
     const ctuBadge = (f) => (f && f.foreign ? el('span', { class: 'badge ctu', title: 'Imported from another translation unit by CTU' }, 'CTU') : null);
     // Why a call was not inlined, with the options that change it (set for this file, then re-run).
     const reasons = eg.reasons || {};
-    const fixButton = (r) => (r.fixes && r.fixes.length
-      ? btn('Set ' + r.fixes.map((o) => `${o.option}=${o.value.length > 28 ? '…' + o.value.slice(-26) : o.value}`).join(', '),
-          (e) => { e.stopPropagation(); post({ type: 'setFileOptions', options: Object.fromEntries(r.fixes.map((o) => [o.option, o.value])), tab: 'egraph' }); },
-          'small', 'Set for this file and re-run')
-      : null);
+    const fixButton = (r) => (r.fixes && r.fixes.length ? fixButtons([r.fixes], 'egraph') : null);
     const reasonView = (r) => [r.text, (r.links || []).map((l) => [' ', locLink(l)]), ' ', fixButton(r),
       r.action === 'buildCtu' ? btn('Build CTU index', (e) => { e.stopPropagation(); post({ type: 'buildCtu' }); }, 'small') : null];
     const opaqueSite = {};
@@ -791,6 +832,21 @@
         el('h4', {}, 'Call not inlined'),
         el('div', { class: 'mono' }, (r && r.callee) || c.text || egCallKind(c.kind)),
         r ? el('div', { class: r.info ? 'note' : 'eg-why' }, reasonView(r)) : null,
+      ];
+    };
+    // Why the path stops at a sink, and a report clang printed no warning for.
+    const pathEnds = eg.ends || {};
+    const droppedAt = {};
+    for (const d of eg.dropped || []) droppedAt[d.node] = d;
+    const endSection = (n) => {
+      const e = pathEnds[n.id];
+      const d = droppedAt[n.id];
+      return [
+        d ? [el('h4', {}, 'Report not emitted'), el('div', { class: 'eg-why' }, d.text, fixButtons(d.fixes, 'egraph'))] : null,
+        e && !(d && e.kind === 'report') ? [
+          el('h4', {}, 'Path ends here'),
+          el('div', { class: e.info ? 'note' : 'eg-why' }, e.text, fixButtons(e.fixes, 'egraph'),
+            e.block !== undefined && m.cfg ? [' ', link(`B${e.block} in the CFG`, () => { S.selected.cfg = e.block; S.tab = 'cfg'; render(); })] : null)] : null,
       ];
     };
     // The call stack of a node: the inspected function, then each inlined call down to the node's frame.
@@ -825,6 +881,7 @@
         el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, 'report')] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
         el('div', { class: 'actions' }, btn('Path from root', () => { S.egPathFor = id; markPath(id); })),
         notesSection('egraph', id),
+        endSection(n),
         notInlinedSection(n),
         stackSection(n),
         nav(preds.get(id) || [], 'Predecessors'),
@@ -957,7 +1014,11 @@
         select(id, true);
         markPath(id);
       },
-    }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n))));
+    }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n) + (droppedAt[n.id] ? '  ·  not emitted' : ''))));
+    // Paths the analyzer gave up on: a loop bound, a throw, a statement it does not model.
+    const cut = Object.keys(pathEnds).filter((id) => !pathEnds[id].info);
+    const cutLabels = [...new Set(cut.map((id) => pathEnds[id].label))];
+    const lost = droppedReports(m);
     const toolbar = el('div', { class: 'subtabs' },
       el('label', { title: 'Color the nodes where this checker made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
         el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
@@ -968,6 +1029,10 @@
       reportNodes.length ? reportPicker : null,
       nGaps ? el('span', { class: 'badge warn clickable', title: 'Calls the analyzer never inlined in this graph: their results are unknown values. Click for the list, with the reason and the option that changes it.',
         onclick: () => { S.egList = 'calls'; S.egCallFilter = 'gaps'; S.egFilter = ''; render(); } }, `${nGaps} call${nGaps === 1 ? '' : 's'} not inlined`) : null,
+      cut.length ? chip('cut', 'warn', cut.length === 1 ? 'path cut short' : 'paths cut short',
+        `Paths the analyzer gave up on: ${cutLabels.join(', ')}. Click to go through their last nodes.`, cut) : null,
+      lost.length ? chip('lost', 'warn', lost.length === 1 ? 'report not emitted' : 'reports not emitted',
+        'Found on a path, but clang printed no warning. Click for the node and the reason.', lost.map((g) => g[0].node)) : null,
     );
 
     let graphArea;
@@ -1042,6 +1107,29 @@
     return cands.find((n) => hit(n, true)) || cands.find((n) => hit(n, false)) ||
       cands.find((n) => n.points.some((p) => p.location && p.location.line === r.line)) || null;
   }
+  /** Blocks of the inspected function no path of the exploded graph entered, entry side first. */
+  function unreachedBlocks(m) {
+    const cov = m.cfg && m.egraph && m.egraph.coverage;
+    if (!cov) return [];
+    const reached = new Set(cov.reached);
+    return m.cfg.blocks.map((b) => b.id).filter((id) => !reached.has(id)).sort((a, b) => b - a);
+  }
+  /** Reports clang printed no warning for, one group per bug (several nodes can carry the same one). */
+  function droppedReports(m) {
+    const groups = new Map();
+    for (const d of (m.egraph && m.egraph.dropped) || []) {
+      const key = `${d.checker}@${d.loc ? `${d.loc.file}:${d.loc.line}:${d.loc.column}` : d.node}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(d);
+    }
+    return [...groups.values()];
+  }
+  /** Buttons for analyzer options to try: each list is one choice, set for this file, then the run repeats. */
+  function fixButtons(fixes, tab) {
+    return (fixes || []).map((opts) => btn('Set ' + opts.map((o) => `${o.option}=${o.value.length > 28 ? '…' + o.value.slice(-26) : o.value}`).join(', '),
+      (e) => { e.stopPropagation(); post({ type: 'setFileOptions', options: Object.fromEntries(opts.map((o) => [o.option, o.value])), tab }); },
+      'small', 'Set for this file and re-run'));
+  }
   function gotoEGraphNode(id, withPath) {
     S.selected.egraph = id;
     S.egPathFor = withPath ? id : null;
@@ -1103,6 +1191,14 @@
               el('td', { class: 'mono note' }, r.checker || ''),
               el('td', { class: 'mono note' }, String(r.path.length)))))
         : el('p', {}, 'No reports.'),
+      droppedReports(m).length ? [el('h3', {}, `Found but not emitted (${droppedReports(m).length})`),
+        el('p', { class: 'note' }, 'A node of the exploded graph carries the report, but clang printed no warning for it.'),
+        el('table', { class: 'reports' },
+          el('tr', {}, el('th', {}, 'Location'), el('th', {}, 'Checker'), el('th', {}, 'Why')),
+          droppedReports(m).map(([d]) => el('tr', { onclick: () => gotoEGraphNode(d.node, true) },
+            el('td', { class: 'mono' }, d.loc ? link(locText(d.loc), (e) => { e.stopPropagation(); reveal(d.loc); }) : '—'),
+            el('td', { class: 'mono note' }, d.checker || ''),
+            el('td', { class: 'eg-why' }, d.text, fixButtons(d.fixes, 'reports')))))] : null,
       st.length ? [el('h3', {}, 'Analysis statistics (debug.Stats)'),
         el('table', {}, el('tr', {}, el('th', {}, 'Function'), el('th', {}, 'CFG blocks'), el('th', {}, 'Not reached'), el('th', {}, 'Budget'), el('th', {}, 'Gave up at')),
           st.map((x) => el('tr', {},

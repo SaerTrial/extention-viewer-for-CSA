@@ -113,6 +113,8 @@ a smaller `max-nodes`.
   Remote-SSH, settings
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
+* [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,
+  containers, CTU imports and dropped reports, and how each one shows
 * [Debug checker coverage](docs/debug-checkers.md): how each `debug.*` checker is
   shown
 * [Architecture](docs/architecture.md): how the extension host, clang and the

@@ -1,0 +1,56 @@
+# What the analyzer misses on C++
+
+Where the Clang Static Analyzer stops short on C++ code, how CSA Inspector
+shows it, and what there is to try. Every row was checked with clang 18. The
+functions named are in `test/fixtures/` (`paths/paths.cpp`, `gaps/`,
+`src/cxx.cpp`), and the tests keep the rows true for the clang they run with.
+
+Three things go wrong, in this order of how visible they are:
+
+1. a path stops before the code you care about;
+2. a call is not looked into, so its result is an unknown value;
+3. a bug is found on a path, and clang then prints no warning for it.
+
+## Paths that stop
+
+The exploded graph's toolbar counts them (*paths cut short*), the last node of
+such a path says why under *Path ends here*, and the CFG draws the blocks no
+path entered dashed, each with what kept the analysis out.
+
+| Code | What clang does | To try |
+| --- | --- | --- |
+| `throw` | The path ends at the `throw`. No path ever enters a `catch` block: a bug in a handler is not seen (`throw_caught`). | nothing |
+| A call that throws, inside `try` | clang's CFG has no edge from the call to the handler, so the handler is dead code for the analyzer (`callee_throws`). | nothing |
+| `typeid`, `noexcept(e)`, `co_await`, `co_yield`, `co_return`, `__try`, OpenMP directives | The engine has no transfer function for the statement: the path ends there, and what follows is not analyzed (`noexcept_stops`). A coroutine body stops at its first `co_await`. | nothing |
+| A loop | A block entered more than 4 times on one path ends the path (`loop_bound`). A range-for over a `std::vector` hits it too: `begin()`, `end()` and the iterator's operators are not inlined, so the condition never becomes known. | `unroll-loops=true` for known bounds, `widen-loops=true`, or `-analyzer-max-loop N` in the file's cc1 flags |
+
+## Calls the analyzer does not look into
+
+The toolbar counts them (*calls not inlined*), and *Calls* lists each with its
+reason, see [Calls that were not inlined](features.md#calls-that-were-not-inlined).
+
+| Code | What clang does | To try |
+| --- | --- | --- |
+| Methods of standard containers and their iterators (`std::vector`, `std::string`, `std::map`) | Not inlined while `c++-container-inlining=false`. `v[5]` on a vector of three is not reported, with inlining on either (`vec_oob`). | `c++-container-inlining=true` |
+| Constructors and destructors of objects the analyzer did not model: some temporaries, array elements, `std::default_delete` in a `unique_ptr` | Evaluated without inlining. | nothing |
+| A virtual call on an object of unknown dynamic type | One path inlines the method of the static type, one does not (`virtual_unknown`). | `ipa` |
+| A function defined in another file | Needs CTU. CTU's importer rejects `CXXParenListInitExpr`, concepts and `requires` (libstdc++'s `<compare>` has them under C++20), and silently refuses a body compiled with another C++ standard (`t_paren_init`, `t_requires`, `t_old`). | a newer clang, the same `-std` for both files |
+| A variadic function, a call through a pointer of unknown target | Never inlined. | nothing |
+
+## Bugs found, then not reported
+
+The node carries the report (red), but there is no warning. The header and the
+exploded graph's toolbar count them (*reports not emitted*), the node says why
+under *Report not emitted*, and the Reports tab lists them.
+
+| Code | What clang does | To try |
+| --- | --- | --- |
+| The error is inside `std::`: `*p` on an empty `std::unique_ptr` is found in `unique_ptr::operator*` | Dropped (`suppress-c++-stdlib`, `dropped_in_std`). | `suppress-c++-stdlib=false`. For smart pointers, the checker `alpha.cplusplus.SmartPtr` with `cplusplus.SmartPtrModeling:ModelSmartPtrDereference=true` reports at the use instead. |
+| The path went through a library function that has a branch: `auto p = std::make_shared<int>(1); int *n = nullptr; return *n;` | Dropped: every report that tracks a variable (null dereference, division by zero, undefined value) is discarded when an inlined system-header function with a branch returned without writing that variable (`NoStoreFuncVisitor`, `dropped_after_call`). The same happens after a call of a `std::function`. | `c++-stdlib-inlining=false`, which gives up the inlining itself |
+
+## Not modeled, and nothing to show
+
+| Code | What clang does |
+| --- | --- |
+| `*o` on an empty `std::optional` | No report and no sink: the read is not known to be wrong. |
+| `dynamic_cast<D *>(b)->v` | The path where the cast fails is dropped without a report, like any pointer that may be null. The node is a sink, *a dropped null path*. |

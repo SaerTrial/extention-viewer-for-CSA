@@ -37,6 +37,8 @@ export interface EGraphFrame {
   enters: string[];
   /** Nodes inside (not counting nested calls). */
   nodes: number;
+  /** Some block inside ends in a branch (an Edge point with a terminator). */
+  branches?: boolean;
 }
 
 /** A call expression (or implicit call) and what the analyzer did with it on the paths of this graph. */
@@ -62,6 +64,12 @@ export interface EGraphCalls {
   /** Node id → frame: the deepest one among its program points. */
   nodeFrame: Record<string, number>;
   sites: EGraphCallSite[];
+  /** CFG blocks of frame 0 that a BlockEntrance or Edge point of a path names. */
+  reached: number[];
+  /** Edges between blocks of frame 0 some path took. */
+  blockEdges: [number, number][];
+  /** Node id → the block of frame 0 the path is in at the end of the node. */
+  nodeBlock: Record<string, number>;
 }
 
 export const CONSERVATIVE_TAG = 'ExprEngine : Conservative eval call';
@@ -198,11 +206,15 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
   const entry = new Map<string, Frame>();
   const pointFrames = new Map<string, Frame[]>();
   const order: string[] = [];
-  const queue: { id: string; frame: Frame; prev?: ProgramPoint }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
+  const reached = new Set<number>();
+  const blockEdges = new Map<string, [number, number]>();
+  const nodeBlock: Record<string, number> = {};
+  const queue: { id: string; frame: Frame; prev?: ProgramPoint; block?: number }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
   const visit = () => {
     for (let qi = 0; qi < queue.length; qi++) {
       const { id, frame } = queue[qi];
       let prev = queue[qi].prev;
+      let block = queue[qi].block;
       const n = byId.get(id);
       if (!n || entry.has(id)) {
         continue;
@@ -225,6 +237,16 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
           cur = callee;
         }
         frames.push(cur);
+        if (find(cur) === find(top)) {
+          if (p.kind === 'BlockEntrance' && typeof p.block_id === 'number') {
+            block = p.block_id;
+            reached.add(block);
+          } else if (p.kind === 'Edge' && typeof p.src_id === 'number' && typeof p.dst_id === 'number') {
+            reached.add(p.src_id).add(p.dst_id);
+            blockEdges.set(`${p.src_id}>${p.dst_id}`, [p.src_id, p.dst_id]);
+            block = p.dst_id;
+          }
+        }
         if (p.tag === CONSERVATIVE_TAG) {
           const s = site(callRef(p), `n:${String(p.node_id)}`, cur);
           if (!s.opaque.includes(id)) {
@@ -245,9 +267,12 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
         prev = p;
       }
       pointFrames.set(id, frames);
+      if (block !== undefined) {
+        nodeBlock[id] = block;
+      }
       for (const s of succs.get(id) ?? []) {
         if (!entry.has(s)) {
-          queue.push({ id: s, frame: cur, prev });
+          queue.push({ id: s, frame: cur, prev, block });
         }
       }
     }
@@ -302,6 +327,9 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       if (!frames[fid].body && p.kind === 'Statement' && p.location) {
         frames[fid].body = p.location;
       }
+      if (p.kind === 'Edge' && p.terminator) {
+        frames[fid].branches = true;
+      }
     });
     nodeFrame[id] = deepest;
     frames[deepest].nodes++;
@@ -325,7 +353,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       out.push({ key, kind: f.ref.kind, text: f.ref.text, loc: f.ref.loc, caller: idOf(f.caller), inlined: [], opaque: [], modeled: f.nodes });
     }
   }
-  return { frames, nodeFrame, sites: out };
+  return { frames, nodeFrame, sites: out, reached: [...reached].sort((a, b) => a - b), blockEdges: [...blockEdges.values()], nodeBlock };
 }
 
 /**

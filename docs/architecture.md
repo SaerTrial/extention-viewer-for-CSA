@@ -48,6 +48,7 @@ binary.
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
 | `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
+| `src/pathEnds.ts` | Where the analysis stopped short: why a path ends at a sink, which CFG blocks no path entered and what kept it out, and report nodes clang printed no warning for |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
@@ -277,6 +278,39 @@ CTU's import errors look like compile errors (`file:line:col: error:`) in
 another file, with exit code 0. `compileErrors()` and `groupReports()` leave
 them out, so they are neither "this file doesn't compile" nor reports, and
 `inspect()` turns them into one warning alert.
+
+### Where the analysis stops
+
+`src/pathEnds.ts` reads three more things out of the same graph.
+
+**Path ends.** `explainSink()` names a sink from its last program point: the
+tag `ExprEngine : Block count exceeded` (the loop bound), a `CXXThrowExpr`,
+a statement kind `ExprEngine::Visit` answers with a sink (`CXXTypeidExpr`,
+`CXXNoexceptExpr`, `CoawaitExpr`, SEH, `OMP*`), or a checker's tag. A report, a
+noreturn call and the null half of an unknown pointer are `info`: not gaps.
+
+**Block coverage.** `egraphCalls()` also returns the blocks of frame 0 that a
+`BlockEntrance` or `Edge` point names, the edges taken, and the block each node
+ends in. `blockCoverage()` counts the entry and the exit as reached, the way
+`debug.Stats` does, so both give the same number. For a block that was not
+entered it walks back through unentered predecessors to the reached ones: paths
+that gave up there explain it, else the branch toward it was never taken (or the
+node budget ran out). A block the CFG itself does not connect to the entry is
+told apart first: a handler, or behind an edge clang pruned. A graph from
+`-trim-egraph` has only the paths to reports, so no coverage is computed.
+
+**Dropped reports.** A node with `has_report` and no warning on its line is a
+report clang created and then dropped while building the bug path.
+`droppedReports()` says why from what the graph shows: the node's frame is in
+`std::` (`suppress-c++-stdlib`), or the path to it (first predecessors) went
+through and returned from a frame in a system header that has a branch (an
+`Edge` point with a terminator), which is when `NoStoreFuncVisitor` marks a
+report invalid. That one is worded *probably*: the graph does not say which
+variable the report tracks. A leak is reported where the path ends and an
+operator can sit on its own line, so a node is only flagged when no unclaimed
+warning could be its own. `systemHeaderTest()` takes a file for a system header
+when it is under an `-isystem` directory or outside the workspace and the
+compile directory.
 
 ### Large exploded graphs
 

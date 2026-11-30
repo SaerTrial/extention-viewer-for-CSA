@@ -23,6 +23,7 @@ import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
+import { blockCoverage, droppedReports, pathEnds, systemHeaderTest } from './pathEnds';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
@@ -691,6 +692,10 @@ async function inspect(
         alerts.push(importErrorAlert(importErrors, !!fn));
       }
 
+      const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
+      const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
+      const stats = parseStats(diags);
+
       let egraphModel: InspectorModel['egraph'];
       let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
       if (eg.dotPath && fs.existsSync(eg.dotPath)) {
@@ -698,11 +703,13 @@ async function inspect(
         if (bytes > EGRAPH_MAX_BYTES) {
           // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
           const counts = await countExplodedGraphFile(eg.dotPath);
-          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [] };
+          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
         } else {
           g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
           const ctuLoaded = ctuLoadedSources(eg.stderr);
           const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
+          const ends = pathEnds(g, calls, egFo.analyzerConfig);
+          const root = rootFor(file);
           egraphModel = {
             nodeCount: g.nodes.length,
             tooLarge: g.nodes.length > maxNodes,
@@ -718,15 +725,21 @@ async function inspect(
             reasons: explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors)),
             importErrors,
             ctuLoaded,
+            ends,
+            dropped: droppedReports(g, calls, {
+              reports,
+              config: egFo.analyzerConfig,
+              system: systemHeaderTest({ cwd: eg.cwd, roots: root ? [root] : [], flags: compileFlagsFor(readConfig(file), file).flags }),
+              resolve: (f) => path.resolve(eg.cwd, f),
+            }),
+            // A trimmed graph only has the paths to reports: it says nothing about the rest.
+            coverage: cfgFn && fn && !trim ? blockCoverage(cfgFn.blocks, calls, ends, { budget: statsFor(stats, fn)?.emptyWorkList === false }) : undefined,
           };
         }
         // Everything the views need is in the model now, and a dump can be large.
         fs.rmSync(eg.dotPath, { force: true });
       }
 
-      const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
-      const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
-      const stats = parseStats(diags);
       if (fn) {
         publishDiagnostics(uri, eg.cwd, reports, stats);
       }

@@ -21,6 +21,7 @@ import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
 import type { CallReason } from './callGaps';
+import type { Coverage, DroppedReport, PathEnd } from './pathEnds';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -121,6 +122,12 @@ export interface InspectorModel {
     importErrors: CtuImportError[];
     /** Sources whose AST the analyzer loaded for CTU in this run. */
     ctuLoaded: string[];
+    /** Sink node id → why the path ends there. */
+    ends: Record<string, PathEnd>;
+    /** Report nodes clang printed no warning for. */
+    dropped: DroppedReport[];
+    /** Blocks of the inspected function the paths entered; unknown for a trimmed or unloaded graph. */
+    coverage?: Coverage;
   };
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;

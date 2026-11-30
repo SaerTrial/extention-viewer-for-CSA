@@ -237,3 +237,8 @@ textarea.note-input { display: block; resize: vertical; font-family: inherit; }
 .eg-why { color: var(--vscode-editorWarning-foreground); }
 .eg-list.calls td:last-child { white-space: normal; }
 button.small { padding: 0 6px; font-size: 90%; margin: 0 0 0 4px; }
+
+/* ---- where the analysis stopped ---- */
+.graph-wrap g.node.unreached polygon { stroke-dasharray: 6 4; fill: #ececec !important; }
+.graph-wrap g.node.unreached text { fill: #777 !important; }
+.graph-wrap g.node.cut polygon { stroke: #b27700 !important; stroke-width: 2.5px; }
