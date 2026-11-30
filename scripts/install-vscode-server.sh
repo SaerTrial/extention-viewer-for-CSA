@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Build CSA Inspector from this checkout and install it into the VS Code Server
-# on this machine, so it runs here when you connect with Remote-SSH.
+# Build CSA Inspector from this checkout and install it on this machine: into the
+# VS Code Server when there is one (so it runs here over Remote-SSH), otherwise
+# into the local VS Code (the `code` command). Run it again after `git pull` to update.
 #
 #   scripts/install-vscode-server.sh
 #
-# Needs Node.js 20+ and npm. If VS Code has never connected to this machine
+# Needs Node.js 20+ and npm. On an SSH host that VS Code has never connected to
 # there is no server yet: connect once, then run this again (or use
 # "Extensions: Install from VSIX..." in the Remote-SSH window).
 set -euo pipefail
@@ -27,6 +28,10 @@ server="$(ls -t "$HOME"/.vscode-server/cli/servers/*/server/bin/code-server "$HO
 if [ -n "$server" ]; then
   "$server" --install-extension "$vsix" --force
   echo "Installed $vsix with $server. Reload the VS Code window."
+elif command -v code >/dev/null 2>&1; then
+  # No server: this is the machine VS Code itself runs on.
+  code --install-extension "$vsix" --force
+  echo "Installed $vsix into the local VS Code. Reload its windows."
 else
   echo "Built $vsix, but no VS Code Server was found in ~/.vscode-server."
   echo "Connect to this machine with Remote-SSH once, then run this script again,"

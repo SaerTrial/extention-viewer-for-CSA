@@ -29,12 +29,13 @@ On the machine where your clang is (the SSH host, if you use Remote-SSH):
 ```sh
 git clone https://github.com/SaerTrial/extention-viewer-for-CSA
 cd extention-viewer-for-CSA
-scripts/install-vscode-server.sh     # builds the extension, installs it into the VS Code Server
+scripts/install-vscode-server.sh     # builds and installs it: VS Code Server if any, else local VS Code
 examples/demo/setup.sh --clang /path/to/clang ~/csa-inspector-demo
 ```
 
-Open `~/csa-inspector-demo` in VS Code (over Remote-SSH) and follow
-[examples/demo/README.md](examples/demo/README.md). It has a leak and a use after
+Open `~/csa-inspector-demo` in VS Code (over Remote-SSH if it is on another
+machine) and follow [examples/demo/README.md](examples/demo/README.md). To update
+later, run `git pull` and the install script again. It has a leak and a use after
 free, a bug that only CTU finds, taint, a loop that runs out of budget and
 `clang_analyzer_*` calls.
 

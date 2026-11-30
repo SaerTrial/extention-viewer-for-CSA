@@ -123,6 +123,7 @@ CSA Inspector demo ready in $target
   taint checker:        $taint
   exploded graph:       $egraph
 
-Open that folder in VS Code (Remote-SSH on this machine), open src/buffer.c,
-put the cursor in fill_buffer and run "CSA Inspector: Inspect Function at Cursor".
+Open that folder in VS Code (over Remote-SSH if this machine is remote), open
+src/buffer.c, put the cursor in fill_buffer and run "CSA Inspector: Inspect
+Function at Cursor" (Ctrl+Alt+I, or Option+Cmd+I on a Mac).
 MSG
