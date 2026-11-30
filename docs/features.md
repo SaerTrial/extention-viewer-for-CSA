@@ -27,6 +27,63 @@ Options tab says so.
 | **CSA Inspector: Show Call Graph of File** | the call graph of the current file |
 | **CSA Inspector: Inspect Function at Cursor** (`Cmd+Alt+I` / `Ctrl+Alt+I`, editor context menu) | all views of the function around the cursor |
 | **CSA Inspector: Inspect Function…** | pick from the functions the analyzer would analyze |
+| **CSA Inspector: Generate compile_commands.json with Bear…** | run the build under Bear and use what it records |
+| **CSA Inspector: Use an Existing compile_commands.json…** | pick one: CMake's, CI's, another machine's |
+
+### Making compile_commands.json
+
+When none is found, the error offers both commands; the Options tab has them as
+links next to the path in use.
+
+* **CMake:** configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`; `build/` is
+  searched on its own.
+* **Bear**, for any other build (make, autotools, scripts): *Generate
+  compile_commands.json with Bear…* asks for the build command, runs it under
+  [Bear](https://github.com/rizsotto/Bear) in a terminal on the machine with the
+  sources (the SSH host under Remote-SSH), and uses the file it writes. Bear
+  records only the compiler calls that actually run, so the suggested command
+  rebuilds everything: `make -B -j<CPUs>`, or a clean ninja, CMake or meson
+  build. If the file exists, *Replace it* or *Add to it* (keeps its commands,
+  e.g. to add a second build). A run that records nothing (the build was up to
+  date, or failed before compiling) leaves the existing file as it was.
+* **An existing file:** *Use an Existing compile_commands.json…* checks it. If it
+  was made under another path (a CI runner, a container, another machine) and
+  the same sources are in the workspace folder, it offers a copy with the paths
+  moved, written to `.vscode/compile_commands.json`.
+
+The file is then saved as `compileCommands` in `.vscode/csa-inspector.json` (or
+in `csaInspector.compileCommandsPath`, if you set that), unless it is where the
+extension looks anyway. A message says how many files it has, their compilers,
+the flags your clang rejects, and any directory missing on this machine.
+
+| Bear | What the extension runs |
+| --- | --- |
+| 2.x | `bear -o <file> [-a] sh -c '<build>'` |
+| 3.x (Ubuntu 22.04, 24.04) | `bear --output <file> [--append] -- sh -c '<build>'` |
+| 4.x | `bear --output <file> [--append \| --overwrite] -- sh -c '<build>'` |
+
+Install Bear on the build machine (`sudo apt install bear`, `brew install bear`)
+or set `csaInspector.bearPath`.
+
+### gcc builds and cross compilers
+
+Bear's output is a valid compilation database in every version, but a gcc
+build's commands are gcc's: flags such as `-fconserve-stack`,
+`-mindirect-branch=thunk-extern` or `-fno-allow-store-data-races` make clang stop
+with `unknown argument`. So each command is adapted to the configured clang
+before it runs, for every view and for the CTU index:
+
+* the compiler, launchers (`ccache`, `sccache`, `distcc`, `icecc`), other inputs,
+  `-c`, `-o`, dependency-file and linker flags are taken out;
+* `clang --analyze -###` with what is left (about 25 ms, cached) names the flags
+  this clang rejects, and they are left out;
+* a cross compiler's target is added (`arm-none-eabi-gcc` gives
+  `--target=arm-none-eabi`) when it differs from clang's default target and the
+  command has none.
+
+The Options tab shows the compiler and what was left out or added. clang still
+needs the target's headers: for a bare-metal toolchain, add `--sysroot=` with
+what `arm-none-eabi-gcc -print-sysroot` prints to the extra driver flags.
 
 ## Views
 
@@ -234,9 +291,10 @@ with a button for the fix.
 **CSA Inspector: Build CTU Index** (also a button in the Options tab) runs over
 `compile_commands.json` and does what CodeChecker's `ctu-collect` does:
 
-1. writes an AST for every TU to `<ctuDir>/ast/<absolute source path>.ast`;
-2. runs `clang-extdef-mapping` and writes `<ctuDir>/externalDefMap.txt` with
-   paths relative to `ctu-dir`;
+1. writes an AST for every TU to `<ctuDir>/ast/<absolute source path>.ast`, with
+   the commands adapted to your clang (see [gcc builds](#gcc-builds-and-cross-compilers));
+2. runs `clang-extdef-mapping` on those commands (`<ctuDir>/db/compile_commands.json`)
+   and writes `<ctuDir>/externalDefMap.txt` with paths relative to `ctu-dir`;
 3. turns on `experimental-enable-naive-ctu-analysis` and `ctu-dir` in the project
    defaults.
 
@@ -284,6 +342,7 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | --- | --- | --- |
 | `csaInspector.clangPath` | `clang` | clang to run (on the remote host under Remote-SSH) |
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
+| `csaInspector.bearPath` | `bear` | Bear, for *Generate compile_commands.json with Bear…* |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
 | `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |
 | `csaInspector.trimExplodedGraph` | `false` | pass `-trim-egraph` (also a toggle in the Exploded graph tab) |

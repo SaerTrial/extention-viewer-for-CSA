@@ -18,6 +18,7 @@ CSA Inspector has two halves that talk through VS Code's webview message API:
  └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json       │
                                              │   notes.ts    .vscode/csa-inspector-notes.json │
                                              │   ctu.ts ──▶ clang -emit-ast, extdef-mapping   │
+                                             │   bear.ts ──▶ bear -- <build>, in a terminal   │
                                              │   toolchain.ts  debugCheckers.ts  panel.ts     │
                                              └────────────────────────────────────────────────┘
 ```
@@ -34,7 +35,8 @@ binary.
 | File | Responsibility |
 | --- | --- |
 | `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, history (← Back), caches |
-| `src/clangRunner.ts` | Finds the compile command for a file, builds every clang command line, runs clang, collects stdout/stderr |
+| `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
+| `src/bear.ts` | `compile_commands.json` from Bear or another machine: Bear's version and command line, checking a database, moving its paths to the workspace folder, a first guess at the build command |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values) |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
 | `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
@@ -59,8 +61,10 @@ Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
 1. **Compile command.** `compileFlagsFor()` looks for `compile_commands.json`
    (`csaInspector.compileCommandsPath`, else the workspace root, `build/`, `out/`,
    `cmake-build-debug/`) and takes the entry whose `directory` + `file` resolves to
-   the file. `filterCompileFlags()` drops the compiler, the input, `-c`, `-o` and
-   dependency-file flags and keeps everything that affects parsing.
+   the file. `filterCompileFlags()` drops the compiler (and a launcher such as
+   `ccache`), the inputs, `-c`, `-o`, dependency-file and linker flags and keeps
+   everything that affects parsing. `adaptCompileFlags()` then fits the command
+   to the configured clang, see [below](#commands-from-gcc-and-cross-compilers).
 2. **Options.** `effectiveOptions()` overlays the file's entry in
    `.vscode/csa-inspector.json` on the project defaults.
 3. **Clang runs, in parallel.** Each is its own `clang --analyze` process:
@@ -143,13 +147,53 @@ It runs in the compile command's `directory`. Rules that keep the views honest:
 * Function names passed to `-analyze-function` are the ones
   `-analyzer-display-progress` prints, e.g. `geo::Rect::size()`.
 
+### Commands from gcc and cross compilers
+
+A `compile_commands.json` records what the build's compiler was given, and gcc
+accepts flags clang doesn't. `adaptCompileFlags()` runs
+`clang --analyze -### <flags> <extraArgs> <file> -o /dev/null` in the command's
+directory: the driver only plans the jobs (about 25 ms) and names every argument
+it rejects (`unknown argument: '…'`, `unsupported option '…' for target '…'`,
+`unsupported argument '…' to option '…'`, `the clang compiler does not support
+'…'`). `rejectedFlags()` maps those messages back to positions in the command,
+the flags are left out, and the check runs again (at most 4 rounds, since one
+message can hide the next). Before that, if the compiler's name has a target
+prefix (`arm-none-eabi-gcc`, `aarch64-linux-gnu-gcc-12`) that differs from the
+`Target:` line of the default run and the command sets no target, `--target=` is
+added. The result (`flags`, `dropped`, `added`) is cached per clang, file,
+directory and flags, and shown in the Options tab. Nothing is probed when the
+command's directory is missing on this machine; the run then fails with that
+reason.
+
+The CTU index uses the same adapted commands for `-emit-ast` and writes them to
+`<ctuDir>/db/compile_commands.json` for `clang-extdef-mapping`, which reads the
+database itself.
+
+### Bear and imported databases
+
+*Generate compile_commands.json with Bear…* runs `bearCommandLine()` (the
+syntax of the installed Bear's major version; the build goes through `sh -c` so
+`make clean && make` is recorded whole) as a VS Code task, so the build has a
+terminal, and waits for `onDidEndTaskProcess`. When it replaces a file, Bear
+writes `<name>.new.json` and `afterCompileDb()` moves it over only if it has
+commands, so an up-to-date build doesn't empty the project's database.
+*Use an Existing compile_commands.json…* checks the file with
+`parseCompileDb()`; `suggestPathMap()` looks for the longest tail of a missing
+source path that exists in the workspace folder and keeps the prefix only if it
+finds the sources of at least half the commands that point nowhere, and
+`mapCompileDb()` writes a copy with that prefix replaced in directories, files,
+arguments and outputs. Either way the file is recorded with `useCompileDb()` and
+summarized from up to 20 distinct commands.
+
 ## Files the extension writes
 
 | Path | Written by | Content |
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
-| `<csaInspector.ctuDir>/ast/…`, `externalDefMap.txt` | *Build CTU Index* | CTU index |
+| `compile_commands.json` (or the configured path) | *Generate compile_commands.json with Bear…* | what Bear recorded |
+| `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
+| `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | exploded graph dot files and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab |
 
@@ -172,7 +216,7 @@ Host → webview:
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
-tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `saveOptions`,
+tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `generateCompileDb`, `importCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
@@ -193,6 +237,7 @@ webview state.
 | checker catalog (stable, alpha, developer) | — | when `csaInspector.clangPath` changes |
 | toolchain report | clang path + mtime, extdef-mapping path + mtime | when either setting changes, or *Check Toolchain* |
 | parsed `compile_commands.json` | file path + mtime | automatically |
+| compile command adapted to this clang | clang path, file, directory, flags, extra args | when `csaInspector.clangPath` changes, or a database is generated or picked |
 
 ## Liveness derivation
 

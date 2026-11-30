@@ -79,27 +79,46 @@ export function splitCommand(cmd: string): string[] {
   return out;
 }
 
+/** Options whose value is the next argument, so a value that looks like a source file stays. */
+const SEPARATE_VALUE = new Set([
+  '-I', '-isystem', '-iquote', '-idirafter', '-include', '-imacros', '-include-pch', '-iprefix', '-iwithprefix',
+  '-iwithprefixbefore', '-isysroot', '--sysroot', '-D', '-U', '-x', '-Xclang', '-Xpreprocessor', '-Xassembler',
+  '-Xlinker', '-Xanalyzer', '-mllvm', '-target', '-arch', '-gcc-toolchain', '-resource-dir', '-ivfsoverlay',
+  '-L', '-l', '-F', '-framework', '-u', '-z', '-T', '-aux-info', '-wrapper', '-specs',
+]);
+/** Inputs a compile command can name besides the file itself (other sources, objects, libraries). */
+const INPUT_EXT = /\.(c|cc|cp|cpp|cxx|c\+\+|m|mm|cu|i|ii|s|sx|asm|o|obj|a|so|dylib|lib)$/i;
+/** Compiler launchers: they run the compiler named by their first argument. */
+const LAUNCHERS = new Set(['ccache', 'sccache', 'distcc', 'icecc', 'buildcache']);
+
 /**
  * Keep only the flags from a compile command that matter for parsing the file
  * (defines, include paths, language/std, target, sysroot ...), dropping the
- * compiler, the input file, outputs and dependency-file generation.
+ * compiler, the input file and other inputs of the same command (a `cc a.c b.c
+ * -o app` link step), outputs, dependency-file generation and linker flags.
  */
 export function filterCompileFlags(args: string[], file: string, directory: string): string[] {
   const out: string[] = [];
   const target = path.resolve(directory, file);
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
+    // The value of -I, -D, -Xclang, ... is kept as it is, even "-Xclang -load".
+    if (i > 1 && SEPARATE_VALUE.has(args[i - 1])) {
+      out.push(a);
+      continue;
+    }
     if (a === '-c' || a === '-S' || a === '-E' || a === '--') {
       continue;
     }
-    if (a === '-o' || a === '-MF' || a === '-MT' || a === '-MQ') {
+    if (a === '-o' || a === '-MF' || a === '-MT' || a === '-MQ' || a === '-l' || a === '-L') {
       i++;
       continue;
     }
-    if (/^-o./.test(a) || /^-M[MDGP]?D?$/.test(a) || /^-M[FTQ].+/.test(a)) {
+    // Outputs, dependency files, and what only the linker uses.
+    if (/^-o./.test(a) || /^-M[MDGP]?D?$/.test(a) || /^-M[FTQ].+/.test(a) || /^-[lL]./.test(a) || a.startsWith('-Wl,')) {
       continue;
     }
-    if (!a.startsWith('-') && path.resolve(directory, a) === target) {
+    if (!a.startsWith('-') && (path.resolve(directory, a) === target || INPUT_EXT.test(a))) {
       continue;
     }
     out.push(a);
@@ -107,9 +126,19 @@ export function filterCompileFlags(args: string[], file: string, directory: stri
   return out;
 }
 
-export function compileEntryArgs(e: CompileEntry): string[] {
+/** The compiler of a compile command and the flags that matter for parsing its file. */
+export function compileEntryCommand(e: CompileEntry): { compiler: string; flags: string[] } {
   const argv = e.arguments ?? splitCommand(e.command ?? '');
-  return filterCompileFlags(argv, e.file, e.directory);
+  let start = 0;
+  // `ccache gcc -c x.c`: the compiler is the launcher's first argument.
+  while (start < argv.length - 1 && LAUNCHERS.has(path.basename(argv[start]).replace(/\.exe$/i, '')) && !argv[start + 1].startsWith('-')) {
+    start++;
+  }
+  return { compiler: argv[start] ?? '', flags: filterCompileFlags(argv.slice(start), e.file, e.directory) };
+}
+
+export function compileEntryArgs(e: CompileEntry): string[] {
+  return compileEntryCommand(e).flags;
 }
 
 const ccCache = new Map<string, { mtime: number; entries: CompileEntry[] }>();
@@ -145,14 +174,15 @@ export function findCompileCommands(cfg: RunnerConfig): string | undefined {
 }
 
 /** Compile flags + cwd for a source file, taken from compile_commands.json if available. */
-export function compileFlagsFor(cfg: RunnerConfig, file: string): { flags: string[]; cwd: string; fromCompileDb: boolean } {
+export function compileFlagsFor(cfg: RunnerConfig, file: string): { flags: string[]; cwd: string; fromCompileDb: boolean; compiler?: string } {
   const ccPath = findCompileCommands(cfg);
   if (ccPath) {
     try {
       const target = path.resolve(file);
       for (const e of readCompileCommands(ccPath)) {
         if (path.resolve(e.directory, e.file) === target) {
-          return { flags: compileEntryArgs(e), cwd: e.directory, fromCompileDb: true };
+          const { compiler, flags } = compileEntryCommand(e);
+          return { flags, cwd: e.directory, fromCompileDb: true, compiler };
         }
       }
     } catch {
@@ -160,6 +190,121 @@ export function compileFlagsFor(cfg: RunnerConfig, file: string): { flags: strin
     }
   }
   return { flags: [], cwd: path.dirname(file), fromCompileDb: false };
+}
+
+/** A compile command's flags as this clang takes them (see adaptCompileFlags). */
+export interface AdaptedFlags {
+  flags: string[];
+  /** Flags this clang rejects ("unknown argument", "unsupported option ... for target"). */
+  dropped: string[];
+  /** Flags added: --target=<triple> for a cross compiler such as arm-none-eabi-gcc. */
+  added: string[];
+}
+
+const adaptCache = new Map<string, Promise<AdaptedFlags>>();
+
+export function clearAdaptCache() {
+  adaptCache.clear();
+}
+
+/** The target triple a cross compiler's name implies: arm-none-eabi-gcc-12 → arm-none-eabi. */
+export function crossTarget(compiler: string): string | undefined {
+  const m = /^(.+-.+?)-(?:gcc|g\+\+|cc|c\+\+|cpp|clang|clang\+\+)(?:-[\d.]+)?$/.exec(path.basename(compiler).replace(/\.exe$/i, ''));
+  return m ? m[1] : undefined;
+}
+
+/** Whether two target triples differ in architecture or operating system. */
+export function differentTarget(a: string, b: string): boolean {
+  const arch = (t: string) => {
+    const x = t.split('-')[0].toLowerCase();
+    return /^i[3-6]86$/.test(x) ? 'x86' : x === 'amd64' ? 'x86_64' : x === 'arm64' ? 'aarch64' : /^(arm|thumb)/.test(x) ? 'arm' : x;
+  };
+  const os = (t: string) =>
+    /linux/i.test(t) ? 'linux' : /mingw|windows|cygwin|msvc/i.test(t) ? 'windows' : /darwin|apple|macos/i.test(t) ? 'darwin' : /freebsd/i.test(t) ? 'freebsd' : 'none';
+  return arch(a) !== arch(b) || os(a) !== os(b);
+}
+
+/**
+ * Indices of flags the clang driver rejected in `stderr`: flags gcc takes and clang
+ * doesn't, which a build compiled with gcc (and recorded by Bear) is full of.
+ */
+export function rejectedFlags(stderr: string, flags: string[]): Set<number> {
+  const out = new Set<number>();
+  const drop = (pred: (a: string, i: number) => boolean) => flags.forEach((a, i) => pred(a, i) && out.add(i));
+  for (const line of stderr.split(/\r?\n/)) {
+    let m: RegExpExecArray | null;
+    if ((m = /error: unknown argument:? '([^']+)'/.exec(line)) || (m = /error: the clang compiler does not support '([^']+)'/.exec(line))) {
+      const x = m[1];
+      drop((a) => a === x);
+    } else if ((m = /error: unsupported option '([^']+)' for target/.exec(line))) {
+      const x = m[1];
+      drop((a) => a === x || (x.endsWith('=') && a.startsWith(x)));
+    } else if ((m = /error: unsupported argument '([^']*)' to option '([^']+)'/.exec(line))) {
+      const [, v, o] = m;
+      drop((a, i) => a === o + v || (a === o && flags[i + 1] === v) || (i > 0 && flags[i - 1] === o && a === v));
+    } else if ((m = /error: no such file or directory: '([^']+)'/.exec(line))) {
+      const x = m[1];
+      drop((a) => a === x && !a.startsWith('-'));
+    }
+  }
+  return out;
+}
+
+function driverCheck(clangPath: string, args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(clangPath, args, { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 }, (_e, so, se) => resolve(String(se) + String(so)));
+  });
+}
+
+/**
+ * Make a compile command's flags acceptable to this clang. A build compiled with
+ * gcc carries flags clang rejects (-fconserve-stack, -mindirect-branch=...), and a
+ * cross compiler implies a target. The driver is asked with -### (it checks the
+ * arguments and runs nothing); what it rejects is dropped, and --target is added
+ * when the compiler's name names another target than clang's default. `extra`
+ * (the user's own flags) takes part in the check but is never dropped. Cached per
+ * clang, file, directory and flags.
+ */
+export function adaptCompileFlags(
+  clangPath: string,
+  cc: { flags: string[]; cwd: string; compiler?: string },
+  file: string,
+  extra: string[] = [],
+): Promise<AdaptedFlags> {
+  const key = [clangPath, file, cc.cwd, cc.compiler ?? '', ...cc.flags, '\0', ...extra].join('\n');
+  let hit = adaptCache.get(key);
+  if (!hit) {
+    hit = (async () => {
+      let flags = [...cc.flags];
+      const dropped: string[] = [];
+      const added: string[] = [];
+      if (!fs.existsSync(cc.cwd)) {
+        return { flags, dropped, added };
+      }
+      const check = (f: string[]) => driverCheck(clangPath, ['--analyze', '-###', ...f, ...extra, file, '-o', os.devNull], cc.cwd);
+      let out = await check(flags);
+      const cross = cc.compiler ? crossTarget(cc.compiler) : undefined;
+      const def = /^Target:\s*(\S+)/m.exec(out)?.[1];
+      const hasTarget = [...flags, ...extra].some((a) => a === '-target' || a.startsWith('--target=') || a.startsWith('-target='));
+      if (cross && def && !hasTarget && differentTarget(cross, def)) {
+        added.push(`--target=${cross}`);
+        flags = [...added, ...flags];
+        out = await check(flags);
+      }
+      for (let round = 0; round < 4; round++) {
+        const bad = rejectedFlags(out, flags);
+        if (!bad.size) {
+          break;
+        }
+        dropped.push(...flags.filter((_, i) => bad.has(i)));
+        flags = flags.filter((_, i) => !bad.has(i));
+        out = await check(flags);
+      }
+      return { flags, dropped, added };
+    })();
+    adaptCache.set(key, hit);
+  }
+  return hit;
 }
 
 function xclang(...flags: string[]): string[] {
@@ -191,13 +336,21 @@ export class ClangRunner {
     return path.join(this.tmpDir, name);
   }
 
+  /** The compile command clang gets for a file: its compile_commands.json flags, adapted to this clang. */
+  async compileCommand(file: string, fileOptions?: FileOptions) {
+    const cc = compileFlagsFor(this.cfg, file);
+    const extra = [...this.cfg.extraArgs, ...(fileOptions ?? NO_FILE_OPTIONS).extraArgs];
+    const adapted = cc.fromCompileDb ? await adaptCompileFlags(this.cfg.clangPath, cc, file, extra) : { flags: cc.flags, dropped: [], added: [] };
+    return { ...cc, ...adapted };
+  }
+
   /** Run `clang --analyze` on a file with extra -cc1 analyzer flags. */
-  run(
+  async run(
     file: string,
     cc1Flags: string[],
     opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean } = {},
   ): Promise<RunResult> {
-    const { flags, cwd } = compileFlagsFor(this.cfg, file);
+    const { flags, cwd } = await this.compileCommand(file, opts.fileOptions);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
     const config = analyzerConfigFlags(fo.analyzerConfig);
     const extra = [...cc1Flags, ...config, ...fo.cc1Args];

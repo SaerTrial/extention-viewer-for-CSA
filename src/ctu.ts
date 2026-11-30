@@ -2,12 +2,14 @@
 //   1. dump an AST for every TU in compile_commands.json into <ctuDir>/ast/<abs-path>.ast
 //   2. run clang-extdef-mapping over the project and rewrite each source path to
 //      its AST path (relative to ctu-dir), producing <ctuDir>/externalDefMap.txt
-// This mirrors what CodeChecker / scan-build-py do for "ctu-collect".
+// This mirrors what CodeChecker / scan-build-py do for "ctu-collect". Both steps
+// use the compile commands adapted to this clang (adaptCompileFlags): for the
+// mapping tool they are written to <ctuDir>/db/compile_commands.json.
 
 import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { CompileEntry, compileEntryArgs, readCompileCommands } from './clangRunner';
+import { CompileEntry, adaptCompileFlags, compileEntryCommand, readCompileCommands } from './clangRunner';
 
 export interface CtuBuildOptions {
   clangPath: string;
@@ -76,13 +78,16 @@ export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult>
     sources.set(path.resolve(e.directory, e.file), e);
   }
   const todo = [...sources.entries()];
+  const adapted: CompileEntry[] = [];
   let done = 0;
   const worker = async () => {
     while (todo.length && !o.isCancelled?.()) {
       const [abs, e] = todo.shift()!;
       const ast = astPathFor(o.ctuDir, abs);
       fs.mkdirSync(path.dirname(ast.abs), { recursive: true });
-      const flags = compileEntryArgs(e);
+      const { compiler, flags: raw } = compileEntryCommand(e);
+      const { flags } = await adaptCompileFlags(o.clangPath, { flags: raw, cwd: e.directory, compiler }, abs);
+      adapted.push({ directory: e.directory, file: abs, arguments: [o.clangPath, ...flags, '-c', abs] });
       const r = await exec(o.clangPath, [...flags, '-emit-ast', '-w', '-o', ast.abs, abs], e.directory);
       if (r.code !== 0) {
         failures.push({ file: abs, error: r.stderr.slice(0, 2000) });
@@ -92,9 +97,13 @@ export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult>
   };
   await Promise.all(Array.from({ length: Math.max(1, o.jobs) }, worker));
 
+  // clang-extdef-mapping reads the compile commands itself; give it the adapted ones,
+  // so flags only gcc knows don't fail it.
+  const ccDir = path.join(o.ctuDir, 'db');
+  fs.mkdirSync(ccDir, { recursive: true });
+  fs.writeFileSync(path.join(ccDir, 'compile_commands.json'), JSON.stringify(adapted, null, 1) + '\n');
   // clang-extdef-mapping prints "<len>:<USR> <source path>" on stdout.
-  const ccDir = path.dirname(o.compileCommands);
-  const files = [...sources.keys()];
+  const files = adapted.map((e) => e.file);
   const mapLines: string[] = [];
   // Chunk to keep command lines short on big projects.
   for (let i = 0; i < files.length; i += 200) {

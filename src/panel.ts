@@ -51,6 +51,12 @@ export interface OptionsModel {
   compileCommands?: string;
   fromCompileDb: boolean;
   compileFlags: string[];
+  /** The compiler of this file's compile command (gcc, clang, arm-none-eabi-gcc, ...). */
+  compiler?: string;
+  /** Flags of the compile command this clang rejects, left out of every run. */
+  droppedFlags: string[];
+  /** Flags added to it, e.g. --target for a cross compiler. */
+  addedFlags: string[];
   pathCheckers: string[];
 }
 

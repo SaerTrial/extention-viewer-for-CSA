@@ -50,7 +50,9 @@ On your own project:
    settings under Remote-SSH).
 2. Open the project folder. The extension reads `compile_commands.json` from the
    workspace root, `build/`, `out/` or `cmake-build-debug/`, or from
-   `csaInspector.compileCommandsPath`.
+   `csaInspector.compileCommandsPath`. Without one, it records your build with
+   [Bear](https://github.com/rizsotto/Bear) or takes a file made elsewhere; gcc
+   builds work too, see [features](docs/features.md#making-compile_commandsjson).
 3. Run **CSA Inspector: Show Call Graph of File**, or put the cursor in a function
    and run **CSA Inspector: Inspect Function at Cursor** (`Cmd+Alt+I` /
    `Ctrl+Alt+I`).

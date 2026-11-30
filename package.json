@@ -50,6 +50,16 @@
         "category": "CSA Inspector"
       },
       {
+        "command": "csaInspector.generateCompileDb",
+        "title": "Generate compile_commands.json with Bear…",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.importCompileDb",
+        "title": "Use an Existing compile_commands.json…",
+        "category": "CSA Inspector"
+      },
+      {
         "command": "csaInspector.editFileOptions",
         "title": "Edit Analyzer Options for This File",
         "category": "CSA Inspector"
@@ -104,6 +114,11 @@
           "type": "string",
           "default": "",
           "description": "Path to compile_commands.json (absolute or relative to the workspace folder). Empty: look in the workspace root, build/, out/ and cmake-build-debug/."
+        },
+        "csaInspector.bearPath": {
+          "type": "string",
+          "default": "bear",
+          "description": "Bear (https://github.com/rizsotto/Bear) on the machine that builds the project (the SSH host under Remote-SSH), for \"Generate compile_commands.json with Bear\"."
         },
         "csaInspector.extraArgs": {
           "type": "array",
@@ -165,7 +180,21 @@
           "description": "Parallel AST dumps when building the CTU index. 0 = number of CPUs."
         }
       }
-    }
+    },
+    "taskDefinitions": [
+      {
+        "type": "csaInspector",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "What the task does (bear: run the build under Bear)."
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      }
+    ]
   },
   "scripts": {
     "copy-media": "node -e \"require('fs').copyFileSync('node_modules/@hpcc-js/wasm-graphviz/dist/index.js','media/graphviz.js')\"",

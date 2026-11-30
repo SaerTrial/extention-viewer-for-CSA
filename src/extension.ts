@@ -4,13 +4,18 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ClangRunner,
+  CompileEntry,
   FileOptions,
   RunnerConfig,
   RunResult,
+  adaptCompileFlags,
+  clearAdaptCache,
+  compileEntryCommand,
   compileFlagsFor,
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
+import { BearInfo, bearCommandLine, bearInfo, guessBuildCommand, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './bear';
 import { compareOptionValues } from './compare';
 import { buildCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
@@ -429,7 +434,7 @@ async function optionsModel(file: string): Promise<OptionsModel> {
   const root = rootFor(file);
   const opts = safeLoadOptions(root);
   const key = root ? fileKey(root, file) : undefined;
-  const cc = compileFlagsFor(readConfig(file), file);
+  const cc = await getRunner(file).compileCommand(file, fileOptionsFor(file));
   return {
     workspaceRoot: root,
     optionsFile: root ? optionsPath(root) : undefined,
@@ -443,6 +448,9 @@ async function optionsModel(file: string): Promise<OptionsModel> {
     compileCommands: findCompileCommands(readConfig(file)),
     fromCompileDb: cc.fromCompileDb,
     compileFlags: cc.flags,
+    compiler: cc.compiler ? path.basename(cc.compiler) : undefined,
+    droppedFlags: cc.dropped,
+    addedFlags: cc.added,
     pathCheckers: readConfig(file).pathCheckers,
   };
 }
@@ -957,7 +965,7 @@ async function buildCtu(): Promise<void> {
   const cfg = readConfig(file);
   const cc = findCompileCommands(cfg);
   if (!cc) {
-    vscode.window.showErrorMessage('CSA Inspector: no compile_commands.json found. Set csaInspector.compileCommandsPath.');
+    await noCompileDb();
     return;
   }
   const root = rootFor(file) ?? path.dirname(cc);
@@ -1018,15 +1026,311 @@ async function buildCtu(): Promise<void> {
   }
 }
 
+/** No compile_commands.json: offer to make one with Bear or to pick one. */
+async function noCompileDb() {
+  const pick = await vscode.window.showErrorMessage(
+    'CSA Inspector: no compile_commands.json found (workspace root, build/, out/, cmake-build-debug/, or csaInspector.compileCommandsPath).',
+    'Generate with Bear…',
+    'Use an Existing File…',
+  );
+  if (pick === 'Generate with Bear…') {
+    await generateCompileDb();
+  } else if (pick === 'Use an Existing File…') {
+    await importCompileDb();
+  }
+}
+
+async function pickRoot(): Promise<string | undefined> {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  if (folders.length > 1) {
+    return (await vscode.window.showWorkspaceFolderPick({ placeHolder: 'Project folder' }))?.uri.fsPath;
+  }
+  if (!folders.length) {
+    vscode.window.showErrorMessage('CSA Inspector: open the project folder first.');
+  }
+  return folders[0]?.uri.fsPath;
+}
+
+/** The compile_commands.json the extension reads for `root` now, if any. */
+function currentCompileDb(root: string): string | undefined {
+  return findCompileCommands(readConfig(path.join(root, '.')));
+}
+
+/**
+ * Make the extension read `dbPath` for this project: through csaInspector.compileCommandsPath
+ * if the user set it, else through "compileCommands" in .vscode/csa-inspector.json.
+ */
+async function useCompileDb(root: string, dbPath: string) {
+  const now = currentCompileDb(root);
+  if (now && path.resolve(now) === path.resolve(dbPath)) {
+    return;
+  }
+  const rel = path.relative(root, dbPath);
+  const value = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.split(path.sep).join('/') : dbPath;
+  if (settings().get<string>('compileCommandsPath')) {
+    await settings().update('compileCommandsPath', value, vscode.ConfigurationTarget.Workspace);
+  } else {
+    const opts = safeLoadOptions(root);
+    opts.compileCommands = value;
+    saveOptions(root, opts);
+  }
+}
+
+/** Files, compilers, missing directories, and what adapting the commands to this clang does (on a sample). */
+async function describeCompileDb(root: string, entries: CompileEntry[]): Promise<{ text: string; warn: boolean }> {
+  const cfg = readConfig(path.join(root, '.'));
+  const sum = summarizeCompileDb(entries, fs.existsSync, (e) => compileEntryCommand(e).compiler);
+  const sample = new Map<string, CompileEntry>();
+  for (const e of entries) {
+    const k = JSON.stringify(compileEntryCommand(e));
+    if (!sample.has(k)) {
+      sample.set(k, e);
+    }
+    if (sample.size >= 20) {
+      break;
+    }
+  }
+  const dropped = new Set<string>();
+  const added = new Set<string>();
+  await Promise.all(
+    [...sample.values()].map(async (e) => {
+      const { compiler, flags } = compileEntryCommand(e);
+      const a = await adaptCompileFlags(cfg.clangPath, { flags, cwd: e.directory, compiler }, path.resolve(e.directory, e.file), cfg.extraArgs);
+      a.dropped.forEach((x) => dropped.add(x));
+      a.added.forEach((x) => added.add(x));
+    }),
+  );
+  const parts = [`${sum.files} file${sum.files === 1 ? '' : 's'} (${sum.compilers.slice(0, 3).map(([c, n]) => `${c}: ${n}`).join(', ')}).`];
+  if (dropped.size) {
+    const list = [...dropped];
+    parts.push(`Your clang rejects ${list.length} of their flag${list.length === 1 ? '' : 's'}, so they are left out: ${list.slice(0, 5).join(' ')}${list.length > 5 ? ' …' : ''}.`);
+  }
+  if (added.size) {
+    parts.push(`Added for the cross compiler: ${[...added].join(' ')}.`);
+  }
+  if (sum.missingCount) {
+    parts.push(`${sum.missingCount} command${sum.missingCount === 1 ? ' runs' : 's run'} in a directory missing on ${os.hostname()}, e.g. ${sum.missingDirs[0]}.`);
+  }
+  output.appendLine(`[compile db] ${parts.join(' ')}${dropped.size > 5 ? `\n[compile db] left out: ${[...dropped].join(' ')}` : ''}`);
+  return { text: parts.join(' '), warn: sum.missingCount > 0 };
+}
+
+/**
+ * After Bear ran, or a file was picked: check it, use it, and say what is in it.
+ * Bear replacing a file writes to `how.written` first, so a run that records
+ * nothing doesn't empty the database the project had.
+ */
+async function afterCompileDb(root: string, dbPath: string, how: { bear?: BearInfo; exitCode?: number; written?: string }) {
+  const shown = path.relative(root, dbPath).startsWith('..') ? dbPath : path.relative(root, dbPath);
+  const written = how.written ?? dbPath;
+  const failed = how.exitCode !== undefined && how.exitCode !== 0 ? how.exitCode : undefined;
+  const discard = () => written !== dbPath && fs.rmSync(written, { force: true });
+  const kept = written !== dbPath && fs.existsSync(dbPath) ? ` ${shown} is unchanged.` : '';
+  if (!fs.existsSync(written)) {
+    vscode.window.showErrorMessage(`CSA Inspector: Bear wrote no ${shown} (exit ${how.exitCode ?? '?'}). See its terminal.`);
+    return;
+  }
+  const parsed = parseCompileDb(fs.readFileSync(written, 'utf8'));
+  if ('error' in parsed) {
+    discard();
+    vscode.window.showErrorMessage(`CSA Inspector: ${how.bear ? 'what Bear wrote' : shown} is ${parsed.error}.${kept}`);
+    return;
+  }
+  if (!parsed.entries.length) {
+    discard();
+    if (!how.bear) {
+      vscode.window.showWarningMessage(`CSA Inspector: ${shown} has no compile commands.`);
+      return;
+    }
+    const why =
+      failed !== undefined
+        ? `the build failed (exit ${failed}) before compiling anything. See its terminal.`
+        : 'the build was probably up to date. Rebuild everything (make -B, or clean first) and run it again.';
+    const again = await vscode.window.showWarningMessage(`CSA Inspector: Bear recorded no compiler calls: ${why}${kept}`, 'Run Again…');
+    if (again) {
+      await generateCompileDb();
+    }
+    return;
+  }
+  if (written !== dbPath) {
+    fs.renameSync(written, dbPath);
+  }
+  await useCompileDb(root, dbPath);
+  clearAdaptCache();
+  const d = await describeCompileDb(root, parsed.entries);
+  const partial = failed !== undefined ? ` The build failed (exit ${failed}): only the commands that ran are in it.` : '';
+  const msg = `CSA Inspector: ${shown}${how.bear ? ` from Bear ${how.bear.version}` : ''}: ${d.text}${partial}`;
+  const pick = await (d.warn || partial ? vscode.window.showWarningMessage(msg, 'Open TU…') : vscode.window.showInformationMessage(msg, 'Open TU…'));
+  if (pick) {
+    await openFromCompileDb();
+  }
+}
+
+const BEAR_BUILD_KEY = 'csaInspector.bearBuildCommand';
+
+/** Run a task and wait for its process to end; undefined if it didn't start. */
+function runTask(task: vscode.Task, id: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    const sub = vscode.tasks.onDidEndTaskProcess((e) => {
+      if (e.execution.task.definition.id === id) {
+        sub.dispose();
+        resolve(e.exitCode);
+      }
+    });
+    vscode.tasks.executeTask(task).then(undefined, (err) => {
+      sub.dispose();
+      vscode.window.showErrorMessage(`CSA Inspector: could not start the build: ${err}`);
+      resolve(undefined);
+    });
+  });
+}
+
+/**
+ * Run the project's build under Bear on this machine (the SSH host under
+ * Remote-SSH) in a terminal, then use the compile_commands.json it writes.
+ */
+async function generateCompileDb() {
+  const root = await pickRoot();
+  if (!root) {
+    return;
+  }
+  const bearPath = settings().get<string>('bearPath') || 'bear';
+  const bear = await bearInfo(bearPath);
+  if (bear.problem) {
+    const pick = await vscode.window.showErrorMessage(
+      `CSA Inspector: can't run Bear ("${bearPath}": ${bear.problem}) on ${os.hostname()}. Install it there (Ubuntu: sudo apt install bear, macOS: brew install bear), or set csaInspector.bearPath.`,
+      'Open Settings',
+      'Use an Existing File…',
+    );
+    if (pick === 'Open Settings') {
+      await vscode.commands.executeCommand('workbench.action.openSettings', 'csaInspector.bearPath');
+    } else if (pick === 'Use an Existing File…') {
+      await importCompileDb();
+    }
+    return;
+  }
+  const configured = readConfig(path.join(root, '.')).compileCommands;
+  const dbPath = configured ? path.resolve(root, configured) : path.join(root, 'compile_commands.json');
+  const state = extensionContext?.workspaceState;
+  const build = (
+    await vscode.window.showInputBox({
+      title: `Generate compile_commands.json with Bear ${bear.version}`,
+      prompt: `Runs in ${root} and writes ${path.relative(root, dbPath) || dbPath}. Bear records only the compiler calls that run: rebuild everything.`,
+      value: state?.get<string>(BEAR_BUILD_KEY) ?? guessBuildCommand(fs.existsSync, root, os.cpus().length),
+      ignoreFocusOut: true,
+    })
+  )?.trim();
+  if (!build) {
+    return;
+  }
+  await state?.update(BEAR_BUILD_KEY, build);
+  let append = false;
+  if (fs.existsSync(dbPath)) {
+    const pick = await vscode.window.showQuickPick(
+      [
+        { label: 'Replace it', append: false },
+        { label: 'Add to it', description: 'keep the commands it has', append: true },
+      ],
+      { placeHolder: `${path.relative(root, dbPath) || dbPath} exists` },
+    );
+    if (!pick) {
+      return;
+    }
+    append = pick.append;
+  }
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  // Replacing: Bear writes next to it, and afterCompileDb moves it over if it has commands.
+  const written = append ? dbPath : dbPath.replace(/(\.json)?$/i, '.new.json');
+  if (!append) {
+    fs.rmSync(written, { force: true });
+  }
+  const cmd = bearCommandLine(bear, written, append, build);
+  output.appendLine(`[bear] cd ${root} && ${cmd}`);
+  const id = `bear-${Date.now()}`;
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root));
+  const task = new vscode.Task(
+    { type: 'csaInspector', task: 'bear', id },
+    folder ?? vscode.TaskScope.Workspace,
+    'Bear',
+    'CSA Inspector',
+    new vscode.ShellExecution(cmd, { cwd: root }),
+  );
+  task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Dedicated, clear: true };
+  const exitCode = await runTask(task, id);
+  await afterCompileDb(root, dbPath, { bear, exitCode, written });
+}
+
+/**
+ * Use an existing compile_commands.json (CMake's, CI's, another tool's). If it was
+ * made on another machine or in a container, offer a copy with the paths moved to
+ * this workspace folder.
+ */
+async function importCompileDb() {
+  const root = await pickRoot();
+  if (!root) {
+    return;
+  }
+  const picked = await vscode.window.showOpenDialog({
+    title: 'compile_commands.json to analyze with',
+    defaultUri: vscode.Uri.file(root),
+    canSelectFiles: true,
+    canSelectFolders: false,
+    canSelectMany: false,
+    filters: { 'Compilation database': ['json'] },
+    openLabel: 'Use',
+  });
+  if (!picked?.length) {
+    return;
+  }
+  let dbPath = picked[0].fsPath;
+  let text: string;
+  try {
+    text = fs.readFileSync(dbPath, 'utf8');
+  } catch (e) {
+    vscode.window.showErrorMessage(`CSA Inspector: can't read ${dbPath}: ${(e as Error).message}`);
+    return;
+  }
+  const parsed = parseCompileDb(text);
+  if ('error' in parsed) {
+    vscode.window.showErrorMessage(`CSA Inspector: ${path.basename(dbPath)} is ${parsed.error}.`);
+    return;
+  }
+  const map = suggestPathMap(parsed.entries, root, fs.existsSync);
+  if (map) {
+    const pick = await vscode.window.showWarningMessage(
+      `CSA Inspector: ${path.basename(dbPath)} was made under ${map.from}, which isn't on ${os.hostname()}. The same files are in ${map.to}. Use a copy with the paths moved there?`,
+      'Use a Copy',
+      'Use As Is',
+    );
+    if (!pick) {
+      return;
+    }
+    if (pick === 'Use a Copy') {
+      let copy = path.join(root, '.vscode', 'compile_commands.json');
+      if (path.resolve(copy) === path.resolve(dbPath)) {
+        copy = path.join(root, '.vscode', 'compile_commands.local.json');
+      }
+      fs.mkdirSync(path.dirname(copy), { recursive: true });
+      fs.writeFileSync(copy, JSON.stringify(mapCompileDb(parsed.entries, map), null, 2) + '\n');
+      output.appendLine(`[compile db] ${dbPath}: ${map.from} → ${map.to}, written to ${copy}`);
+      dbPath = copy;
+    }
+  }
+  await afterCompileDb(root, dbPath, {});
+}
+
 async function openFromCompileDb() {
   const cfg = readConfig(vscode.window.activeTextEditor?.document.uri.fsPath);
   const cc = findCompileCommands(cfg);
   if (!cc) {
-    vscode.window.showErrorMessage('CSA Inspector: no compile_commands.json found. Set csaInspector.compileCommandsPath.');
+    await noCompileDb();
     return;
   }
   const root = rootFor(cc) ?? path.dirname(cc);
-  const items = [...new Set(readCompileCommands(cc).map((e) => path.resolve(e.directory, e.file)))].map((f) => ({
+  const sources = readCompileCommands(cc)
+    .map((e) => path.resolve(e.directory, e.file))
+    .filter((f) => /\.(c|cc|cp|cpp|cxx|c\+\+|m|mm|i|ii)$/i.test(f));
+  const items = [...new Set(sources)].map((f) => ({
     label: path.basename(f),
     description: path.relative(root, path.dirname(f)),
     file: f,
@@ -1186,6 +1490,12 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'openFromCompileDb':
       await openFromCompileDb();
       break;
+    case 'generateCompileDb':
+      await generateCompileDb();
+      break;
+    case 'importCompileDb':
+      await importCompileDb();
+      break;
     case 'saveOptions':
       await saveOptionsFromPanel(msg.scope === 'defaults' ? 'defaults' : 'file', (msg.set ?? {}) as OptionSet, !!msg.rerun);
       break;
@@ -1310,6 +1620,8 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('csaInspector.inspectFunction', inspectCmd(false)),
     vscode.commands.registerCommand('csaInspector.pickFunction', inspectCmd(true)),
     vscode.commands.registerCommand('csaInspector.openFromCompileDb', openFromCompileDb),
+    vscode.commands.registerCommand('csaInspector.generateCompileDb', generateCompileDb),
+    vscode.commands.registerCommand('csaInspector.importCompileDb', importCompileDb),
     vscode.commands.registerCommand('csaInspector.showCallGraph', async () => {
       const ed = activeSource();
       if (ed) {
@@ -1355,6 +1667,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration('csaInspector.clangPath')) {
         configHelpCache = undefined;
         catalogCache = undefined;
+        clearAdaptCache();
       }
       if (e.affectsConfiguration('csaInspector.clangPath') || e.affectsConfiguration('csaInspector.extdefMappingPath')) {
         toolchainCache = undefined;

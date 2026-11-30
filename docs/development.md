@@ -42,10 +42,14 @@ drifts from what clang prints fails here, not in the panel.
 | --- | --- | --- |
 | `CSA_CLANG` | `clang` | the clang under test |
 | `CSA_EXTDEF` | `clang-extdef-mapping` | for the CTU tests |
+| `CSA_BEAR` | `bear` | for the test that records a build under Bear |
 
 Tests that need something the clang under test can't do are skipped with the
 reason: the exploded graph on a release clang 14 or older, CTU without
-`clang-extdef-mapping`, a check that needs glibc headers on macOS. Tested with
+`clang-extdef-mapping`, a cross target without its LLVM backend, no Bear, a
+check that needs glibc headers on macOS. The compile database tests write gcc
+commands with flags clang rejects (and an `arm-none-eabi-gcc` one) and check that
+the views, and the CTU index, are built from them anyway. Tested with
 clang 18 and checked with clang 13 and 19.
 
 Fixtures (`test/fixtures/src`):
