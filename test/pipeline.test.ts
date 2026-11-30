@@ -31,6 +31,7 @@ import {
   unlocatedErrors,
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
+import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -328,6 +329,142 @@ describe('liveness', () => {
     assert.ok(lines.every((l) => l.length <= 72), lines.join('\n'));
     assert.match(lines[2], /\+\d+ more$/);
     assert.equal(wrappedList('live vars:', ['argc', 'argv']), 'live vars: argc, argv<BR ALIGN="LEFT"/>');
+  });
+});
+
+describe('liveness IN/OUT', () => {
+  /** CFG and clang's OUT for one function, as the panel gets them. */
+  async function dumps(file: string, fn: string) {
+    const [cfgRun, lvRun] = await Promise.all([
+      runner.runDebugChecker(path.join(fixtures, file), 'debug.DumpCFG', fn),
+      runner.runDebugChecker(path.join(fixtures, file), 'debug.DumpLiveVars', fn),
+    ]);
+    const cfg = parseCfgDump(text(cfgRun));
+    const lv = parseLivenessDump(text(lvRun));
+    assert.equal(cfg.length, 1, `${file} ${fn}: ${cfgRun.stderr.slice(0, 500)}`);
+    assert.equal(lv.length, 1, `${file} ${fn}`);
+    return { fn: cfg[0], out: lv[0] };
+  }
+  const block = (facts: ReturnType<typeof deriveLiveness>, id: number) => facts.blocks.find((b) => b.block === id)!;
+
+  it("derives IN, use and def that add up to clang's OUT in every fixture function", async () => {
+    const files = fs.readdirSync(fixtures).filter((f) => /\.(c|cpp)$/.test(f));
+    let functions = 0;
+    for (const file of files) {
+      for (const fn of parseAnalyzedFunctions(text(await runner.listFunctions(path.join(fixtures, file))))) {
+        const { fn: cfg, out } = await dumps(file, fn);
+        const facts = deriveLiveness(cfg, out);
+        assert.equal(facts.outFrom, 'clang');
+        const bad = facts.blocks.filter((b) => b.mismatch).map((b) => `B${b.block} ${JSON.stringify(b.mismatch)}`);
+        assert.deepEqual(bad, [], `${file} ${fn}`);
+        // Without clang's dump the same OUT comes out of a fixpoint over the CFG.
+        const derived = deriveLiveness(cfg, undefined);
+        assert.equal(derived.outFrom, 'derived');
+        for (const b of facts.blocks) {
+          assert.deepEqual(block(derived, b.block).out, b.out, `${file} ${fn} B${b.block}`);
+        }
+        functions++;
+      }
+    }
+    assert.ok(functions >= 15, `checked ${functions} functions`);
+  });
+
+  it('gives textbook use/def and per-statement facts', async () => {
+    const { fn, out } = await dumps('sample.c', 'compute');
+    const facts = deriveLiveness(fn, out);
+    const sets = (id: number) => {
+      const b = block(facts, id);
+      return { in: b.in, use: b.use, def: b.def, out: b.out };
+    };
+    // compute: B8 `int b = 0; if (a > 3)`, B7 `b = helper(a)`, B6 `b = 1`,
+    // B5 two calls reading b then `int i = 0`, B3 `b += i`, B1 `return b`.
+    assert.deepEqual(sets(8), { in: ['a'], use: ['a'], def: ['b'], out: ['a'] });
+    assert.deepEqual(sets(7), { in: ['a'], use: ['a'], def: ['b'], out: ['b'] });
+    assert.deepEqual(sets(6), { in: [], use: [], def: ['b'], out: ['b'] });
+    assert.deepEqual(sets(5), { in: ['b'], use: ['b'], def: ['i'], out: ['b', 'i'] });
+    assert.deepEqual(sets(3), { in: ['b', 'i'], use: ['b', 'i'], def: [], out: ['b', 'i'] });
+    assert.deepEqual(sets(1), { in: ['b'], use: ['b'], def: [], out: [] });
+    assert.deepEqual(facts.blocks.map((b) => b.block), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0], 'ENTRY first, EXIT last');
+
+    const b5 = block(facts, 5).stmts;
+    assert.deepEqual(b5.map((st) => st.text), ['clang_analyzer_eval(b > 0)', 'clang_analyzer_dump(b)', 'int i = 0;']);
+    assert.deepEqual(b5.map((st) => [st.in, st.out]), [[['b'], ['b']], [['b'], ['b']], [['b'], ['b', 'i']]]);
+    const b8 = block(facts, 8).stmts;
+    assert.deepEqual(b8.map((st) => [st.from, st.to, st.text, st.kind]), [[1, 2, 'int b = 0;', undefined], [3, 6, 'if (a > 3)', 'condition']]);
+  });
+
+  it('follows statements across blocks', async () => {
+    const { fn, out } = await dumps('liveness.c', 'pick');
+    const facts = deriveLiveness(fn, out);
+    const parts = facts.blocks.flatMap((b) => b.stmts.filter((st) => st.kind === 'part').map((st) => [st.text, st.of]));
+    assert.ok(parts.some(([t, of]) => t === 'g(a + b)' && of === 'int r = (a && g(b)) ? g(a + b) : g(a - b);'), JSON.stringify(parts));
+    assert.ok(parts.some(([t, of]) => t === 'a' && of === 'return r + (b ? a : 2);'), JSON.stringify(parts));
+  });
+
+  it('models C++ destructors, references and operator=', async () => {
+    const { fn, out } = await dumps('lifetimes.cpp', 'scoped(int, int &)');
+    const facts = deriveLiveness(fn, out);
+    assert.equal(facts.mismatches, 0);
+    const stmts = facts.blocks.flatMap((b) => b.stmts);
+    const st = (text: string) => stmts.find((x) => x.text === text)!;
+    assert.deepEqual([st('b = a').use, st('b = a').def], [['a', 'b'], []], 'operator= is a call: it reads b and kills nothing');
+    assert.deepEqual([st('r = 5').use, st('r = 5').def], [[], []], 'assigning through a reference kills nothing');
+    assert.deepEqual(st('int &r = out;').def, ['r']);
+    assert.deepEqual([st('b.~Guard()').use, st('a.~Guard()').use], [['b'], ['a']]);
+    assert.deepEqual(st('a.~Guard()').in, ['a'], 'a stays live until its destructor');
+  });
+
+  it('skips pruned edges and keeps noreturn blocks', async () => {
+    const { fn, out } = await dumps('cfgshapes.c', 'classify');
+    const sw = fn.blocks.find((b) => b.terminator?.startsWith('switch'))!;
+    assert.equal(sw.succs.length, 10, 'the successor list continues on a second line');
+    const if0 = fn.blocks.find((b) => b.pruned?.length)!;
+    assert.match(if0.terminator ?? '', /^if /);
+    const facts = deriveLiveness(fn, out);
+    assert.equal(facts.mismatches, 0);
+    // x is read only behind `if (0)`: clang doesn't count that edge, and neither do we.
+    assert.ok(!block(facts, if0.id).out.includes('x'));
+    assert.match(cfgToDot(fn, { facts }), new RegExp(`B${if0.id} -> B${if0.pruned![0]}\\[[^\\]]*style=dashed`));
+
+    const checked = await dumps('cfgshapes.c', 'checked');
+    assert.ok(checked.fn.blocks.some((b) => b.label.endsWith('(NORETURN)') && b.stmts.length > 0));
+    assert.ok(checked.fn.blocks.find((b) => b.isEntry)!.stmts.length === 0);
+    assert.ok(checked.fn.blocks.some((b) => b.stmts.some((x) => /int twice = \(\{ .*\}\);$/.test(x))), 'multi-line element stays one element');
+    assert.equal(deriveLiveness(checked.fn, checked.out).mismatches, 0);
+  });
+
+  it("flags blocks where clang's OUT disagrees", async () => {
+    const { fn, out } = await dumps('sample.c', 'compute');
+    // Pretend clang said b is live at the exit of B6's predecessor B8.
+    const tampered = out.map((e) => (e.block === 8 ? { ...e, items: [...e.items, { name: 'b' }] } : e));
+    const facts = deriveLiveness(fn, tampered);
+    assert.deepEqual(block(facts, 8).mismatch, { extra: [], missing: ['b'] });
+    assert.equal(facts.mismatches, 1);
+  });
+
+  it('draws IN on top of each block and OUT below', async () => {
+    const { fn, out } = await dumps('sample.c', 'compute');
+    const dot = cfgToDot(fn, { liveVars: out, facts: deriveLiveness(fn, out) });
+    assert.match(dot, /IN: a<BR ALIGN="LEFT"\/>.*1: 0.*OUT: a<BR/);
+    assert.match(dot, /IN: ∅/);
+    assert.match(layout(dot), /<svg/);
+  });
+
+  it('reads declarations and parameters', () => {
+    const name = (t: string) => parseDecl(t)?.name;
+    assert.equal(name('int *p = maybe_null(c);'), 'p');
+    assert.equal(name('Foo a(n);'), 'a');
+    assert.equal(name('int (*fp)(const Foo &) = use;'), 'fp');
+    assert.equal(name('int data[4] = {1, -2, 3, -4};'), 'data');
+    assert.equal(name('typeof (*dict) *_tmp_op_ptr = &(*dict);'), '_tmp_op_ptr');
+    assert.equal(name('int x __attribute__((aligned(8))) = 5;'), 'x');
+    assert.equal(name('std::map<int, std::vector<int>> m = make();'), 'm');
+    assert.equal(name('auto [x, y] = p;'), undefined);
+    assert.deepEqual(parseDecl('auto &&__range1 = arr;'), { name: '__range1', isRef: true, global: false, hasInit: true });
+    assert.equal(parseDecl('static int calls = 0;')?.global, true);
+    assert.deepEqual(parseParams('int obj(int n, int &out, void (*cb)(int), ...)').map((p) => [p.name, p.isRef]), [['n', false], ['out', true], ['cb', false]]);
+    assert.deepEqual(parseParams('template<> int tsum<int>(int a, int b)').map((p) => p.name), ['a', 'b']);
+    assert.deepEqual(parseParams('void f(void)'), []);
   });
 });
 

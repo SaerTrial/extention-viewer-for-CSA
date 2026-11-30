@@ -10,6 +10,7 @@ in a panel beside your code.
 | --- | --- |
 | Call graph of the TU | `debug.DumpCallGraph` |
 | CFG (with liveness inside each block) | `debug.DumpCFG`, `debug.DumpLiveVars`, `debug.DumpLiveExprs` |
+| Live variables as IN, use, def and OUT per block and per statement | `debug.DumpLiveVars` (OUT) and the CFG (the rest, checked against OUT) |
 | Dominators, post-dominators, control dependencies | `debug.DumpDominators`, `debug.DumpPostDominators`, `debug.DumpControlDependencies` |
 | Exploded graph and program states | `-analyzer-dump-egraph` (the same data `debug.ViewExplodedGraph` shows) |
 | Bug reports with their path, stepped through in the editor | the path-sensitive run (`-analyzer-output=text` notes) |
@@ -58,8 +59,19 @@ free, a bug that only CTU finds, taint, a loop that runs out of budget and
   source* jumps to its definition. Dashed nodes have no body in this TU.
   **← Back** returns to the previous function.
 * **CFG**: click a block to see its elements, terminator, predecessors and
-  successors, live variables and expressions at exit, immediate (post-)dominator
+  successors, live variables and expressions, immediate (post-)dominator
   and control dependencies. Block links in the panel move around the graph.
+  Dashed grey edges are edges clang pruned as never taken (`if (0)`).
+* **Liveness**: live variables as a backward dataflow problem,
+  OUT[B] = ∪ IN[S] over the successors and IN[B] = use[B] ∪ (OUT[B] − def[B]).
+  Clang prints only OUT (`debug.DumpLiveVars`). IN, use and def are derived from
+  the CFG with the rules of clang's `LiveVariables` (the analyzer's
+  kill-at-assignment mode: a declaration or `x = …` kills x unless x is a
+  reference, an implicit destructor reads its object, globals and static locals
+  are never tracked). Each block's derived IN is checked against clang: the
+  successors' IN must add up to clang's OUT, and a ⚠ marks any block where it
+  doesn't. Click a block for its statements with the live set between them, as
+  in a textbook. The CFG shows IN on top of each block and OUT below.
 * **Dominators**: click a block, then *Show in CFG*.
 * **Exploded graph**: click a node to see its program points and the full
   program state (store, environment, constraints, dynamic types, checker data)
@@ -219,7 +231,7 @@ then see their output and their reports.
 | `debug.DumpCallGraph` | Call graph tab |
 | `debug.DumpCFG` | CFG tab |
 | `debug.DumpDominators`, `debug.DumpPostDominators`, `debug.DumpControlDependencies` | Dominators tab, and in each CFG block's details |
-| `debug.DumpLiveVars`, `debug.DumpLiveExprs` | Liveness tab, and inside each CFG block |
+| `debug.DumpLiveVars`, `debug.DumpLiveExprs` | Liveness tab (OUT; IN, use and def derived from the CFG), and inside each CFG block |
 | `debug.ViewCFG`, `debug.ViewCallGraph`, `debug.ViewExplodedGraph` | Replaced by the CFG, Call graph and Exploded graph tabs. They are not run, because they open an external viewer, which won't work on a remote host. |
 | `debug.DumpCalls` | Trace: each evaluated call, indented by stack depth, with its return value |
 | `debug.DumpTraversal` | Trace: branch statements in visiting order, linked to source lines |

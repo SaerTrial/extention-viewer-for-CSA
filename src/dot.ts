@@ -1,5 +1,6 @@
 // Turn parsed analyzer dumps into Graphviz dot source for the webview.
 
+import type { LivenessFacts } from './liveness';
 import {
   CallGraphEdge,
   CfgFunction,
@@ -65,11 +66,13 @@ export function wrappedList(label: string, items: string[], maxLines = 3): strin
 }
 
 export interface CfgOverlay {
+  /** clang's live variables at block exit; used when `facts` is missing. */
   liveVars?: LivenessEntry[];
   liveExprs?: LivenessEntry[];
+  facts?: LivenessFacts;
 }
 
-/** CFG as one HTML-table node per block, with optional liveness rows. */
+/** CFG as one HTML-table node per block, with optional liveness rows (IN on top, OUT below). */
 export function cfgToDot(fn: CfgFunction, overlay: CfgOverlay = {}): string {
   const out: string[] = [];
   out.push('digraph CFG {');
@@ -80,6 +83,8 @@ export function cfgToDot(fn: CfgFunction, overlay: CfgOverlay = {}): string {
   for (const e of overlay.liveVars ?? []) {
     live.set(e.block, e.items.map((i) => i.name));
   }
+  const facts = new Map((overlay.facts?.blocks ?? []).map((f) => [f.block, f]));
+  const set = (vars: string[]) => (vars.length ? vars : ['∅']);
   const liveE = new Map<number, string[]>();
   for (const e of overlay.liveExprs ?? []) {
     liveE.set(e.block, e.items.map((i) => i.name));
@@ -88,19 +93,25 @@ export function cfgToDot(fn: CfgFunction, overlay: CfgOverlay = {}): string {
     const color = b.isEntry ? '#d8f5d0' : b.isExit ? '#f5d8d8' : '#e8eef8';
     const rows: string[] = [];
     rows.push(`<TR><TD BGCOLOR="${color}"><B>${h(b.label)}</B></TD></TR>`);
+    const f = facts.get(b.id);
+    if (f && !b.isEntry && !b.isExit) {
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>${wrappedList('IN:', set(f.in))}</I></TD></TR>`);
+    }
     for (const s of b.stmts) {
       rows.push(`<TR><TD ALIGN="LEFT">${h(clip(s, STMT_WIDTH))}</TD></TR>`);
     }
     if (b.terminator) {
       rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#fff3c4">T: ${h(clip(b.terminator, STMT_WIDTH))}</TD></TR>`);
     }
-    const lv = live.get(b.id);
-    if (lv && lv.length) {
-      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>${wrappedList('live vars:', lv)}</I></TD></TR>`);
+    if (f && !b.isExit) {
+      const label = f.mismatch ? 'OUT ⚠:' : 'OUT:';
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>${wrappedList(label, set(f.out))}</I></TD></TR>`);
+    } else if (!f && live.get(b.id)?.length) {
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#e3f6f5"><I>${wrappedList('OUT:', live.get(b.id)!)}</I></TD></TR>`);
     }
     const le = liveE.get(b.id);
     if (le && le.length) {
-      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#f0e8f8"><I>${wrappedList('live exprs:', le)}</I></TD></TR>`);
+      rows.push(`<TR><TD ALIGN="LEFT" BGCOLOR="#f0e8f8"><I>${wrappedList('OUT exprs:', le)}</I></TD></TR>`);
     }
     out.push(
       `  B${b.id} [id="cfg-B${b.id}",label=<<TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="3">${rows.join('')}</TABLE>>];`,
@@ -114,7 +125,9 @@ export function cfgToDot(fn: CfgFunction, overlay: CfgOverlay = {}): string {
         return;
       }
       const lbl = twoWay ? `,label="${i === 0 ? 'T' : 'F'}"` : '';
-      out.push(`  B${b.id} -> B${s}[id="cfg-e${b.id}-${s}"${lbl}];`);
+      // An edge clang pruned as never taken, e.g. into the body of `if (0)`.
+      const pruned = b.pruned?.includes(s) ? ',style=dashed,color="#999999",fontcolor="#999999"' : '';
+      out.push(`  B${b.id} -> B${s}[id="cfg-e${b.id}-${s}"${lbl}${pruned}];`);
     });
   }
   out.push('}');

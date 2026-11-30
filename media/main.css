@@ -155,3 +155,21 @@ details.toolchain table { width: auto; margin: 4px 0; }
 details.toolchain td.ok { color: #4caf50; }
 details.toolchain td.no { color: #ef5350; }
 details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }
+
+/* ---- liveness ---- */
+.lv-row { cursor: pointer; }
+.lv-row:hover { background: var(--vscode-list-hoverBackground, #2a2d2e); }
+.lv-caret { display: inline-block; width: 1em; color: var(--muted); }
+.lv-detail > td { padding: 2px 6px 8px 22px; }
+.lv-flow { margin: 2px 0; }
+.lv-detail .lv-flow { max-width: 720px; }
+.lv-set { color: var(--vscode-debugTokenExpression-name, #4fc1ff); }
+.lv-tag { margin-left: 8px; color: var(--muted); font-size: 90%; }
+.lv-sum { display: flex; gap: 10px; margin-bottom: 2px; }
+.lv-stmt { display: flex; gap: 8px; align-items: baseline; padding: 1px 0 1px 12px; border-left: 2px solid var(--border); margin-left: 4px; }
+.lv-stmt.condition .lv-text { font-style: italic; }
+.lv-stmt.part .lv-text { opacity: .85; }
+.lv-idx { color: var(--muted); min-width: 3.2em; }
+.lv-text { flex: 1; word-break: break-word; }
+.lv-use { color: #4caf50; white-space: nowrap; }
+.lv-def { color: #ef5350; white-space: nowrap; }

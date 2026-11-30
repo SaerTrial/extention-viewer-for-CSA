@@ -10,6 +10,7 @@
     model: null,
     tab: 'callgraph',
     cfgLiveness: true,
+    lvOpen: {}, // Liveness tab: blocks showing per-statement facts
     treeIdx: 0,
     selected: {}, // per-tab selection
     egFilter: '',
@@ -422,8 +423,10 @@
       return p ? p[1] : null;
     };
     const ctrl = m.trees.find((x) => /control dep/i.test(x.title));
+    const facts = m.liveness.facts ? m.liveness.facts.blocks.find((f) => f.block === id) : null;
     return {
       b,
+      facts,
       liveVars: lv ? lv.items : [],
       liveExprs: le ? le.items : [],
       idom: rel('immediate dominance'),
@@ -450,7 +453,9 @@
         el('h4', {}, 'Successors'), el('div', { class: 'mono' }, b.succs.length ? b.succs.map((s) => [s === null ? 'NULL' : blockLink(s), ' ']) : '—'),
         b.terminator ? [el('h4', {}, 'Terminator'), el('pre', {}, b.terminator)] : null,
         el('h4', {}, `Elements (${b.stmts.length})`), el('pre', {}, b.stmts.join('\n') || '—'),
-        el('h4', {}, 'Live variables at exit'), el('div', { class: 'mono' }, info.liveVars.length ? info.liveVars.map((v) => el('div', {}, v.name, v.loc ? el('span', { class: 'note', title: v.loc }, ' ' + shortLoc(v.loc)) : null)) : '—'),
+        info.facts
+          ? [el('h4', {}, 'Live variables'), liveFlow(info.facts, info.liveVars, true)]
+          : [el('h4', {}, 'Live variables at exit'), el('div', { class: 'mono' }, info.liveVars.length ? info.liveVars.map((v) => el('div', {}, v.name, v.loc ? el('span', { class: 'note', title: v.loc }, ' ' + shortLoc(v.loc)) : null)) : '—')],
         el('h4', {}, 'Live expressions at exit'), el('div', { class: 'mono' }, info.liveExprs.length ? info.liveExprs.map((v) => el('div', { title: v.dump }, v.name)) : '—'),
         el('h4', {}, 'Immediate dominator'), el('div', { class: 'mono' }, info.idom === null ? '—' : info.idom === id ? '(root)' : blockLink(info.idom)),
         el('h4', {}, 'Immediate post-dominator'), el('div', { class: 'mono' }, info.ipdom === null ? '—' : info.ipdom === id ? '(root)' : blockLink(info.ipdom)),
@@ -475,18 +480,87 @@
   }
 
   // ---------- Liveness ----------
+  const varSet = (vars) => (vars.length ? vars.join(', ') : '∅');
+
+  /**
+   * A block's statements with the live set between them, Tai-e style: IN on top,
+   * OUT at the bottom. `clangOut` (name + declaration) titles the OUT line.
+   */
+  function liveFlow(f, clangOut, withSummary) {
+    const set = (vars, tag, title) => el('div', { class: 'lv-set', title },
+      vars.length ? '{' + vars.join(', ') + '}' : '∅', tag ? el('span', { class: 'lv-tag' }, tag) : null);
+    const outTitle = (clangOut || []).map((v) => v.name + (v.loc ? '  ' + shortLoc(v.loc) : '')).join('\n') || undefined;
+    const wrap = el('div', { class: 'lv-flow mono' },
+      withSummary && (f.use.length || f.def.length) ? el('div', { class: 'lv-sum' },
+        f.use.length ? el('span', { class: 'lv-use' }, 'use ' + f.use.join(', ')) : null,
+        f.def.length ? el('span', { class: 'lv-def' }, 'def ' + f.def.join(', ')) : null) : null);
+    if (!f.stmts.length) {
+      add(wrap, set(f.out, 'IN = OUT', outTitle));
+    } else {
+      add(wrap, set(f.in, 'IN'));
+      f.stmts.forEach((st, i) => {
+        const last = i === f.stmts.length - 1;
+        add(wrap,
+          el('div', { class: 'lv-stmt' + (st.kind ? ' ' + st.kind : ''), title: st.of ? 'part of: ' + st.of : st.kind === 'condition' ? 'branch condition' : undefined },
+            el('span', { class: 'lv-idx' }, st.from === st.to ? String(st.from) : st.from + '–' + st.to),
+            el('span', { class: 'lv-text' }, st.text, st.kind === 'part' ? el('span', { class: 'lv-tag' }, '⋯') : null),
+            st.use.length ? el('span', { class: 'lv-use' }, 'use ' + st.use.join(', ')) : null,
+            st.def.length ? el('span', { class: 'lv-def' }, 'def ' + st.def.join(', ')) : null),
+          set(st.out, last ? 'OUT' : null, last ? outTitle : undefined));
+      });
+    }
+    if (f.mismatch) {
+      const derived = f.out.filter((v) => !f.mismatch.missing.includes(v)).concat(f.mismatch.extra);
+      add(wrap, el('div', { class: 'warn', title: "clang's OUT differs from the union of the successors' IN derived here" }, '⚠ ∪ IN[succ] = ', derived.length ? '{' + derived.join(', ') + '}' : '∅'));
+    }
+    return wrap;
+  }
+
   function tabLiveness(m) {
     const rows = (list) => list.map((e) =>
       el('tr', {},
         el('td', { class: 'mono' }, link('B' + e.block, () => { S.selected.cfg = e.block; S.tab = 'cfg'; render(); })),
         el('td', { class: 'mono' }, e.items.length ? e.items.map((i) => el('div', { title: i.dump }, i.name, i.loc ? el('span', { class: 'note', title: i.loc }, '  ' + shortLoc(i.loc)) : null)) : '—'),
       ));
-    return el('div', { class: 'pane' },
-      el('h3', {}, 'Live variables at block exit (debug.DumpLiveVars)'),
-      el('table', {}, el('tr', {}, el('th', {}, 'Block'), el('th', {}, 'Variables')), rows(m.liveness.vars)),
+    const liveExprs = m.liveness.exprs.filter((e) => e.items.length);
+    const exprs = [
       el('h3', {}, 'Live expressions at block exit (debug.DumpLiveExprs)'),
-      el('table', {}, el('tr', {}, el('th', {}, 'Block'), el('th', {}, 'Expressions')), rows(m.liveness.exprs)),
-    );
+      liveExprs.length
+        ? el('table', {}, el('tr', {}, el('th', {}, 'Block'), el('th', {}, 'Expressions')), rows(liveExprs))
+        : el('p', { class: 'note' }, 'None.'),
+    ];
+    const F = m.liveness.facts;
+    if (!F) {
+      return el('div', { class: 'pane' },
+        el('h3', {}, 'Live variables at block exit (debug.DumpLiveVars)'),
+        el('table', {}, el('tr', {}, el('th', {}, 'Block'), el('th', {}, 'Variables')), rows(m.liveness.vars)),
+        exprs);
+    }
+    const label = (id) => { const b = m.cfg && m.cfg.blocks.find((x) => x.id === id); return b ? b.label : 'B' + id; };
+    const clangOut = (id) => { const e = m.liveness.vars.find((x) => x.block === id); return e ? e.items : []; };
+    const table = el('table', { class: 'lv-table' },
+      el('tr', {}, el('th', {}, 'Block'), el('th', {}, 'IN'), el('th', {}, 'use'), el('th', {}, 'def'), el('th', {}, 'OUT')));
+    for (const f of F.blocks) {
+      const open = !!S.lvOpen[f.block];
+      const toggle = () => { S.lvOpen[f.block] = !open; render(); };
+      add(table, el('tr', { class: 'lv-row' + (open ? ' open' : ''), onclick: toggle },
+        el('td', { class: 'mono' }, el('span', { class: 'lv-caret' }, open ? '▾' : '▸'), ' ',
+          link(label(f.block), (e) => { e.stopPropagation(); S.selected.cfg = f.block; S.tab = 'cfg'; render(); })),
+        el('td', { class: 'mono' }, varSet(f.in)),
+        el('td', { class: 'mono lv-use' }, f.use.join(', ')),
+        el('td', { class: 'mono lv-def' }, f.def.join(', ')),
+        el('td', { class: 'mono', title: clangOut(f.block).map((v) => v.name + (v.loc ? '  ' + shortLoc(v.loc) : '')).join('\n') || undefined },
+          varSet(f.out), f.mismatch ? el('span', { class: 'warn', title: "clang's OUT ≠ ∪ IN[succ] derived here" }, ' ⚠') : null)));
+      if (open) add(table, el('tr', { class: 'lv-detail' }, el('td', { colspan: 5 }, liveFlow(f, clangOut(f.block)))));
+    }
+    return el('div', { class: 'pane' },
+      el('h3', {}, 'Live variables'),
+      el('p', { class: 'note' },
+        'OUT[B] = ∪ IN[S], S ∈ succ(B) · IN[B] = use[B] ∪ (OUT[B] − def[B]) · ',
+        F.outFrom === 'clang' ? 'OUT from debug.DumpLiveVars; IN, use, def from the CFG' : 'no debug.DumpLiveVars output: OUT also derived from the CFG'),
+      F.mismatches ? el('p', { class: 'warn' }, `⚠ ${F.mismatches} block${F.mismatches === 1 ? '' : 's'}: clang's OUT ≠ ∪ IN[succ] derived here`) : null,
+      table,
+      exprs);
   }
 
   // ---------- Dominators ----------

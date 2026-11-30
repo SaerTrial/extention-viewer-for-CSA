@@ -16,6 +16,7 @@ import type {
   TraceLine,
 } from './parsers';
 import type { RunChanges } from './runDiff';
+import type { LivenessFacts } from './liveness';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -68,7 +69,8 @@ export interface InspectorModel {
   initialTab?: string;
   options: OptionsModel;
   cfg?: { signature: string; blocks: CfgBlock[]; dot: string; dotWithLiveness: string };
-  liveness: { vars: LivenessEntry[]; exprs: LivenessEntry[] };
+  /** vars/exprs: clang's live sets at block exit. facts: IN/use/def/OUT per block and statement. */
+  liveness: { vars: LivenessEntry[]; exprs: LivenessEntry[]; facts?: LivenessFacts };
   trees: { title: string; pairs: [number, number][]; dot: string }[];
   callGraph: { dot: string; nodes: string[]; edges: CallGraphEdge[] };
   egraph?: {

@@ -5,13 +5,15 @@
 
 export interface CfgBlock {
   id: number;
-  label: string; // e.g. "B4", "B5 (ENTRY)"
+  label: string; // e.g. "B4", "B5 (ENTRY)", "B1 (NORETURN)"
   isEntry: boolean;
   isExit: boolean;
   stmts: string[]; // "1: a", "2: [B4.1] ..." (numbered elements)
   terminator?: string; // text after "T:"
   preds: number[];
   succs: (number | null)[]; // null = unreachable successor ("NULL")
+  /** Successors on edges clang pruned as never taken ("B2(Unreachable)", e.g. `if (0)`). */
+  pruned?: number[];
 }
 
 export interface CfgFunction {
@@ -25,12 +27,16 @@ export function parseCfgDump(text: string): CfgFunction[] {
   let fn: CfgFunction | undefined;
   let blk: CfgBlock | undefined;
   const lines = text.split(/\r?\n/);
-  for (const raw of lines) {
-    const line = raw.replace(/\s+$/, '');
+  // What a wrapped line continues: clang breaks Preds/Succs lists after 8 blocks,
+  // and a range-for terminator prints its body on a second line.
+  let last: 'stmt' | 'term' | 'preds' | 'succs' | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/\s+$/, '');
     if (!line) {
       continue;
     }
-    const blockHdr = /^ \[B(\d+)( \((ENTRY|EXIT)\))?\]/.exec(line);
+    // " [B4]", " [B5 (ENTRY)]", " [B0 (EXIT)]", " [B1 (NORETURN)]", " [B9 (INDIRECT GOTO DISPATCH)]"
+    const blockHdr = /^ \[B(\d+)( \(([A-Z][A-Z ]*)\))?\]$/.exec(line);
     if (blockHdr) {
       if (!fn) {
         fn = { signature: '<unknown>', blocks: [] };
@@ -46,10 +52,13 @@ export function parseCfgDump(text: string): CfgFunction[] {
         succs: [],
       };
       fn.blocks.push(blk);
+      last = undefined;
       continue;
     }
-    // A function header is any non-indented line (the pretty-printed decl).
-    if (!/^\s/.test(line)) {
+    // A function header is a non-indented line (the pretty-printed decl) followed
+    // by the ENTRY block. Other non-indented lines end a multi-line element, such as
+    // `int d = ({ ... });` or a lambda.
+    if (!/^\s/.test(line) && (!blk || /^ \[B\d+/.test(lines.slice(i + 1).find((l) => l.trim()) ?? ''))) {
       fn = { signature: line.trim(), blocks: [] };
       fns.push(fn);
       blk = undefined;
@@ -61,41 +70,70 @@ export function parseCfgDump(text: string): CfgFunction[] {
     const t = line.trim();
     const preds = /^Preds \(\d+\):(.*)$/.exec(t);
     if (preds) {
-      blk.preds = parseBlockList(preds[1]).filter((x): x is number => x !== null);
+      blk.preds = parseBlockList(preds[1]).ids.filter((x): x is number => x !== null);
+      last = 'preds';
       continue;
     }
     const succs = /^Succs \(\d+\):(.*)$/.exec(t);
     if (succs) {
-      blk.succs = parseBlockList(succs[1]);
+      const list = parseBlockList(succs[1]);
+      blk.succs = list.ids;
+      if (list.pruned.length) {
+        blk.pruned = list.pruned;
+      }
+      last = 'succs';
+      continue;
+    }
+    if ((last === 'preds' || last === 'succs') && BLOCK_LIST.test(t)) {
+      const list = parseBlockList(t);
+      if (last === 'preds') {
+        blk.preds.push(...list.ids.filter((x): x is number => x !== null));
+      } else {
+        blk.succs.push(...list.ids);
+        if (list.pruned.length) {
+          blk.pruned = [...(blk.pruned ?? []), ...list.pruned];
+        }
+      }
       continue;
     }
     const term = /^T: (.*)$/.exec(t);
     if (term) {
       blk.terminator = term[1];
+      last = 'term';
       continue;
     }
     if (/^\d+: /.test(t)) {
       blk.stmts.push(t);
+      last = 'stmt';
       continue;
     }
-    // Continuation of a multi-line statement (e.g. a pretty-printed lambda).
-    if (blk.stmts.length) {
+    // Continuation of a multi-line statement (e.g. a pretty-printed lambda) or terminator.
+    if (last === 'term' && blk.terminator !== undefined) {
+      blk.terminator += ' ' + t;
+    } else if (last === 'stmt' && blk.stmts.length) {
       blk.stmts[blk.stmts.length - 1] += ' ' + t;
     }
   }
   return fns.filter((f) => f.blocks.length > 0);
 }
 
-function parseBlockList(s: string): (number | null)[] {
-  return s
+const BLOCK_LIST = /^(?:(?:B\d+(?:\(Unreachable\))?|NULL)\s*)+$/;
+
+function parseBlockList(s: string): { ids: (number | null)[]; pruned: number[] } {
+  const pruned: number[] = [];
+  const ids = s
     .trim()
     .split(/\s+/)
     .filter(Boolean)
     .map((tok) => {
       // "B3", "NULL", or "B3(Unreachable)" style tokens.
-      const m = /^B(\d+)/.exec(tok);
+      const m = /^B(\d+)(\(Unreachable\))?/.exec(tok);
+      if (m?.[2]) {
+        pruned.push(Number(m[1]));
+      }
       return m ? Number(m[1]) : null;
     });
+  return { ids, pruned };
 }
 
 export interface CallGraphEdge {

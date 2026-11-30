@@ -15,6 +15,7 @@ import { buildCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
+import { deriveLiveness } from './liveness';
 import {
   AnalyzerConfigOption,
   FEATURED_OPTIONS,
@@ -548,6 +549,7 @@ async function inspect(
       const le = parseLivenessDump(dumpText(liveExprs));
       // With -analyze-function there is a single body.
       const cfgFn = cfgFns[0];
+      const facts = cfgFn ? deriveLiveness(cfgFn, lv[0]) : undefined;
       const trees = [...parsePairsDump(dumpText(dom)), ...parsePairsDump(dumpText(pdom)), ...parsePairsDump(dumpText(cdep))]
         // Without -analyze-function each tree repeats per body; keep the first of each title.
         .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
@@ -595,10 +597,10 @@ async function inspect(
               signature: cfgFn.signature,
               blocks: cfgFn.blocks,
               dot: cfgToDot(cfgFn),
-              dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0] }),
+              dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0], facts }),
             }
           : undefined,
-        liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [] },
+        liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
         trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
         callGraph: {
           dot: callGraphToDot(callGraph.nodes, callGraph.edges, fn?.replace(/\(.*$/, ''), functions),
