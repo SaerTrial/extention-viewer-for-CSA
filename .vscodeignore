@@ -10,3 +10,5 @@ scripts/**
 .gitignore
 *.vsix
 docs/
+tools/**
+!tools/compile-db/rules.json

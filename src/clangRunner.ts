@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isRunnableChecker } from './debugCheckers';
+import { FlagRules, applyFlagRules, loadFlagRules } from './flagRules';
 import { analyzerConfigFlags } from './options';
 
 export interface RunnerConfig {
@@ -195,10 +196,14 @@ export function compileFlagsFor(cfg: RunnerConfig, file: string): { flags: strin
 /** A compile command's flags as this clang takes them (see adaptCompileFlags). */
 export interface AdaptedFlags {
   flags: string[];
-  /** Flags this clang rejects ("unknown argument", "unsupported option ... for target"). */
+  /** Flags left out: by a rule (tools/compile-db/rules.json), or because this clang rejects them. */
   dropped: string[];
-  /** Flags added: --target=<triple> for a cross compiler such as arm-none-eabi-gcc. */
+  /** Flags added: a rule's replacement, --target=<triple> for a cross compiler such as arm-none-eabi-gcc. */
   added: string[];
+  /** What the rules changed: from, to (nothing: left out), why. */
+  ruled: { from: string; to: string[]; why: string }[];
+  /** The flags the clang driver rejected (in `dropped` too): candidates for a rule. */
+  probed: string[];
 }
 
 const adaptCache = new Map<string, Promise<AdaptedFlags>>();
@@ -259,36 +264,48 @@ function driverCheck(clangPath: string, args: string[], cwd: string): Promise<st
 /**
  * Make a compile command's flags acceptable to this clang. A build compiled with
  * gcc carries flags clang rejects (-fconserve-stack, -mindirect-branch=...), and a
- * cross compiler implies a target. The driver is asked with -### (it checks the
- * arguments and runs nothing); what it rejects is dropped, and --target is added
- * when the compiler's name names another target than clang's default. `extra`
- * (the user's own flags) takes part in the check but is never dropped. Cached per
- * clang, file, directory and flags.
+ * cross compiler implies a target. First the rules apply (tools/compile-db/rules.json:
+ * flags known to break clang or the AST, left out or rewritten). Then the driver is
+ * asked with -### (it checks the arguments and runs nothing); what it rejects is
+ * dropped, and --target is added when the compiler's name names another target than
+ * clang's default (unless `opts.target` is false). `extra` (the user's own flags)
+ * takes part in the check but is never dropped. Cached per clang, rules, file,
+ * directory and flags.
  */
 export function adaptCompileFlags(
   clangPath: string,
   cc: { flags: string[]; cwd: string; compiler?: string },
   file: string,
   extra: string[] = [],
+  opts: { target?: boolean; rules?: FlagRules } = {},
 ): Promise<AdaptedFlags> {
-  const key = [clangPath, file, cc.cwd, cc.compiler ?? '', ...cc.flags, '\0', ...extra].join('\n');
+  let rules: FlagRules;
+  try {
+    rules = opts.rules ?? loadFlagRules();
+  } catch {
+    rules = { key: 'none', rules: [] };
+  }
+  const key = [clangPath, rules.key, opts.target !== false, file, cc.cwd, cc.compiler ?? '', ...cc.flags, '\0', ...extra].join('\n');
   let hit = adaptCache.get(key);
   if (!hit) {
     hit = (async () => {
-      let flags = [...cc.flags];
-      const dropped: string[] = [];
-      const added: string[] = [];
+      const ruled = applyFlagRules(cc.flags, cc.compiler ?? '', rules);
+      let flags = ruled.flags;
+      const dropped = [...ruled.dropped];
+      const added = [...ruled.added];
+      const probed: string[] = [];
+      const done = () => ({ flags, dropped, added, ruled: ruled.changes, probed });
       if (!fs.existsSync(cc.cwd)) {
-        return { flags, dropped, added };
+        return done();
       }
       const check = (f: string[]) => driverCheck(clangPath, ['--analyze', '-###', ...f, ...extra, file, '-o', os.devNull], cc.cwd);
       let out = await check(flags);
-      const cross = cc.compiler ? crossTarget(cc.compiler) : undefined;
+      const cross = cc.compiler && opts.target !== false ? crossTarget(cc.compiler) : undefined;
       const def = /^Target:\s*(\S+)/m.exec(out)?.[1];
       const hasTarget = [...flags, ...extra].some((a) => a === '-target' || a.startsWith('--target=') || a.startsWith('-target='));
       if (cross && def && !hasTarget && differentTarget(cross, def)) {
         added.push(`--target=${cross}`);
-        flags = [...added, ...flags];
+        flags = [`--target=${cross}`, ...flags];
         out = await check(flags);
       }
       for (let round = 0; round < 4; round++) {
@@ -296,11 +313,12 @@ export function adaptCompileFlags(
         if (!bad.size) {
           break;
         }
+        probed.push(...flags.filter((_, i) => bad.has(i)));
         dropped.push(...flags.filter((_, i) => bad.has(i)));
         flags = flags.filter((_, i) => !bad.has(i));
         out = await check(flags);
       }
-      return { flags, dropped, added };
+      return done();
     })();
     adaptCache.set(key, hit);
   }
@@ -340,7 +358,7 @@ export class ClangRunner {
   async compileCommand(file: string, fileOptions?: FileOptions) {
     const cc = compileFlagsFor(this.cfg, file);
     const extra = [...this.cfg.extraArgs, ...(fileOptions ?? NO_FILE_OPTIONS).extraArgs];
-    const adapted = cc.fromCompileDb ? await adaptCompileFlags(this.cfg.clangPath, cc, file, extra) : { flags: cc.flags, dropped: [], added: [] };
+    const adapted = cc.fromCompileDb ? await adaptCompileFlags(this.cfg.clangPath, cc, file, extra) : { flags: cc.flags, dropped: [], added: [], ruled: [], probed: [] };
     return { ...cc, ...adapted };
   }
 

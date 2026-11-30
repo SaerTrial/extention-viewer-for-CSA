@@ -12,11 +12,14 @@
 * [Settings](#settings)
 
 How each `debug.*` checker is shown is in [debug-checkers.md](debug-checkers.md).
+[examples/demo](../examples/demo/README.md) is a small project with one example
+per view (a leak, a use after free, a bug only CTU finds, taint, a loop that runs
+out of budget).
 
 ## Opening a translation unit
 
 The extension reads `compile_commands.json` from `csaInspector.compileCommandsPath`,
-or else from the workspace root, `build/`, `out/` or `cmake-build-debug/`. Each
+or `compileCommands` in `.vscode/csa-inspector.json`, or else from the workspace root, `build/`, `out/` or `cmake-build-debug/`. Each
 file is analyzed with its own compile command: defines, include paths, `-std`,
 target and so on. A file with no entry is analyzed with no flags, and the
 Options tab says so.
@@ -27,63 +30,58 @@ Options tab says so.
 | **CSA Inspector: Show Call Graph of File** | the call graph of the current file |
 | **CSA Inspector: Inspect Function at Cursor** (`Cmd+Alt+I` / `Ctrl+Alt+I`, editor context menu) | all views of the function around the cursor |
 | **CSA Inspector: Inspect Function…** | pick from the functions the analyzer would analyze |
-| **CSA Inspector: Generate compile_commands.json with Bear…** | run the build under Bear and use what it records |
-| **CSA Inspector: Use an Existing compile_commands.json…** | pick one: CMake's, CI's, another machine's |
+| **CSA Inspector: Use an Existing compile_commands.json…** | pick one: a transformed one, CMake's, CI's, another machine's |
 
 ### Making compile_commands.json
 
-When none is found, the error offers both commands; the Options tab has them as
-links next to the path in use.
+Make it where the project builds, the way it builds:
 
+* **make, autotools, scripts:** run the build under
+  [Bear](https://github.com/rizsotto/Bear): `bear -- make -B` (Bear 3 and 4;
+  Bear 2: `bear make -B`). Bear records only the compiler calls that run, so
+  rebuild everything.
 * **CMake:** configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`; `build/` is
   searched on its own.
-* **Bear**, for any other build (make, autotools, scripts): *Generate
-  compile_commands.json with Bear…* asks for the build command, runs it under
-  [Bear](https://github.com/rizsotto/Bear) in a terminal on the machine with the
-  sources (the SSH host under Remote-SSH), and uses the file it writes. Bear
-  records only the compiler calls that actually run, so the suggested command
-  rebuilds everything: `make -B -j<CPUs>`, or a clean ninja, CMake or meson
-  build. If the file exists, *Replace it* or *Add to it* (keeps its commands,
-  e.g. to add a second build). A run that records nothing (the build was up to
-  date, or failed before compiling) leaves the existing file as it was.
-* **An existing file:** *Use an Existing compile_commands.json…* checks it. If it
-  was made under another path (a CI runner, a container, another machine) and
-  the same sources are in the workspace folder, it offers a copy with the paths
-  moved, written to `.vscode/compile_commands.json`.
+* **Any other recorder** (compiledb, a build wrapper, CI): its file works the
+  same way.
 
-The file is then saved as `compileCommands` in `.vscode/csa-inspector.json` (or
-in `csaInspector.compileCommandsPath`, if you set that), unless it is where the
-extension looks anyway. A message says how many files it has, their compilers,
-the flags your clang rejects, and any directory missing on this machine.
+For a gcc or cross gcc build, transform it for your clang with
+[tools/compile-db/compiler_cmd_transformer.sh](../tools/compile-db/README.md), then
+run *Use an Existing compile_commands.json…* and pick the result. When none is
+found, the error offers the same command, and the Options tab has it as a link
+next to the path in use.
 
-| Bear | What the extension runs |
-| --- | --- |
-| 2.x | `bear -o <file> [-a] sh -c '<build>'` |
-| 3.x (Ubuntu 22.04, 24.04) | `bear --output <file> [--append] -- sh -c '<build>'` |
-| 4.x | `bear --output <file> [--append \| --overwrite] -- sh -c '<build>'` |
-
-Install Bear on the build machine (`sudo apt install bear`, `brew install bear`)
-or set `csaInspector.bearPath`.
+*Use an Existing compile_commands.json…* checks the file. If it was made under
+another path (a CI runner, a container, another machine) and the same sources
+are in the workspace folder, it offers a copy with the paths moved, written to
+`.vscode/compile_commands.json`. The file is then saved as `compileCommands` in
+`.vscode/csa-inspector.json` (or in `csaInspector.compileCommandsPath`, if you
+set that), unless it is where the extension looks anyway. A message says how
+many files it has, their compilers, the flags left out, and any directory
+missing on this machine.
 
 ### gcc builds and cross compilers
 
-Bear's output is a valid compilation database in every version, but a gcc
-build's commands are gcc's: flags such as `-fconserve-stack`,
-`-mindirect-branch=thunk-extern` or `-fno-allow-store-data-races` make clang stop
-with `unknown argument`. So each command is adapted to the configured clang
-before it runs, for every view and for the CTU index:
+A gcc build's commands are gcc's: flags such as `-fconserve-stack`,
+`-mindirect-branch=thunk-extern` or `-fplugin=` make clang stop or load the wrong
+thing, and `-Werror` turns clang's own warnings into errors. The
+[transformer](../tools/compile-db/README.md) writes a copy your clang takes as it
+is: it applies the checked-in rules
+([tools/compile-db/rules.json](../tools/compile-db/rules.json)), asks
+`clang --analyze -###` about the rest, and for a cross gcc adds its target,
+sysroot and include directories. `--check` then compiles every entry.
+
+For a database that wasn't transformed, the extension does the same at each run,
+except for the cross compiler's sysroot and headers (it adds only `--target=`
+from the compiler's name, e.g. `arm-none-eabi-gcc`):
 
 * the compiler, launchers (`ccache`, `sccache`, `distcc`, `icecc`), other inputs,
   `-c`, `-o`, dependency-file and linker flags are taken out;
+* the rules apply;
 * `clang --analyze -###` with what is left (about 25 ms, cached) names the flags
-  this clang rejects, and they are left out;
-* a cross compiler's target is added (`arm-none-eabi-gcc` gives
-  `--target=arm-none-eabi`) when it differs from clang's default target and the
-  command has none.
+  this clang rejects, and they are left out.
 
-The Options tab shows the compiler and what was left out or added. clang still
-needs the target's headers: for a bare-metal toolchain, add `--sysroot=` with
-what `arm-none-eabi-gcc -print-sysroot` prints to the extra driver flags.
+The Options tab shows the compiler and what was left out or added.
 
 ## Views
 
@@ -348,7 +346,6 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | --- | --- | --- |
 | `csaInspector.clangPath` | `clang` | clang to run (on the remote host under Remote-SSH) |
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
-| `csaInspector.bearPath` | `bear` | Bear, for *Generate compile_commands.json with Bear…* |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
 | `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |
 | `csaInspector.trimExplodedGraph` | `false` | pass `-trim-egraph` (also a toggle in the Exploded graph tab) |

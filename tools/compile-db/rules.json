@@ -1,0 +1,36 @@
+{
+  "description": "Compile command flags that are left out or rewritten for clang before the clang driver checks the rest. Format: tools/compile-db/README.md. Checked with clang 18.",
+  "rules": [
+    { "flag": "-Werror", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "prefix": "-Werror=", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "flag": "-pedantic-errors", "why": "turns clang's own warnings into errors and stops the AST" },
+    { "prefix": "-fdiagnostics-color", "why": "colored diagnostics can't be parsed" },
+    { "flag": "-fcolor-diagnostics", "why": "colored diagnostics can't be parsed" },
+
+    { "prefix": "-fplugin=", "compilers": "gcc", "why": "gcc plugin; clang would load it as its own" },
+    { "prefix": "-fplugin-arg-", "compilers": "gcc", "why": "gcc plugin argument" },
+    { "flag": "-fanalyzer", "why": "gcc's static analyzer" },
+    { "prefix": "-fanalyzer-", "why": "gcc's static analyzer" },
+
+    { "flag": "-fconserve-stack", "why": "gcc only" },
+    { "flag": "-fno-var-tracking-assignments", "why": "gcc only" },
+    { "flag": "-fvar-tracking-assignments", "why": "gcc only" },
+    { "flag": "-fno-ipa-sra", "why": "gcc only" },
+    { "flag": "-fno-allow-store-data-races", "why": "gcc only" },
+    { "flag": "-fallow-store-data-races", "why": "gcc only" },
+    { "flag": "-fno-printf-return-value", "why": "gcc only" },
+    { "prefix": "-fmin-function-alignment=", "why": "gcc only" },
+    { "prefix": "-fasan-shadow-offset=", "why": "gcc only" },
+    { "prefix": "-mpreferred-stack-boundary=", "why": "gcc only (Linux kernel)" },
+    { "prefix": "-mindirect-branch=", "why": "gcc's retpolines (Linux kernel)" },
+    { "flag": "-mindirect-branch-register", "why": "gcc's retpolines (Linux kernel)" },
+    { "flag": "-mrecord-mcount", "why": "gcc on x86 only (Linux kernel ftrace)" },
+
+    { "regex": "^-fsanitize=(.*)bounds-strict(.*)$", "replace": ["-fsanitize=$1bounds$2"], "why": "gcc's bounds-strict is clang's bounds" },
+    { "regex": "^-Wimplicit-fallthrough=\\d$", "replace": ["-Wimplicit-fallthrough"], "why": "gcc takes a level, clang doesn't" },
+
+    { "regex": "^-W(no-)?(maybe-uninitialized|logical-op|format-truncation=\\d|format-overflow=\\d|format-signedness|stringop-[a-z-]+(=\\d)?|duplicated-cond|duplicated-branches|restrict|jump-misses-init|clobbered|packed-not-aligned|discarded-qualifiers|discarded-array-qualifiers|old-style-declaration|aggressive-loop-optimizations|lto-type-mismatch|nonnull-compare|alloc-size-larger-than=.*|alloca-larger-than=.*|vla-larger-than=.*|suggest-attribute=[a-z]+|unused-const-variable=\\d|array-bounds=\\d|attribute-alias(=\\d)?|dangling-pointer(=\\d)?|use-after-free(=\\d)?|zero-length-bounds|missing-attributes|designated-init|trampolines|enum-int-mismatch)$", "why": "gcc-only warning; clang warns that it doesn't know it (checked with clang 18)" },
+    { "flag": "--param", "value": true, "compilers": "gcc", "why": "gcc tuning parameter" },
+    { "prefix": "--param=", "compilers": "gcc", "why": "gcc tuning parameter" }
+  ]
+}

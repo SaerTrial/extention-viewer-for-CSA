@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import {
   ClangRunner,
   compileEntryCommand,
@@ -18,7 +18,9 @@ import {
   splitCommand,
   type CompileEntry,
 } from '../src/clangRunner';
-import { bearCommandLine, bearInfo, mapCompileDb, mapPath, parseBearVersion, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/bear';
+import { mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/compileDb';
+import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
+import { applyFlagRules, compileRules, loadFlagRules } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex } from '../src/ctu';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
@@ -1046,7 +1048,7 @@ describe('notes on graph nodes', () => {
   });
 });
 
-describe('compile_commands.json from Bear and gcc builds', () => {
+describe('compile_commands.json from gcc builds, and the transformer', () => {
   // gcc takes these, clang's driver rejects them ("unknown argument").
   const GCC_ONLY = ['-fconserve-stack', '-mindirect-branch=thunk-extern', '-fno-allow-store-data-races'];
 
@@ -1074,6 +1076,29 @@ describe('compile_commands.json from Bear and gcc builds', () => {
     fs.writeFileSync(db, JSON.stringify([{ directory: fixtures, file: 'sample.c', arguments: ['gcc', '-DCSA_FIXTURE=1', '-c', 'sample.c'] }]));
     const r = compileFlagsFor({ ...runner.config, compileCommands: db }, path.join(fixtures, 'sample.c'));
     assert.deepEqual([r.fromCompileDb, r.flags, r.compiler], [true, ['-DCSA_FIXTURE=1'], 'gcc']);
+  });
+
+  it('applies the checked-in flag rules, and project rules after them', () => {
+    const rules = loadFlagRules();
+    assert.ok(rules.rules.length > 20, 'tools/compile-db/rules.json loads');
+    const r = applyFlagRules(
+      ['-O2', '-Werror', '-fconserve-stack', '--param', 'max-inline-insns=10', '-fsanitize=address,bounds-strict', '-fplugin=x.so', '-Wno-maybe-uninitialized', '-Wall'],
+      '/opt/arm/bin/arm-none-eabi-gcc',
+      rules,
+    );
+    assert.deepEqual(r.flags, ['-O2', '-fsanitize=address,bounds', '-Wall']);
+    assert.deepEqual(r.dropped, ['-Werror', '-fconserve-stack', '--param max-inline-insns=10', '-fsanitize=address,bounds-strict', '-fplugin=x.so', '-Wno-maybe-uninitialized']);
+    assert.deepEqual(r.added, ['-fsanitize=address,bounds']);
+    // gcc-only rules leave other compilers' flags alone
+    assert.deepEqual(applyFlagRules(['-fplugin=x.so', '--param=a=1'], 'clang', rules).flags, ['-fplugin=x.so', '--param=a=1']);
+    // a project's own file, and what is wrong with a bad one
+    const dir = fs.mkdtempSync(path.join(work, 'rules-'));
+    const mine = path.join(dir, 'mine.json');
+    fs.writeFileSync(mine, JSON.stringify({ rules: [{ regex: '^-mcpu=(cortex-a7)$', replace: ['-mcpu=$1', '-mfloat-abi=hard'], why: 'board' }] }));
+    assert.deepEqual(applyFlagRules(['-mcpu=cortex-a7'], 'gcc', loadFlagRules([mine])).flags, ['-mcpu=cortex-a7', '-mfloat-abi=hard']);
+    assert.throws(() => compileRules({ rules: [{ flag: '-a', prefix: '-b' }] }, 'x.json'), /rule 1 needs exactly one/);
+    assert.throws(() => compileRules({ rules: [{ regex: '(' }] }, 'x.json'), /rule 1: Invalid regular expression/);
+    assert.throws(() => loadFlagRules([path.join(dir, 'missing.json')]), /can't read rules file/);
   });
 
   it('reads what the clang driver rejects, and targets from compiler names', () => {
@@ -1169,41 +1194,159 @@ describe('compile_commands.json from Bear and gcc builds', () => {
     assert.match((parseCompileDb('[') as { error: string }).error, /JSON/);
   });
 
-  it('writes the Bear command line for each Bear version', () => {
-    assert.deepEqual(parseBearVersion('bear 3.0.18\n'), { version: '3.0.18', major: 3 });
-    assert.deepEqual(parseBearVersion('Bear 2.4.4'), { version: '2.4.4', major: 2 });
-    assert.equal(parseBearVersion('make: command not found'), undefined);
-    const b = (major: number) => ({ path: '/opt/bear dir/bear', major, version: `${major}.0.0` });
-    const build = "make CFLAGS='-O2 -g' -j8";
-    assert.equal(bearCommandLine(b(3), '/p/cc.json', false, build), `'/opt/bear dir/bear' --output /p/cc.json -- sh -c 'make CFLAGS='\\''-O2 -g'\\'' -j8'`);
-    assert.equal(bearCommandLine(b(3), '/p/cc.json', true, 'make'), `'/opt/bear dir/bear' --output /p/cc.json --append -- sh -c make`);
-    assert.equal(bearCommandLine(b(4), '/p/cc.json', false, 'make'), `'/opt/bear dir/bear' --output /p/cc.json --overwrite -- sh -c make`);
-    assert.equal(bearCommandLine(b(2), '/p/cc.json', true, 'make'), `'/opt/bear dir/bear' -o /p/cc.json -a sh -c make`);
+  const transformer = path.join(root, 'tools', 'compile-db', 'compiler_cmd_transformer.sh');
+  const transform = (args: string[], cwd: string) => {
+    const r = spawnSync(transformer, args, { cwd, encoding: 'utf8' });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+
+  it('transformer: reads its input the way builds write it', () => {
+    const dir = fs.mkdtempSync(path.join(work, 'rsp-'));
+    fs.writeFileSync(path.join(dir, 'flags.rsp'), '-DFROM_RSP=1 "-Ia dir"\n-O2');
+    assert.deepEqual(expandResponseFiles(['gcc', '@flags.rsp', '-c', 'x.c', '@missing'], dir), ['gcc', '-DFROM_RSP=1', '-Ia dir', '-O2', '-c', 'x.c', '@missing']);
+    assert.equal(skipReason(['gcc', '-c', 'start.S'], '/p/start.S'), 'assembler source');
+    assert.equal(skipReason(['gcc', '-E', 'x.c'], '/p/x.c'), 'preprocessing only');
+    assert.equal(skipReason(['gcc', '-MM', 'x.c'], '/p/x.c'), 'preprocessing only');
+    assert.equal(skipReason(['gcc', '-MMD', '-c', 'x.c'], '/p/x.c'), undefined);
+    assert.equal(skipReason(['ld', '-o', 'app', 'x.o'], '/p/x.o'), 'not a C, C++ or Objective-C source');
+    assert.deepEqual(
+      ['gcc', '/usr/bin/g++-13', 'cc', 'arm-none-eabi-gcc', 'x86_64-linux-gnu-c++', 'clang', 'clang++', 'tcc'].map((c) => matchesSrc(c, 'gcc')),
+      [true, true, true, true, true, false, false, false],
+    );
+    assert.ok(matchesSrc('clang', 'any') && matchesSrc('/x/arm-none-eabi-gcc', 'arm-none-eabi') && !matchesSrc('gcc', 'arm-none-eabi'));
+    const v = [
+      'ignoring nonexistent directory "/x"',
+      '#include "..." search starts here:',
+      '#include <...> search starts here:',
+      ' /opt/arm/lib/gcc/arm-none-eabi/13.2.1/include',
+      ' /opt/arm/lib/gcc/arm-none-eabi/13.2.1/include-fixed',
+      ' /opt/arm/arm-none-eabi/include',
+      'End of search list.',
+    ].join('\n');
+    assert.deepEqual(parseGccIncludeDirs(v), [
+      '/opt/arm/lib/gcc/arm-none-eabi/13.2.1/include',
+      '/opt/arm/lib/gcc/arm-none-eabi/13.2.1/include-fixed',
+      '/opt/arm/arm-none-eabi/include',
+    ]);
   });
 
-  it('runs a build under Bear and analyzes what it recorded', async (t) => {
-    const bear = await bearInfo(process.env.CSA_BEAR || 'bear');
-    if (bear.problem) {
-      t.skip(`no Bear (${bear.problem}); install it or set CSA_BEAR`);
+  it('transformer: writes a database this clang takes as it is', (t) => {
+    if (process.platform === 'win32') {
+      t.skip('the wrapper is a POSIX shell script');
+      return;
+    }
+    const dir = fs.mkdtempSync(path.join(work, 'transform-'));
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'a.c'), '#ifndef FROM_RSP\n#error no rsp\n#endif\nint deref(int *p) { return p ? *p : 0; }\n');
+    fs.writeFileSync(path.join(dir, 'src', 'b.c'), 'int b(void) { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'start.S'), '');
+    fs.writeFileSync(path.join(dir, 'flags.rsp'), '-DFROM_RSP=1');
+    // As a CI container recorded it, under /builds/proj.
+    const at = (p: string) => '/builds/proj' + (p ? '/' + p : '');
+    const db = path.join(dir, 'compile_commands.json');
+    fs.writeFileSync(db, JSON.stringify([
+      { directory: at(''), file: at('src/a.c'), output: at('a.o'), arguments: ['/usr/bin/ccache', '/usr/bin/gcc', '-O2', ...GCC_ONLY, '-fmade-up-gcc-flag', '-Wimplicit-fallthrough=3', '-fplugin=/usr/lib/gcc/x86_64-linux-gnu/13/plugin/annobin.so', '@flags.rsp', '-c', at('src/a.c'), '-o', at('a.o')] },
+      { directory: at(''), file: 'src/b.c', command: 'clang -DKEEP_ME=1 -c src/b.c' },
+      { directory: at(''), file: 'start.S', arguments: ['gcc', '-c', 'start.S'] },
+      { directory: at(''), file: 'src/a.c', arguments: ['gcc', '-E', 'src/a.c'] },
+    ]));
+    const out = path.join(dir, 'out', 'transformed.json');
+    const r = transform(['--src', 'gcc', '--dst', CLANG, '--map', `/builds/proj=${dir}`, 'compile_commands.json', '--out', out, '--check'], dir);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.err, /4 entries in, 2 out; 1 transformed/);
+    assert.match(r.err, /Left out 1 \(assembler source\)/);
+    assert.match(r.err, /Changed by the rules:\n(.*\n)*  -fconserve-stack \(1\): gcc only\n/);
+    assert.match(r.err, /-Wimplicit-fallthrough=3 → -Wimplicit-fallthrough \(1\)/);
+    assert.match(r.err, /-fplugin=\S*annobin\.so \(1\): gcc plugin/);
+    assert.match(r.err, /rejects them \(no rule yet[^\n]*\n {2}-fmade-up-gcc-flag {2}\(1\)/);
+    assert.match(r.err, /--check: all 2 entries compile/);
+    const got = JSON.parse(fs.readFileSync(out, 'utf8')) as CompileEntry[];
+    assert.deepEqual(got[0], {
+      directory: dir,
+      file: path.join(dir, 'src', 'a.c'),
+      output: path.join(dir, 'a.o'),
+      arguments: [CLANG, '-O2', '-Wimplicit-fallthrough', '-DFROM_RSP=1', '-c', path.join(dir, 'src', 'a.c')],
+    });
+    // not gcc: copied as it is (paths moved, file made absolute)
+    assert.deepEqual(got[1], { directory: dir, file: path.join(dir, 'src', 'b.c'), arguments: ['clang', '-DKEEP_ME=1', '-c', 'src/b.c'] });
+
+    // to standard output, and a usage error
+    const so = transform(['--dst', CLANG, out], dir);
+    assert.equal(so.code, 0, so.err);
+    assert.equal((JSON.parse(so.out) as CompileEntry[]).length, 2);
+    assert.equal(transform(['--frobnicate', db], dir).code, 2);
+
+    // --check lists what still fails
+    fs.writeFileSync(path.join(dir, 'src', 'b.c'), 'int b(void) { return nope; }\n');
+    const bad = transform(['--src', 'any', '--dst', CLANG, out, '--out', path.join(dir, 'again.json'), '--check'], dir);
+    assert.equal(bad.code, 1);
+    assert.match(bad.err, /1 of 2 entries don't compile[\s\S]*b\.c: .*undeclared identifier 'nope'/);
+  });
+
+  it('transformer: adds the target, sysroot and headers of a cross gcc', (t) => {
+    if (process.platform === 'win32') {
+      t.skip('the fake cross compiler is a shell script');
+      return;
+    }
+    const dir = fs.mkdtempSync(path.join(work, 'cross-'));
+    const sysroot = path.join(dir, 'sysroot');
+    fs.mkdirSync(path.join(sysroot, 'usr', 'include'), { recursive: true });
+    fs.writeFileSync(path.join(sysroot, 'usr', 'include', 'board.h'), '#define BOARD_LEDS 4\n');
+    const gccInc = path.join(dir, 'lib', 'gcc', 'arm-none-eabi', '13.2.1', 'include');
+    fs.mkdirSync(gccInc, { recursive: true });
+    // Answers like arm-none-eabi-gcc does.
+    const gcc = path.join(dir, 'arm-none-eabi-gcc');
+    fs.writeFileSync(gcc, [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  -dumpmachine) echo arm-none-eabi ;;',
+      `  -print-sysroot) echo ${sysroot} ;;`,
+      `  *-E*-v*) printf '#include <...> search starts here:\\n ${gccInc}\\n ${sysroot}/usr/include\\nEnd of search list.\\n' >&2 ;;`,
+      '  *) exit 1 ;;',
+      'esac',
+      '',
+    ].join('\n'));
+    fs.chmodSync(gcc, 0o755);
+    fs.writeFileSync(path.join(dir, 'leds.c'), '#include <board.h>\nint leds(void) { return BOARD_LEDS; }\n');
+    fs.writeFileSync(path.join(dir, 'cc.json'), JSON.stringify([{ directory: dir, file: 'leds.c', arguments: [gcc, '-mcpu=cortex-m4', '-mthumb', '-c', 'leds.c'] }]));
+    const r = transform(['--dst', CLANG, 'cc.json', '--out', 'out.json'], dir);
+    assert.equal(r.code, 0, r.err);
+    const [e] = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')) as CompileEntry[];
+    assert.deepEqual(e.arguments?.slice(1, 7), ['--target=arm-none-eabi', `--sysroot=${sysroot}`, '-isystem', path.join(sysroot, 'usr', 'include'), '-mcpu=cortex-m4', '-mthumb']);
+    assert.ok(!e.arguments?.includes(gccInc), "gcc's own headers are left to clang's");
+    const check = spawnSync(CLANG, ['-fsyntax-only', ...e.arguments!.slice(1, -2), path.join(dir, 'leds.c')], { cwd: dir, encoding: 'utf8' });
+    if (/No available targets|unable to create target/.test(check.stderr)) {
+      t.skip('this clang has no ARM backend');
+      return;
+    }
+    assert.equal(check.status, 0, check.stderr);
+  });
+
+  it('records a build under Bear, transforms it and analyzes it', async (t) => {
+    const bear = process.env.CSA_BEAR || 'bear';
+    const v = spawnSync(bear, ['--version'], { encoding: 'utf8' });
+    const major = Number(/\bbear\s+v?(\d+)\./i.exec(String(v.stdout) + String(v.stderr))?.[1]);
+    if (v.error || !major) {
+      t.skip(`no Bear (${v.error ? (v.error as NodeJS.ErrnoException).code : 'no version'}); install it or set CSA_BEAR`);
       return;
     }
     const dir = fs.mkdtempSync(path.join(work, 'bear-'));
     fs.writeFileSync(path.join(dir, 'a.c'), '#ifdef FROM_BEAR\nint from_bear(int *p) { return *p; }\n#endif\n');
-    fs.writeFileSync(path.join(dir, 'Makefile'), 'a.o: a.c\n\tcc -DFROM_BEAR=1 -c a.c -o a.o\n');
+    fs.writeFileSync(path.join(dir, 'Makefile'), `a.o: a.c\n\tcc -DFROM_BEAR=1 ${GCC_ONLY[0]} -c a.c -o a.o || clang -DFROM_BEAR=1 -c a.c -o a.o\n`);
     const db = path.join(dir, 'compile_commands.json');
-    execSync(bearCommandLine(bear, db, false, 'make'), { cwd: dir, stdio: 'pipe' });
-    const parsed = parseCompileDb(fs.readFileSync(db, 'utf8'));
-    assert.ok('entries' in parsed && parsed.entries.length === 1, JSON.stringify(parsed));
-    const r = new ClangRunner({ ...runner.config, compileCommands: db, workspaceRoots: [dir] });
+    const args = major >= 3 ? ['--output', db, '--', 'make'] : ['-o', db, 'make'];
+    const rec = spawnSync(bear, args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(rec.status, 0, rec.stderr);
+    const out = path.join(dir, 'clang.json');
+    const tr = transform(['--dst', CLANG, db, '--out', out], dir);
+    assert.equal(tr.code, 0, tr.err);
+    const r = new ClangRunner({ ...runner.config, compileCommands: out, workspaceRoots: [dir] });
     try {
-      assert.ok((await r.compileCommand(path.join(dir, 'a.c'))).flags.includes('-DFROM_BEAR=1'));
+      const cc = await r.compileCommand(path.join(dir, 'a.c'));
+      assert.ok(cc.flags.includes('-DFROM_BEAR=1') && !cc.flags.includes(GCC_ONLY[0]) && cc.dropped.length === 0, JSON.stringify(cc));
       assert.deepEqual(parseAnalyzedFunctions(text(await r.listFunctions(path.join(dir, 'a.c')))), ['from_bear']);
     } finally {
       r.dispose();
     }
-    // Nothing to rebuild: Bear records nothing, and --append keeps what was there.
-    execSync(bearCommandLine(bear, db, true, 'make'), { cwd: dir, stdio: 'pipe' });
-    const again = parseCompileDb(fs.readFileSync(db, 'utf8'));
-    assert.ok('entries' in again && again.entries.length === 1, JSON.stringify(again));
   });
 });

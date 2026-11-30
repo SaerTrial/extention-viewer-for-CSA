@@ -1,63 +1,12 @@
-// compile_commands.json from a build: run it under Bear (https://github.com/rizsotto/Bear),
-// or take an existing file, possibly made on another machine.
-//
-// Bear's output works with clang tooling as it is, but a build compiled with gcc
-// records flags clang rejects; clangRunner.ts adapts each command to the
-// configured clang (adaptCompileFlags). What differs between Bear versions:
-//   2.x  bear [-o file] [-a] <build>           "file" relative to "directory"
-//   3.x  bear [--output file] [--append] -- <build>   absolute paths, "output" field
-//   4.x  like 3.x, plus --overwrite; paths kept as the build wrote them; drops
-//        compiler launchers (ccache, distcc, ...)
-import { execFile } from 'child_process';
+// compile_commands.json made elsewhere: by Bear (https://github.com/rizsotto/Bear),
+// CMake, compiledb or a build wrapper, possibly on another machine or in a
+// container. The formats differ a little and clang tooling reads them all:
+//   Bear 2.x  "file" relative to "directory"
+//   Bear 3.x  absolute paths, an "output" field
+//   Bear 4.x  paths kept as the build wrote them; compiler launchers (ccache, ...) dropped
+// What a gcc build's commands need before clang takes them is in transform.ts.
 import * as path from 'path';
 import type { CompileEntry } from './clangRunner';
-
-export interface BearInfo {
-  path: string;
-  /** "3.1.3" */
-  version?: string;
-  major?: number;
-  /** Why Bear can't be run (ENOENT, EACCES, or what it printed). */
-  problem?: string;
-}
-
-export function parseBearVersion(text: string): { version: string; major: number } | undefined {
-  const m = /\bbear\s+v?(\d+)\.(\d+)(?:\.(\d+))?/i.exec(text);
-  return m ? { version: [m[1], m[2], m[3]].filter((x) => x !== undefined).join('.'), major: Number(m[1]) } : undefined;
-}
-
-export function bearInfo(bearPath: string): Promise<BearInfo> {
-  return new Promise((resolve) => {
-    execFile(bearPath, ['--version'], { timeout: 15_000 }, (err, stdout, stderr) => {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === 'ENOENT' || code === 'EACCES') {
-        resolve({ path: bearPath, problem: String(code) });
-        return;
-      }
-      const v = parseBearVersion(String(stdout) + '\n' + String(stderr));
-      resolve(v ? { path: bearPath, ...v } : { path: bearPath, problem: (String(stdout) + String(stderr)).trim().slice(0, 300) || 'no version' });
-    });
-  });
-}
-
-/** Quote a word for a POSIX shell. */
-export function shQuote(s: string): string {
-  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * The shell command that runs `build` under Bear and writes `output`. The build
- * runs through `sh -c`, so `make clean && make` is recorded as a whole.
- */
-export function bearCommandLine(bear: BearInfo, output: string, append: boolean, build: string): string {
-  const run = ['sh', '-c', build].map(shQuote).join(' ');
-  const major = bear.major ?? 3;
-  if (major < 3) {
-    return [shQuote(bear.path), '-o', shQuote(output), ...(append ? ['-a'] : []), run].join(' ');
-  }
-  const mode = append ? ['--append'] : major >= 4 ? ['--overwrite'] : [];
-  return [shQuote(bear.path), '--output', shQuote(output), ...mode, '--', run].join(' ');
-}
 
 /** Parse compile_commands.json, or say what is wrong with it. */
 export function parseCompileDb(text: string): { entries: CompileEntry[] } | { error: string } {
@@ -171,25 +120,4 @@ export function mapCompileDb(entries: CompileEntry[], map: { from: string; to: s
     }
     return out;
   });
-}
-
-/** A first guess at the command that rebuilds everything, so Bear sees every compiler call. */
-export function guessBuildCommand(exists: (p: string) => boolean, root: string, jobs: number): string {
-  const has = (...p: string[]) => exists(path.join(root, ...p));
-  if (has('Makefile') || has('makefile') || has('GNUmakefile')) {
-    return `make -B -j${jobs}`;
-  }
-  if (has('build', 'build.ninja')) {
-    return 'ninja -C build -t clean && ninja -C build';
-  }
-  if (has('CMakeLists.txt')) {
-    return `cmake -S . -B build && cmake --build build --clean-first -j ${jobs}`;
-  }
-  if (has('meson.build')) {
-    return 'meson setup build && ninja -C build -t clean && ninja -C build';
-  }
-  if (has('configure')) {
-    return `./configure && make -B -j${jobs}`;
-  }
-  return `make -B -j${jobs}`;
 }
