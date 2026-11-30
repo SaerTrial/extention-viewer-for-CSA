@@ -17,6 +17,7 @@ import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { deriveLiveness } from './liveness';
+import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
   AnalyzerConfigOption,
   FEATURED_GROUPS,
@@ -56,6 +57,8 @@ let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
 /** Panel sizes the webview reports (splitters, "graph only"), kept across windows. */
 const LAYOUT_KEY = 'csaInspector.layout';
+/** The views on screen, to anchor new notes and find old ones (see notes.ts). */
+let noteContext: (NoteContext & { root: string }) | undefined;
 let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
 let last: { uri: vscode.Uri; fn?: string } | undefined;
@@ -497,7 +500,7 @@ const history: { uri: vscode.Uri; fn?: string }[] = [];
 async function inspect(
   uri: vscode.Uri,
   fn: string | undefined,
-  opts: { pushHistory?: boolean; tab?: string; rerun?: boolean } = {},
+  opts: { pushHistory?: boolean; tab?: string; rerun?: boolean; focusNote?: string } = {},
 ) {
   const file = uri.fsPath;
   if (opts.pushHistory !== false && last && (last.uri.fsPath !== file || last.fn !== fn)) {
@@ -587,6 +590,13 @@ async function inspect(
       if (fn) {
         publishDiagnostics(uri, eg.cwd, reports, stats);
       }
+      const root = rootFor(file);
+      noteContext = root
+        ? { root, file: fileKey(root, file), functionName: fn, cfg: cfgFn, egraph: g, callGraph: callGraph.nodes }
+        : undefined;
+      const notes = currentNotes();
+      const focusNote = opts.focusNote ? notes.find((n) => n.id === opts.focusNote && n.at !== undefined) : undefined;
+
       const changes = fn
         ? compareWithLastRun(file, fn, opts.rerun === true, summarizeRun({
             settings: runSettings(fo, [...pathCheckers.base, ...pathCheckers.extra], trim, tc),
@@ -633,6 +643,8 @@ async function inspect(
         catalog: await getCheckerCatalog(),
         options: await optionsModel(file),
         layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
+        notes,
+        focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
         raw: Object.entries(runs).map(([name, res]) => ({
           name,
           command: `cd ${res.cwd} && ${res.args.join(' ')}`,
@@ -775,6 +787,58 @@ async function patchFileOptions(file: string, patch: Partial<OptionSet>) {
     delete opts.files[key];
   }
   saveOptions(root, opts);
+}
+
+function safeLoadNotes(root: string): Note[] {
+  try {
+    return loadNotes(root);
+  } catch (e) {
+    vscode.window.showErrorMessage(`CSA Inspector: could not read ${notesPath(root)}: ${(e as Error).message}`);
+    return [];
+  }
+}
+
+/** Every note of the workspace, placed on the views on screen. */
+function currentNotes(): NoteState[] {
+  return noteContext ? resolveNotes(safeLoadNotes(noteContext.root), noteContext) : [];
+}
+
+function sendNotes() {
+  InspectorPanel.current?.send({ type: 'notes', notes: currentNotes() });
+}
+
+/** Change the notes file and send the result to the panel. */
+function updateNotes(change: (notes: Note[]) => Note[]) {
+  if (!noteContext) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to keep notes (they are saved in .vscode/csa-inspector-notes.json).');
+    return;
+  }
+  let notes: Note[];
+  try {
+    notes = loadNotes(noteContext.root);
+  } catch (e) {
+    // Don't write over a file the user is editing by hand.
+    vscode.window.showErrorMessage(`CSA Inspector: fix ${notesPath(noteContext.root)} first: ${(e as Error).message}`);
+    return;
+  }
+  saveNotes(noteContext.root, change(notes));
+  sendNotes();
+}
+
+/** Open the file and function of a note, on its tab, with its node selected. */
+async function openNote(id: string) {
+  const ctx = noteContext;
+  const note = ctx && currentNotes().find((n) => n.id === id);
+  if (!ctx || !note) {
+    return;
+  }
+  if (note.status !== 'elsewhere') {
+    InspectorPanel.current?.send({ type: 'focus', tab: note.view, key: note.at });
+    return;
+  }
+  const uri = vscode.Uri.file(path.join(ctx.root, note.file));
+  const fn = note.view === 'callgraph' ? (last?.uri.fsPath === uri.fsPath ? last.fn : undefined) : note.function;
+  await inspect(uri, fn, { tab: note.view, focusNote: id });
 }
 
 let compareRunning = false;
@@ -1145,6 +1209,39 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'configDump':
       await dumpEffectiveConfig();
       break;
+    case 'addNote': {
+      const text = String(msg.text ?? '').trim();
+      const view = String(msg.view) as NoteView;
+      const note = noteContext && text && ['cfg', 'egraph', 'callgraph'].includes(view) ? newNote(view, String(msg.key), text, noteContext) : undefined;
+      if (note) {
+        updateNotes((notes) => [...notes, note]);
+      }
+      break;
+    }
+    case 'editNote': {
+      const text = String(msg.text ?? '').trim();
+      updateNotes((notes) =>
+        text
+          ? notes.map((n) => (n.id === msg.id ? { ...n, text, updated: new Date().toISOString() } : n))
+          : notes.filter((n) => n.id !== msg.id),
+      );
+      break;
+    }
+    case 'deleteNote':
+      updateNotes((notes) => notes.filter((n) => n.id !== msg.id));
+      break;
+    case 'openNote':
+      await openNote(String(msg.id));
+      break;
+    case 'openNotesJson':
+      if (noteContext) {
+        const p = notesPath(noteContext.root);
+        if (!fs.existsSync(p)) {
+          saveNotes(noteContext.root, []);
+        }
+        await vscode.window.showTextDocument(vscode.Uri.file(p), { viewColumn: vscode.ViewColumn.One });
+      }
+      break;
     case 'saveLayout':
       if (msg.layout && typeof msg.layout === 'object') {
         await extensionContext?.globalState.update(LAYOUT_KEY, msg.layout);
@@ -1241,6 +1338,10 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      if (noteContext && InspectorPanel.isOpen() && doc.uri.fsPath === notesPath(noteContext.root)) {
+        sendNotes(); // edited by hand
+        return;
+      }
       if (!last || !InspectorPanel.isOpen() || !settings().get<boolean>('refreshOnSave', true)) {
         return;
       }

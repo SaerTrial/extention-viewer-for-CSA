@@ -22,8 +22,9 @@ in a panel beside your code.
 Analyzer and checker options can be set per file from dropdowns that list what
 your clang accepts. *Compare values* runs a function once per value of an option
 and shows the results side by side, and a re-run says what each saved change
-did. It works over Remote-SSH: clang runs on the host, graphs are laid out
-locally.
+did. Notes on CFG blocks, exploded graph nodes and functions are kept in the
+workspace and find their node again after an edit. It works over Remote-SSH:
+clang runs on the host, graphs are laid out locally.
 
 ## Quickstart
 

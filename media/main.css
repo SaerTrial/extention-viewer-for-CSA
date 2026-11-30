@@ -209,3 +209,20 @@ button.icon { padding: 2px 6px; }
 .cmp-table tr.cur td { font-weight: 600; }
 .cmp .add { color: #4caf50; }
 .cmp .del { color: #ef5350; }
+
+/* ---- Notes ---- */
+.graph-wrap g.note-badge circle { fill: #00897b; stroke: #fff; stroke-width: 1.5px; }
+.graph-wrap g.note-badge text { fill: #fff; font-size: 10px; font-weight: 700; pointer-events: none; }
+.notes { margin: 4px 0 8px; }
+.notes .actions { margin-top: 4px; }
+.note-item { border-left: 3px solid #00897b; padding: 2px 8px; margin: 6px 0; }
+.note-item.stale { border-left-color: var(--vscode-editorWarning-foreground, #c90); }
+.note-text { white-space: pre-wrap; word-break: break-word; }
+.note-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 90%; margin-top: 2px; }
+.note-meta .warn { color: var(--vscode-editorWarning-foreground, #c90); }
+.note-place { margin-bottom: 2px; }
+.note-view { color: var(--muted); }
+.note-mark { color: #00897b; }
+textarea.note-input { display: block; resize: vertical; font-family: inherit; }
+.notes-group { margin: 0 0 14px; max-width: 900px; }
+.notes-group h4 { margin: 10px 0 4px; font-weight: 600; }

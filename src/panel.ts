@@ -17,6 +17,7 @@ import type {
 } from './parsers';
 import type { RunChanges } from './runDiff';
 import type { LivenessFacts } from './liveness';
+import type { NoteState } from './notes';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -104,6 +105,10 @@ export interface InspectorModel {
   raw: { name: string; command: string; exitCode: number | null; output: string }[];
   /** Panel sizes saved from the webview (splitters, "graph only"). */
   layout?: Record<string, unknown>;
+  /** Every note of the workspace, placed on the current views. */
+  notes: NoteState[];
+  /** A node to select when the model is shown (opening a note). */
+  focus?: { tab: string; key: string };
 }
 
 type Handler = (msg: { type: string; [k: string]: unknown }) => void;

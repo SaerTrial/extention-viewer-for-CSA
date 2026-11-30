@@ -4,6 +4,7 @@
 * [Views](#views)
 * [Understanding what a checker does](#understanding-what-a-checker-does)
 * [Re-running and comparing](#re-running-and-comparing)
+* [Notes on nodes](#notes-on-nodes)
 * [Analyzer options per file](#analyzer-options-per-file)
 * [Cross translation unit (CTU) analysis](#cross-translation-unit-ctu-analysis)
 * [Working over SSH](#working-over-ssh)
@@ -134,6 +135,28 @@ changed and what that did: exploded graph nodes before → after, reports that
 appeared or went away, sink nodes, and whether the node budget or the block visit
 limit is now hit. When nothing changed it says why, if it can tell (for example,
 loop options on a function without loops).
+
+## Notes on nodes
+
+Select a CFG block, an exploded graph node or a function in the call graph and
+write a note in the side panel (Ctrl+Enter / Cmd+Enter saves). A node with notes
+gets a numbered badge (hover it to read them), and the exploded graph's node list
+marks it with ✎. The **Notes** tab lists every note of the workspace by file and
+function. Click a note's node to select it on its tab, even in another file or
+function (that runs clang for it).
+
+Notes are kept in `.vscode/csa-inspector-notes.json`, so they can be committed
+and shared. Saving the file after editing it by hand updates the panel. Each note
+keeps the node's id and a fingerprint of its content: a block's elements and
+terminator, or a node's program points without ids, states or source locations.
+After an edit or a change of options the note finds its node again:
+
+| Shown with the note | Meaning |
+| --- | --- |
+| nothing | same id, same content |
+| *was B2*, *written on #113* | same content under a new id: blocks were renumbered, or the exploration changed |
+| *node changed since* | the CFG block with this number has other content now |
+| *not in this run* | no node with this content, e.g. a path that is no longer explored, or a trimmed graph |
 
 ## Analyzer options per file
 

@@ -10,15 +10,16 @@ CSA Inspector has two halves that talk through VS Code's webview message API:
 
 ```
  local machine (VS Code UI)                  workspace machine (SSH host, or local)
- ┌───────────────────────────────┐           ┌──────────────────────────────────────────────┐
- │ webview  media/main.js        │  model ◀─ │ extension.ts   commands, inspect(), messages │
- │   tabs, side panels           │           │   clangRunner.ts ──▶ clang --analyze …       │
- │   Graphviz wasm layout,       │ ─▶ action │   parsers.ts  liveness.ts  runDiff.ts        │
- │   pan / zoom                  │           │   dot.ts      (dot source only, no layout)   │
- └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json     │
-                                             │   ctu.ts ──▶ clang -emit-ast, extdef-mapping │
-                                             │   toolchain.ts  debugCheckers.ts  panel.ts   │
-                                             └──────────────────────────────────────────────┘
+ ┌───────────────────────────────┐           ┌────────────────────────────────────────────────┐
+ │ webview  media/main.js        │  model ◀─ │ extension.ts   commands, inspect(), messages   │
+ │   tabs, side panels           │           │   clangRunner.ts ──▶ clang --analyze …         │
+ │   Graphviz wasm layout,       │ ─▶ action │   parsers.ts  liveness.ts  runDiff.ts          │
+ │   pan / zoom                  │           │   dot.ts      (dot source only, no layout)     │
+ └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json       │
+                                             │   notes.ts    .vscode/csa-inspector-notes.json │
+                                             │   ctu.ts ──▶ clang -emit-ast, extdef-mapping   │
+                                             │   toolchain.ts  debugCheckers.ts  panel.ts     │
+                                             └────────────────────────────────────────────────┘
 ```
 
 `package.json` declares `"extensionKind": ["workspace"]`. Under Remote-SSH the
@@ -39,6 +40,7 @@ binary.
 | `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
 | `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
+| `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `cg-<name>`) |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json` |
@@ -76,8 +78,9 @@ Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
    `deriveLiveness()` adds IN/use/def, `checkerActivity()` builds per-checker
    timelines from the exploded graph's tags and `checker_messages`, and
    `summarizeRun()` / `diffRuns()` compare with the previous run.
-5. **Model.** `dot.ts` writes dot source, everything goes into one
-   `InspectorModel` (`panel.ts`), and `InspectorPanel.setModel()` posts it.
+5. **Model.** `dot.ts` writes dot source, the workspace's notes are placed on
+   the new views (`resolveNotes()`), everything goes into one `InspectorModel`
+   (`panel.ts`), and `InspectorPanel.setModel()` posts it.
 6. **Render.** The webview keeps the model, renders the active tab, and lays out
    graphs lazily (only when their tab is shown). `dot.ts` sets
    `fontname="Courier"`: the wasm Graphviz has no fonts and sizes boxes from
@@ -98,6 +101,21 @@ number of CPUs, at most 8), with the same checkers plus `debug.Stats` and
 labels, and the dot file is deleted; `debug.Stats` gives the budget and blocks not
 reached; `analysisTimeMs()` reads the path exploration time from clang's timer
 table. Nothing is saved until the user picks *Use for this file*.
+
+### Notes
+
+A note (`notes.ts`) is anchored by the node's id (block number, the `#n` program
+point id of an exploded graph node, or a function name) and a fingerprint of its
+content. Block fingerprints hash the elements and terminator with `[B3.2]`
+references made block-neutral. Exploded graph fingerprints hash each program
+point's kind, statement kind and text, and name the blocks of `BlockEntrance` and
+`Edge` points by their CFG fingerprint, so renumbered blocks don't count; ids,
+states and source locations are left out. `resolveNote()` gives each note a status
+and the node it is on now (`at`): the same id with the same content, else the
+same content under the id closest to the old one (`moved`), else, for a CFG block
+only, the same number (`changed`). An exploded graph id only counts nodes as they
+are created, so a node with the old id and other content is another node, and
+the note is `missing`. The webview draws a badge on each node that has notes.
 
 ### The clang command line
 
@@ -130,6 +148,7 @@ It runs in the compile command's `directory`. Rules that keep the views honest:
 | Path | Written by | Content |
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
+| `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
 | `<csaInspector.ctuDir>/ast/…`, `externalDefMap.txt` | *Build CTU Index* | CTU index |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | exploded graph dot files and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab |
@@ -148,6 +167,8 @@ Host → webview:
 | `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
 | `configDump` | `debug.ConfigDumper` output |
 | `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
+| `notes` | every note, placed on the views on screen, after a change |
+| `focus` | select a node on a tab (opening a note) |
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
@@ -155,7 +176,8 @@ tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`, `openEGraphDot`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
-for this file and re-run),
+for this file and re-run), `addNote` (view, node, text), `editNote` (an empty
+text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes, kept in the extension's global state and sent back in
 every model as `layout`).
 

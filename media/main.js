@@ -36,6 +36,8 @@
     layoutLoaded: false,
     // Options tab, "Compare values": option, chosen values, progress and result.
     cmp: { option: '', values: null, text: null, running: false, done: 0, total: 0, result: null, error: null },
+    // Set by the graph tab on screen: redraws its note badges and side panel when the notes change.
+    notesRefresh: null,
   };
 
   const TABS = [
@@ -47,6 +49,7 @@
     ['reports', 'Reports'],
     ['checkers', 'Checkers'],
     ['debug', 'Debug checkers'],
+    ['notes', 'Notes'],
     ['options', 'Options'],
     ['raw', 'Raw'],
   ];
@@ -347,9 +350,28 @@
   }
 
   // ---------- layout ----------
+  function tabsNav(m) {
+    const counts = {
+      reports: (m.reports || []).length,
+      egraph: m.egraph ? m.egraph.nodeCount : 0,
+      callgraph: m.functions.length,
+      checkers: m.egraph ? m.egraph.actors.length : 0,
+      debug: m.catalog ? m.catalog.debug.filter((d) => d.inThisClang).length : 0,
+      notes: (m.notes || []).length,
+    };
+    return el('nav', { class: 'tabs' },
+      TABS.map(([id, label]) =>
+        el('button', { class: S.tab === id ? 'active' : '', onclick: () => { S.tab = id; render(); } },
+          label, counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
+          id === 'options' ? el('span', { id: 'tab-options-dot', class: 'dot', title: 'Unsaved changes', style: optionsDirty() ? '' : 'display:none' }, '●') : null),
+      ),
+    );
+  }
+
   function render() {
     const m = S.model;
     app.innerHTML = '';
+    S.notesRefresh = null;
     if (!m) {
       app.append(el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File".'));
       return;
@@ -386,20 +408,7 @@
       btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json'),
       rerunButton(),
     );
-    const counts = {
-      reports: (m.reports || []).length,
-      egraph: m.egraph ? m.egraph.nodeCount : 0,
-      callgraph: m.functions.length,
-      checkers: m.egraph ? m.egraph.actors.length : 0,
-      debug: m.catalog ? m.catalog.debug.filter((d) => d.inThisClang).length : 0,
-    };
-    const nav = el('nav', { class: 'tabs' },
-      TABS.map(([id, label]) =>
-        el('button', { class: S.tab === id ? 'active' : '', onclick: () => { S.tab = id; render(); } },
-          label, counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
-          id === 'options' ? el('span', { id: 'tab-options-dot', class: 'dot', title: 'Unsaved changes', style: optionsDirty() ? '' : 'display:none' }, '●') : null),
-      ),
-    );
+    const nav = tabsNav(m);
     const main = el('main', {});
     const needsFn = ['cfg', 'liveness', 'dominators', 'egraph', 'reports', 'checkers'];
     if (!m.functionName && needsFn.includes(S.tab)) {
@@ -408,7 +417,7 @@
         functionList(m),
       ));
     } else {
-      const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
+      const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, notes: tabNotes, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
       main.append(fn(m));
     }
     const alerts = (m.alerts || []).map((a) => el('div', { class: 'alert ' + a.level },
@@ -473,6 +482,7 @@
               el('p', { class: 'note' }, 'No body in this translation unit (declared only), so it has no CFG here.'),
               el('div', { class: 'actions' }, btn('Go to source', () => post({ type: 'gotoFunction', name }))),
             ),
+        notesSection('callgraph', name),
         bodies.length > 1 ? [el('h4', {}, 'Overloads'), el('ul', { class: 'plain mono' }, bodies.map((b) => el('li', {}, link(b, () => post({ type: 'drill', name: b, functions: m.functions, tab: 'cfg' })))))] : null,
         el('h4', {}, `Callers (${callers.length})`),
         el('ul', { class: 'plain mono' }, callers.map((c) => el('li', {}, link(c, () => select(c))))),
@@ -488,6 +498,7 @@
         if (name !== '< root >') post({ type: 'drill', name, functions: m.functions, tab: 'cfg' });
       },
       onReady: () => {
+        markNotes(view, 'callgraph');
         const sel = S.selected.callgraph || (m.functionName ? m.functionName.replace(/\(.*$/, '') : null);
         if (sel) select(sel, true);
       },
@@ -498,6 +509,7 @@
       if (focus) view.focus(view.node('cg-' + name));
       showInfo(name);
     }
+    S.notesRefresh = () => { markNotes(view, 'callgraph'); showInfo(S.selected.callgraph || null); };
     showInfo(null);
     return splitView('callgraph', view.wrap, side, true);
   }
@@ -541,6 +553,7 @@
       const { b } = info;
       add(side, 
         el('h3', {}, b.label),
+        notesSection('cfg', id),
         el('h4', {}, 'Predecessors'), el('div', { class: 'mono' }, b.preds.length ? b.preds.map((p) => [blockLink(p), ' ']) : '—'),
         el('h4', {}, 'Successors'), el('div', { class: 'mono' }, b.succs.length ? b.succs.map((s) => [s === null ? 'NULL' : blockLink(s), ' ']) : '—'),
         b.terminator ? [el('h4', {}, 'Terminator'), el('pre', {}, b.terminator)] : null,
@@ -560,7 +573,10 @@
     const view = graphView(S.cfgLiveness ? m.cfg.dotWithLiveness : m.cfg.dot, {
       layoutKey: 'cfg',
       onClick: (id) => select(Number(id.replace(/^cfg-B/, ''))),
-      onReady: () => { if (S.selected.cfg !== undefined) select(S.selected.cfg, true); },
+      onReady: () => {
+        markNotes(view, 'cfg');
+        if (S.selected.cfg !== undefined) select(S.selected.cfg, true);
+      },
     });
     function select(n, focus) {
       S.selected.cfg = n;
@@ -568,6 +584,7 @@
       if (focus) view.focus(view.node('cfg-B' + n));
       showInfo(n);
     }
+    S.notesRefresh = () => { markNotes(view, 'cfg'); showInfo(S.selected.cfg); };
     showInfo(S.selected.cfg);
     return splitView('cfg', el('div', { class: 'col' }, toolbar, view.wrap), side, true);
   }
@@ -747,6 +764,7 @@
           btn('Path from root', () => { S.egPathFor = id; markPath(id); }),
           btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })),
         ),
+        notesSection('egraph', id),
         nav(preds.get(id) || [], 'Predecessors'),
         nav(succs.get(id) || [], 'Successors'),
         el('h4', {}, `Program points (${n.points.length})`),
@@ -780,6 +798,7 @@
     const table = el('table', { class: 'mono' });
     const fillTable = () => {
       const f = S.egFilter.toLowerCase();
+      const noted = notedIds('egraph');
       table.innerHTML = '';
       let shown = 0;
       for (const n of eg.nodes) {
@@ -792,7 +811,7 @@
         }
         const last = n.points[n.points.length - 1] || {};
         table.append(el('tr', { 'data-id': n.id, class: S.selected.egraph === n.id ? 'sel' : '', onclick: () => select(n.id, true) },
-          el('td', {}, label(n), n.hasReport ? ' ⚠' : '', n.isSink ? ' ⊥' : '', focusTag.has(n.id) ? ' ●' : '', focusState.has(n.id) ? ' ◆' : ''),
+          el('td', {}, label(n), n.hasReport ? ' ⚠' : '', n.isSink ? ' ⊥' : '', focusTag.has(n.id) ? ' ●' : '', focusState.has(n.id) ? ' ◆' : '', noted.has(n.id) ? el('span', { class: 'note-mark', title: 'Has notes' }, ' ✎') : null),
           el('td', {}, `${last.kind || ''} ${last.stmt_point_kind || ''} ${last.pretty ? String(last.pretty).slice(0, 60) : ''}`),
         ));
       }
@@ -825,16 +844,17 @@
         onDblClick: (id) => select(id.replace(/^eg-/, ''), true),
         onReady: () => {
           applyFocus();
+          markNotes(view, 'egraph');
           if (S.selected.egraph) showNode(S.selected.egraph);
-          if (S.egPathFor) {
-            markPath(S.egPathFor);
-            if (S.egFocusPending) view.focus(view.node('eg-' + S.egPathFor));
-            S.egFocusPending = false;
-          }
+          if (S.egPathFor) markPath(S.egPathFor);
+          const target = S.egFocusPending && (S.selected.egraph || S.egPathFor);
+          if (target) view.focus(view.node('eg-' + target));
+          S.egFocusPending = false;
         },
       });
       graphArea = view.wrap;
     }
+    S.notesRefresh = () => { markNotes(view, 'egraph'); fillTable(); showNode(S.selected.egraph); };
     showNode(S.selected.egraph);
     const listHandle = splitter('y', 'egraph:list', listBox, Math.round(window.innerHeight * 0.3));
     return splitView('egraph', el('div', { class: 'col' }, toolbar, graphArea, listHandle, listBox), side, !eg.tooLarge);
@@ -1379,6 +1399,185 @@
         el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.')));
   }
 
+  // ---------- Notes ----------
+  // Notes live in .vscode/csa-inspector-notes.json; the extension places each one
+  // on the views on screen (status, `at`) and sends them in the model.
+  const VIEW_NAME = { cfg: 'CFG', egraph: 'Exploded graph', callgraph: 'Call graph' };
+  const NOTE_PREFIX = { cfg: 'cfg-B', egraph: 'eg-', callgraph: 'cg-' };
+  const onScreen = (n) => n.at !== undefined && n.status !== 'missing' && n.status !== 'elsewhere';
+  const allNotes = () => (S.model && S.model.notes) || [];
+  const notesAt = (view, key) => allNotes().filter((n) => n.view === view && onScreen(n) && n.at === String(key));
+  const notedIds = (view) => new Set(allNotes().filter((n) => n.view === view && onScreen(n)).map((n) => n.at));
+
+  /** How a node is shown now: B5, #41, fill_buffer. */
+  function placeOf(n) {
+    if (n.view === 'cfg') return 'B' + n.at;
+    if (n.view === 'egraph') {
+      const node = S.model.egraph && S.model.egraph.nodes.find((x) => x.id === n.at);
+      const pid = node && node.points.map((p) => p.node_id).find((x) => x !== undefined);
+      return pid !== undefined ? '#' + pid : n.at;
+    }
+    return n.at;
+  }
+
+  /** A numbered badge on each node that has notes; its tooltip is the notes. */
+  function markNotes(view, kind) {
+    if (!view || !view.svg) return;
+    view.svg.querySelectorAll('g.note-badge').forEach((b) => b.remove());
+    const byNode = new Map();
+    for (const n of allNotes()) {
+      if (n.view !== kind || !onScreen(n)) continue;
+      const id = NOTE_PREFIX[kind] + n.at;
+      if (!byNode.has(id)) byNode.set(id, []);
+      byNode.get(id).push(n);
+    }
+    const NS = 'http://www.w3.org/2000/svg';
+    const svgEl = (tag, attrs) => {
+      const e = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+      return e;
+    };
+    for (const [id, list] of byNode) {
+      const g = view.node(id);
+      if (!g) continue;
+      const box = g.getBBox();
+      const x = box.x + box.width - 2, y = box.y + 2;
+      const badge = svgEl('g', { class: 'note-badge' });
+      const tip = svgEl('title', {});
+      tip.textContent = list.map((n) => n.text).join('\n\n');
+      const label = svgEl('text', { x, y: y + 3.5, 'text-anchor': 'middle' });
+      label.textContent = String(list.length);
+      badge.append(tip, svgEl('circle', { cx: x, cy: y, r: 7.5 }), label);
+      g.append(badge);
+    }
+  }
+
+  const noteTime = (iso) => {
+    const d = new Date(iso);
+    return isNaN(d) ? '' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  };
+
+  /** One note: text, time, status, edit and delete. `withPlace` adds where it is (Notes tab). */
+  function noteItem(n, withPlace) {
+    const item = el('div', { class: 'note-item' + (n.status === 'changed' || n.status === 'missing' ? ' stale' : '') });
+    const oldId = (n.label.match(/^(#\d+|B\d+)/) || [n.label])[0];
+    const status =
+      n.status === 'moved' ? (withPlace ? `was ${oldId}` : `written on ${oldId}`) :
+      n.status === 'changed' ? 'node changed since' :
+      n.status === 'missing' ? 'not in this run' : null;
+    const statusTitle =
+      n.status === 'moved' ? `Same content, other id: written on ${n.label}, now ${placeOf(n)}.` :
+      n.status === 'changed' ? `Written on ${n.label}; the node with this id has other content now.` :
+      n.status === 'missing' ? `No ${VIEW_NAME[n.view]} node like ${n.label} in this run.` : undefined;
+    // Where the note is now: for a node that moved, its new id with the old description.
+    const place = n.status === 'moved' ? n.label.replace(/^(#\d+|B\d+)/, placeOf(n)) : n.label;
+    const openTitle = n.status === 'elsewhere'
+      ? `Open ${n.view === 'callgraph' ? n.file : n.function + ' in ' + n.file} (runs clang)`
+      : `Show it in the ${VIEW_NAME[n.view] || n.view} tab`;
+    const show = () => {
+      item.innerHTML = '';
+      let armed = null;
+      const del = link('Delete', () => {
+        if (armed) {
+          clearTimeout(armed);
+          post({ type: 'deleteNote', id: n.id });
+          return;
+        }
+        del.textContent = 'Click again to delete';
+        armed = setTimeout(() => { armed = null; del.textContent = 'Delete'; }, 3000);
+      });
+      add(item,
+        withPlace ? el('div', { class: 'note-place' },
+          el('span', { class: 'note-view' }, VIEW_NAME[n.view] || n.view), ' ',
+          n.status === 'missing'
+            ? el('span', { class: 'mono' }, place)
+            : el('span', { class: 'link mono', title: openTitle, onclick: () => post({ type: 'openNote', id: n.id }) }, place)) : null,
+        el('div', { class: 'note-text' }, n.text),
+        el('div', { class: 'note-meta' },
+          status ? el('span', { class: n.status === 'moved' ? '' : 'warn', title: statusTitle }, status) : null,
+          el('span', { title: n.updated !== n.created ? 'Written ' + noteTime(n.created) + ', edited ' + noteTime(n.updated) : undefined }, noteTime(n.updated)),
+          link('Edit', edit),
+          del));
+    };
+    const edit = () => {
+      item.innerHTML = '';
+      const box = el('textarea', { class: 'note-input', rows: Math.min(8, Math.max(2, n.text.split('\n').length + 1)) });
+      box.value = n.text;
+      const save = () => post({ type: 'editNote', id: n.id, text: box.value });
+      box.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+        if (e.key === 'Escape') { e.preventDefault(); show(); }
+      });
+      add(item, box, el('div', { class: 'actions' }, btn('Save', save, 'primary', 'Ctrl+Enter / Cmd+Enter. Saving an empty note deletes it.'), btn('Cancel', show)));
+      box.focus();
+    };
+    show();
+    return item;
+  }
+
+  /** The notes on one node and a box to add one, for a side panel. */
+  function notesSection(view, key) {
+    if (key === undefined || key === null) return null;
+    const mine = notesAt(view, key);
+    const input = el('textarea', { class: 'note-input', rows: 2, placeholder: 'Add a note on this node' });
+    const submit = () => {
+      if (!input.value.trim()) return;
+      post({ type: 'addNote', view, key: String(key), text: input.value });
+      // The panel is redrawn when the notes come back; re-enable if they don't.
+      input.disabled = true;
+      setTimeout(() => { input.disabled = false; }, 4000);
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); }
+    });
+    return el('div', { class: 'notes' },
+      el('h4', {}, mine.length ? `Notes (${mine.length})` : 'Notes'),
+      mine.map((n) => noteItem(n, false)),
+      input,
+      el('div', { class: 'actions' }, btn('Add note', submit, '', 'Ctrl+Enter / Cmd+Enter. Saved in .vscode/csa-inspector-notes.json')));
+  }
+
+  /** Select a note's node on its tab (the extension sends this, or puts it in the model). */
+  function applyNoteFocus(tab, key) {
+    S.tab = tab;
+    if (key === undefined || key === null) return;
+    if (tab === 'cfg') S.selected.cfg = Number(key);
+    else if (tab === 'egraph') {
+      S.selected.egraph = key;
+      S.egFocusPending = true;
+    } else S.selected.callgraph = key;
+  }
+
+  function tabNotes(m) {
+    const notes = m.notes || [];
+    const pane = el('div', { class: 'pane notes-pane' },
+      el('div', { class: 'toolbar' },
+        el('h3', { style: 'margin:0 auto 0 0' }, 'Notes'),
+        btn('Open notes file', () => post({ type: 'openNotesJson' }), '', '.vscode/csa-inspector-notes.json: commit it to share notes')));
+    if (!notes.length) {
+      pane.append(el('p', { class: 'note' }, 'No notes yet. Select a CFG block, an exploded graph node or a function in the call graph, and add one in the side panel.'));
+      return pane;
+    }
+    // One group per file and function; the function on screen first, then its file.
+    const groups = new Map();
+    for (const n of notes) {
+      const fn = n.view === 'callgraph' ? '' : n.function || '';
+      const k = n.file + '\n' + fn;
+      if (!groups.has(k)) groups.set(k, { file: n.file, fn, notes: [] });
+      groups.get(k).notes.push(n);
+    }
+    const here = (g) => g.notes.some((n) => n.status !== 'elsewhere');
+    const rank = (g) => (here(g) ? (g.fn ? 0 : 1) : 2);
+    const sorted = [...groups.values()].sort((a, b) => rank(a) - rank(b) || a.file.localeCompare(b.file) || a.fn.localeCompare(b.fn));
+    for (const g of sorted) {
+      g.notes.sort((a, b) => a.created.localeCompare(b.created));
+      add(pane, el('div', { class: 'notes-group' },
+        el('h4', {}, el('span', { class: 'mono' }, g.file), g.fn ? [' › ', el('span', { class: 'mono' }, g.fn)] : ' · call graph'),
+        g.notes.map((n) => noteItem(n, true))));
+    }
+    return pane;
+  }
+
   // ---------- Raw ----------
   function tabRaw(m) {
     return el('div', { class: 'pane' },
@@ -1410,6 +1609,7 @@
       S.checkerDraft = null;
       S.model = msg.model;
       if (msg.model.initialTab) S.tab = msg.model.initialTab;
+      if (msg.model.focus) applyNoteFocus(msg.model.focus.tab, msg.model.focus.key);
       if (!S.layoutLoaded) {
         S.layout = Object.assign({}, msg.model.layout || {}, S.layout);
         S.layoutLoaded = true;
@@ -1445,6 +1645,19 @@
     } else if (msg.type === 'compareResult') {
       Object.assign(S.cmp, { running: false, result: msg.result || S.cmp.result, error: msg.error || null });
       if (S.tab === 'options') render();
+    } else if (msg.type === 'notes') {
+      if (S.model) {
+        S.model.notes = msg.notes || [];
+        const nav = app.querySelector('nav.tabs');
+        if (nav) nav.replaceWith(tabsNav(S.model));
+        if (S.tab === 'notes') render();
+        else if (S.notesRefresh) S.notesRefresh();
+      }
+    } else if (msg.type === 'focus') {
+      if (S.model) {
+        applyNoteFocus(msg.tab, msg.key);
+        render();
+      }
     } else if (msg.type === 'configDump') {
       S.configDump = { values: msg.values, exitCode: msg.exitCode };
       if (S.tab === 'options') render();

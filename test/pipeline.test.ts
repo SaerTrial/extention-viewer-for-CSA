@@ -35,6 +35,7 @@ import {
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
 import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
+import { cfgBlockFingerprint, egraphNodeFingerprint, loadNotes, newNote, notesPath, resolveNote, saveNotes, type NoteContext } from '../src/notes';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -902,5 +903,123 @@ describe('toolchain check', () => {
     const res = await r.listFunctions(src);
     assert.match(res.stderr, /does not exist on this machine/);
     assert.doesNotMatch(res.stderr, /clangPath/);
+  });
+});
+
+describe('notes on graph nodes', () => {
+  const V1 = `int notes_fn(int a, int b) {
+  int r = 0;
+  if (a > b)
+    r = a - b;
+  else
+    r = b - a;
+  return r * 2;
+}
+`;
+  // Statements before the branch: same blocks, but every later exploded graph node gets another id.
+  const V2 = V1.replace('  int r = 0;\n', '  int t = a * 3;\n  t += b;\n  int r = 0;\n');
+  // A branch after it: the blocks of the first branch get other numbers.
+  const V3 = V1.replace('  return r * 2;', '  if (r > 100)\n    r = 100;\n  return r * 2;');
+
+  /** The views of notes_fn after the file was edited to `src` (ctx.file stays the same). */
+  async function views(t: TestContext, name: string, src: string, withEgraph: boolean): Promise<NoteContext | undefined> {
+    const file = path.join(work, name);
+    fs.writeFileSync(file, src);
+    const cfg = parseCfgDump(text(await runner.runDebugChecker(file, 'debug.DumpCFG', 'notes_fn')))[0];
+    assert.ok(cfg, 'no CFG');
+    const ctx: NoteContext = { file: 'src/notes.c', functionName: 'notes_fn', cfg, callGraph: ['notes_fn'] };
+    if (withEgraph) {
+      const dot = egraphOrSkip(t, await runner.runExplodedGraph(file, 'notes_fn', false));
+      if (!dot) return undefined;
+      ctx.egraph = parseExplodedGraphDot(dot);
+    }
+    return ctx;
+  }
+  const thenBlock = (ctx: NoteContext) => ctx.cfg!.blocks.find((b) => b.stmts[0] === '1: a' && b.stmts.some((s) => / - /.test(s)))!;
+  const ifBlock = (ctx: NoteContext) => ctx.cfg!.blocks.find((b) => b.terminator?.startsWith('if') && b.stmts.some((s) => s.includes('int r = 0;')))!;
+
+  it('finds a CFG block again after its number changed, and says when it changed', async (t) => {
+    const v1 = (await views(t, 'notes-v1.c', V1, false))!;
+    const onThen = newNote('cfg', String(thenBlock(v1).id), 'r = a - b only when a > b', v1)!;
+    const onIf = newNote('cfg', String(ifBlock(v1).id), 'the branch', v1)!;
+    assert.equal(onThen.label, thenBlock(v1).label);
+    assert.equal(onThen.function, 'notes_fn');
+    assert.equal(resolveNote(onThen, v1).status, 'exact');
+
+    const v3 = (await views(t, 'notes-v3.c', V3, false))!;
+    assert.notEqual(thenBlock(v3).id, thenBlock(v1).id, 'the edit should renumber the block');
+    assert.equal(cfgBlockFingerprint(thenBlock(v3)), onThen.fingerprint, '[B3.1] and [B5.1] are the same reference');
+    assert.deepEqual(resolveNote(onThen, v3), { ...onThen, status: 'moved', at: String(thenBlock(v3).id) });
+
+    const v2 = (await views(t, 'notes-v2.c', V2, false))!;
+    assert.equal(ifBlock(v2).id, ifBlock(v1).id);
+    assert.deepEqual(resolveNote(onIf, v2), { ...onIf, status: 'changed', at: String(ifBlock(v1).id) });
+    assert.equal(resolveNote(onThen, v2).status, 'exact');
+  });
+
+  it('finds an exploded graph node again after the ids shifted', async (t) => {
+    const v1 = await views(t, 'notes-v1.c', V1, true);
+    if (!v1) return;
+    const assign = (ctx: NoteContext) =>
+      ctx.egraph!.nodes.find((n) => n.points.every((p) => p.pretty === 'r = b - a') && n.points.some((p) => p.stmt_point_kind === 'PostStmt'))!;
+    const n1 = assign(v1);
+    assert.ok(n1, 'no PostStmt node for r = b - a');
+    const note = newNote('egraph', n1.id, 'else branch', v1)!;
+    assert.match(note.label, /^#\d+ PostStmt BinaryOperator: r = b - a$/);
+    assert.deepEqual(resolveNote(note, v1), { ...note, status: 'exact', at: n1.id });
+
+    const v2 = (await views(t, 'notes-v2.c', V2, true))!;
+    const n2 = assign(v2);
+    assert.equal(egraphNodeFingerprint(n2), note.fingerprint, 'no ids, states or locations in the fingerprint');
+    const r = resolveNote(note, v2);
+    assert.equal(r.status, 'moved');
+    assert.equal(r.at, n2.id);
+    assert.notEqual(newNote('egraph', n2.id, 'x', v2)!.anchor, note.anchor);
+    // The id now belongs to another node: that is not the noted node changed.
+    assert.equal(resolveNote({ ...note, fingerprint: 'gone' }, v2).status, 'missing');
+  });
+
+  it('keeps exploded graph notes on block edges when the blocks are renumbered', async (t) => {
+    const v1 = await views(t, 'notes-v1.c', V1, true);
+    if (!v1) return;
+    const intoThen = (ctx: NoteContext) =>
+      ctx.egraph!.nodes.find((n) => n.points.some((p) => p.kind === 'Edge' && p.src_id === ifBlock(ctx).id && p.dst_id === thenBlock(ctx).id))!;
+    assert.ok(intoThen(v1), 'no node on the edge into the then branch');
+    const note = newNote('egraph', intoThen(v1).id, 'a > b taken', v1)!;
+    const v3 = (await views(t, 'notes-v3.c', V3, true))!;
+    assert.notEqual(thenBlock(v3).id, thenBlock(v1).id);
+    const r = resolveNote(note, v3);
+    assert.ok(r.status === 'exact' || r.status === 'moved', r.status);
+    assert.equal(r.at, intoThen(v3).id);
+  });
+
+  it('places notes of other functions and files, of the call graph, and of nodes that are gone', () => {
+    const ctx: NoteContext = { file: 'src/a.c', functionName: 'f', callGraph: ['f', 'g'] };
+    const base = { id: 'x', text: 't', label: 'l', created: '', updated: '' };
+    assert.equal(resolveNote({ ...base, file: 'src/b.c', function: 'f', view: 'cfg', anchor: '1' }, ctx).status, 'elsewhere');
+    assert.equal(resolveNote({ ...base, file: 'src/a.c', function: 'h', view: 'egraph', anchor: '1' }, ctx).status, 'elsewhere');
+    assert.equal(resolveNote({ ...base, file: 'src/a.c', function: 'f', view: 'cfg', anchor: '9', fingerprint: 'gone' }, ctx).status, 'missing');
+    assert.deepEqual(resolveNote({ ...base, file: 'src/a.c', view: 'callgraph', anchor: 'g' }, { ...ctx, functionName: undefined }), {
+      ...base, file: 'src/a.c', view: 'callgraph', anchor: 'g', status: 'exact', at: 'g',
+    });
+    assert.equal(resolveNote({ ...base, file: 'src/a.c', view: 'callgraph', anchor: 'k' }, ctx).status, 'missing');
+    assert.equal(resolveNote({ ...base, file: 'src/b.c', view: 'callgraph', anchor: 'g' }, ctx).status, 'elsewhere');
+    assert.equal(newNote('cfg', '42', 'no such block', { ...ctx, cfg: { signature: 'f', blocks: [] } }), undefined);
+    assert.equal(newNote('callgraph', 'g', 'calls f', ctx)!.function, undefined);
+  });
+
+  it('saves and reloads the notes file', () => {
+    const dir = fs.mkdtempSync(path.join(work, 'notes-root-'));
+    assert.deepEqual(loadNotes(dir), []);
+    const ctx: NoteContext = { file: 'src/a.c', callGraph: ['main'] };
+    const a = newNote('callgraph', 'main', 'entry point\nsecond line', ctx, new Date('2026-11-30T12:00:00Z'))!;
+    saveNotes(dir, [a]);
+    assert.equal(notesPath(dir), path.join(dir, '.vscode', 'csa-inspector-notes.json'));
+    const json = JSON.parse(fs.readFileSync(notesPath(dir), 'utf8'));
+    assert.equal(json.version, 1);
+    assert.deepEqual(loadNotes(dir), [a]);
+    // Edited by hand: a bare array, and an entry without text, are fine.
+    fs.writeFileSync(notesPath(dir), JSON.stringify([a, { file: 'x.c', view: 'cfg' }]));
+    assert.deepEqual(loadNotes(dir), [a]);
   });
 });
