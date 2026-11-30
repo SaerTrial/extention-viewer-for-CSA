@@ -63,6 +63,11 @@
         "command": "csaInspector.refresh",
         "title": "Re-run Analysis",
         "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.showDebugCheckers",
+        "title": "Show Debug Checkers",
+        "category": "CSA Inspector"
       }
     ],
     "menus": {
@@ -118,6 +123,11 @@
           "type": "boolean",
           "default": false,
           "description": "Pass -trim-egraph so the exploded graph only keeps paths to bug reports."
+        },
+        "csaInspector.collectStats": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add debug.Stats to the exploded-graph run: blocks reached, whether the node budget ran out, and where the analyzer gave up."
         },
         "csaInspector.maxExplodedGraphNodes": {
           "type": "number",

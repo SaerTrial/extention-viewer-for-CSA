@@ -340,3 +340,371 @@ export function summarizePoint(p: ProgramPoint): string {
       return String(p.kind);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Checker catalog (`clang -cc1 -analyzer-checker-help[-alpha|-developer]`)
+// ---------------------------------------------------------------------------
+
+export interface CheckerInfo {
+  name: string;
+  description: string;
+}
+
+export function parseCheckerHelp(text: string): CheckerInfo[] {
+  const out: CheckerInfo[] = [];
+  let inList = false;
+  let cur: CheckerInfo | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^CHECKERS:/.test(line)) {
+      inList = true;
+      continue;
+    }
+    if (!inList) {
+      continue;
+    }
+    const m = /^ {2}(\S+)(?:\s+(.*))?$/.exec(line);
+    if (m) {
+      cur = { name: m[1], description: (m[2] ?? '').trim() };
+      out.push(cur);
+    } else if (cur && /^\s{3,}\S/.test(line)) {
+      cur.description = (cur.description + ' ' + line.trim()).trim();
+    } else if (!line.trim()) {
+      cur = undefined;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Bug reports with their path notes (`-analyzer-output=text`)
+// ---------------------------------------------------------------------------
+
+export interface BugReport {
+  checker?: string;
+  severity: string;
+  message: string;
+  file: string;
+  line: number;
+  column: number;
+  /** Path notes in order; with -analyzer-output=text the last one repeats the message at the bug location. */
+  path: Diagnostic[];
+}
+
+/** Group a flat diagnostics list: each warning/error owns the notes that follow it. */
+export function groupReports(diags: Diagnostic[]): BugReport[] {
+  const out: BugReport[] = [];
+  let cur: BugReport | undefined;
+  for (const d of diags) {
+    if (d.severity === 'note') {
+      cur?.path.push(d);
+      continue;
+    }
+    if (d.severity === 'remark') {
+      continue;
+    }
+    cur = {
+      checker: d.checker,
+      severity: d.severity,
+      message: d.message,
+      file: d.file,
+      line: d.line,
+      column: d.column,
+      path: [],
+    };
+    out.push(cur);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// debug.Stats
+// ---------------------------------------------------------------------------
+
+export interface FunctionStats {
+  function: string;
+  totalBlocks: number;
+  unreachableBlocks: number;
+  /** Some block hit the visit limit (-analyzer-max-loop); see sinkPoints. */
+  exhausted: boolean;
+  /** False when exploration stopped with work left, i.e. the node budget (max-nodes) ran out. */
+  emptyWorkList: boolean;
+  /** Either limit was hit, so some paths were not explored. */
+  budgetHit: boolean;
+  /** Where debug.Stats says the analyzer generated a sink because it gave up. */
+  sinkPoints: { file: string; line: number; column: number }[];
+}
+
+export function parseStats(diags: Diagnostic[]): FunctionStats[] {
+  const out: FunctionStats[] = [];
+  for (const d of diags) {
+    if (d.checker !== 'debug.Stats') {
+      continue;
+    }
+    const m =
+      /^(.*) -> Total CFGBlocks: (\d+) \| Unreachable CFGBlocks: (\d+) \| Exhausted Block: (yes|no) \| Empty WorkList: (yes|no)/.exec(
+        d.message,
+      );
+    if (m) {
+      out.push({
+        function: m[1],
+        totalBlocks: Number(m[2]),
+        unreachableBlocks: Number(m[3]),
+        exhausted: m[4] === 'yes',
+        emptyWorkList: m[5] === 'yes',
+        budgetHit: m[4] === 'yes' || m[5] === 'no',
+        sinkPoints: [],
+      });
+      continue;
+    }
+    const s = /^\((.*)\): The analyzer generated a sink at this point/.exec(d.message);
+    if (s) {
+      const fs = out.find((x) => x.function === s[1]);
+      const loc = { file: d.file, line: d.line, column: d.column };
+      if (fs) {
+        fs.sinkPoints.push(loc);
+      } else {
+        out.push({ function: s[1], totalBlocks: 0, unreachableBlocks: 0, exhausted: true, emptyWorkList: true, budgetHit: true, sinkPoints: [loc] });
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// debug.ConfigDumper
+// ---------------------------------------------------------------------------
+
+export function parseConfigDump(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let section = '';
+  for (const line of text.split(/\r?\n/)) {
+    const sec = /^\[(\w+)\]\s*$/.exec(line.trim());
+    if (sec) {
+      section = sec[1];
+      continue;
+    }
+    if (section !== 'config') {
+      continue;
+    }
+    const kv = /^(\S+) = (.*)$/.exec(line.trim());
+    if (kv) {
+      out[kv[1]] = kv[2].replace(/^"(.*)"$/, '$1');
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// clang_analyzer_printState() output: `"program_state": {...}` blocks on stderr
+// ---------------------------------------------------------------------------
+
+/** Spans of `"program_state": {...}` blocks: [start of the key, index after the closing brace]. */
+function printStateSpans(text: string): { keyStart: number; start: number; end: number }[] {
+  const spans: { keyStart: number; start: number; end: number }[] = [];
+  const re = /"program_state": \{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const start = m.index + m[0].length - 1;
+    let depth = 0;
+    let inStr = false;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) {
+        if (c === '\\') {
+          i++;
+        } else if (c === '"') {
+          inStr = false;
+        }
+      } else if (c === '"') {
+        inStr = true;
+      } else if (c === '{') {
+        depth++;
+      } else if (c === '}' && --depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+    if (end < 0) {
+      break;
+    }
+    spans.push({ keyStart: m.index, start, end });
+    re.lastIndex = end;
+  }
+  return spans;
+}
+
+export function parsePrintStateDumps(text: string): unknown[] {
+  return printStateSpans(text).map(({ start, end }) => {
+    try {
+      return JSON.parse(text.slice(start, end));
+    } catch {
+      return text.slice(start, end);
+    }
+  });
+}
+
+/** Remove clang_analyzer_printState() output, keeping line breaks around it. */
+export function stripPrintStates(text: string): string {
+  let out = '';
+  let pos = 0;
+  for (const { keyStart, end } of printStateSpans(text)) {
+    out += text.slice(pos, keyStart) + '\n';
+    pos = end;
+  }
+  return out + text.slice(pos);
+}
+
+// ---------------------------------------------------------------------------
+// Engine traces: debug.DumpCalls, debug.DumpTraversal, debug.AnalysisOrder
+// ---------------------------------------------------------------------------
+
+export interface TraceLine {
+  text: string;
+  depth: number;
+  /** Source line for debug.DumpTraversal entries ("13 IfStmt"). */
+  line?: number;
+}
+
+const TRACE_NOISE = [
+  /^Every top-level function was skipped\.$/,
+  /^Pass the -analyzer-display-progress/,
+  /^writing to the newly created file /,
+  /^ ?done\.\s*$/,
+  /^\d+ (warnings?|errors?)( and \d+ \w+)? generated\.$/,
+  /^\S.*:\d+:\d+: (warning|error|note|remark): /,
+  /^\s*\d* \|/, // caret / source excerpt lines
+];
+
+export function parseTrace(checker: string, text: string): TraceLine[] {
+  const out: TraceLine[] = [];
+  for (const raw of stripPrintStates(text).split(/\r?\n/)) {
+    if (!raw.trim() || TRACE_NOISE.some((re) => re.test(raw))) {
+      continue;
+    }
+    if (checker === 'debug.DumpCalls') {
+      // PreCall prints the call without a newline; PostCall then prints "Returning <SVal>".
+      const indent = /^ */.exec(raw)![0].length;
+      const parts = raw.trim().split(/(?<=\S)(?=Returning )/);
+      for (const p of parts) {
+        out.push({ text: p, depth: indent });
+      }
+    } else if (checker === 'debug.DumpTraversal') {
+      const m = /^(\d+) (\w+)$/.exec(raw.trim());
+      out.push(m ? { text: m[2], depth: 0, line: Number(m[1]) } : { text: raw.trim(), depth: 0 });
+    } else {
+      out.push({ text: raw.replace(/\s+$/, ''), depth: /^ */.exec(raw)![0].length });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Checker activity in the exploded graph
+// ---------------------------------------------------------------------------
+
+export interface CheckerEvent {
+  nodeId: string;
+  order: number; // first node_id of the node, roughly the exploration order
+  kind: 'tag' | 'state';
+  detail: string;
+  location?: { line: number; column: number; file: string };
+  before?: string[];
+  after?: string[];
+}
+
+export interface CheckerActor {
+  name: string;
+  taggedNodes: number;
+  stateChanges: number;
+  events: CheckerEvent[];
+}
+
+interface CheckerMessages {
+  checker: string;
+  messages: string[];
+}
+
+function stateMessages(state: unknown): Map<string, string[]> {
+  const m = new Map<string, string[]>();
+  const cm = (state as { checker_messages?: CheckerMessages[] | null } | null)?.checker_messages;
+  for (const e of cm ?? []) {
+    m.set(e.checker, (e.messages ?? []).filter((x) => x !== ''));
+  }
+  return m;
+}
+
+/**
+ * Who did what in an exploded graph: transitions tagged by a checker
+ * ("unix.DynamicMemoryModeling", "MallocChecker : DeadSymbolsLeak") and changes
+ * of each checker's own state (program_state.checker_messages) relative to the
+ * node's predecessor. The engine itself ("ExprEngine : ...") is left out.
+ */
+export function checkerActivity(g: EGraph): CheckerActor[] {
+  const preds = new Map<string, string>();
+  for (const [a, b] of g.edges) {
+    if (!preds.has(b)) {
+      preds.set(b, a);
+    }
+  }
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const actors = new Map<string, CheckerActor>();
+  const actor = (name: string) => {
+    let a = actors.get(name);
+    if (!a) {
+      a = { name, taggedNodes: 0, stateChanges: 0, events: [] };
+      actors.set(name, a);
+    }
+    return a;
+  };
+  const order = (n: EGraphNode) => n.points.find((p) => p.node_id !== undefined)?.node_id ?? 0;
+  const loc = (n: EGraphNode) => [...n.points].reverse().find((p) => p.location)?.location ?? undefined;
+
+  for (const n of g.nodes) {
+    const seenTags = new Set<string>();
+    for (const p of n.points) {
+      if (!p.tag) {
+        continue;
+      }
+      const [owner, ...rest] = String(p.tag).split(' : ');
+      if (owner === 'ExprEngine' || seenTags.has(String(p.tag))) {
+        continue;
+      }
+      seenTags.add(String(p.tag));
+      const a = actor(owner);
+      a.taggedNodes++;
+      a.events.push({
+        nodeId: n.id,
+        order: p.node_id ?? order(n),
+        kind: 'tag',
+        detail: [rest.join(' : '), summarizePoint(p)].filter(Boolean).join(' — '),
+        location: p.location ?? loc(n),
+      });
+    }
+    const mine = stateMessages(n.state);
+    const predId = preds.get(n.id);
+    const theirs = predId ? stateMessages(byId.get(predId)?.state) : new Map<string, string[]>();
+    for (const name of new Set([...mine.keys(), ...theirs.keys()])) {
+      const after = mine.get(name);
+      const before = theirs.get(name);
+      if (JSON.stringify(after ?? null) === JSON.stringify(before ?? null)) {
+        continue;
+      }
+      const a = actor(name);
+      a.stateChanges++;
+      a.events.push({
+        nodeId: n.id,
+        order: order(n),
+        kind: 'state',
+        detail: !before ? 'state created' : !after ? 'state removed' : 'state changed',
+        location: loc(n),
+        before,
+        after,
+      });
+    }
+  }
+  for (const a of actors.values()) {
+    a.events.sort((x, y) => x.order - y.order || (x.kind === 'tag' ? -1 : 1));
+  }
+  return [...actors.values()].sort((x, y) => y.taggedNodes + y.stateChanges - (x.taggedNodes + x.stateChanges));
+}

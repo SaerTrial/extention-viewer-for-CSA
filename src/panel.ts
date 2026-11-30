@@ -1,7 +1,36 @@
 import * as vscode from 'vscode';
 import type { FileOptions } from './clangRunner';
+import type { DebugCheckerCoverage } from './debugCheckers';
 import type { AnalyzerConfigOption, OptionSet } from './options';
-import type { CallGraphEdge, CfgBlock, Diagnostic, EGraphNode, LivenessEntry } from './parsers';
+import type {
+  BugReport,
+  CallGraphEdge,
+  CfgBlock,
+  CheckerActor,
+  CheckerInfo,
+  Diagnostic,
+  EGraphNode,
+  FunctionStats,
+  LivenessEntry,
+  TraceLine,
+} from './parsers';
+
+export interface CheckerCatalog {
+  /** Every checker the configured clang knows (stable, alpha, developer). */
+  all: (CheckerInfo & { group: 'stable' | 'alpha' | 'developer' })[];
+  /** debug.* checkers and how the extension surfaces each one. */
+  debug: (DebugCheckerCoverage & { name: string; description: string; inThisClang: boolean })[];
+}
+
+export interface DebugRunResult {
+  checker: string;
+  functionName?: string;
+  command: string;
+  exitCode: number | null;
+  reports: BugReport[];
+  trace?: TraceLine[];
+  output: string;
+}
 
 export interface OptionsModel {
   workspaceRoot?: string;
@@ -37,8 +66,16 @@ export interface InspectorModel {
     dot: string;
     nodes: EGraphNode[];
     edges: [string, string][];
+    actors: CheckerActor[];
+    trimmed: boolean;
   };
   diagnostics: Diagnostic[];
+  reports: BugReport[];
+  stats: FunctionStats[];
+  printStates: unknown[];
+  /** Checkers in the exploded-graph run for this file. */
+  pathCheckers: string[];
+  catalog: CheckerCatalog;
   raw: { name: string; command: string; exitCode: number | null; output: string }[];
 }
 
@@ -127,6 +164,11 @@ export class InspectorPanel {
 
   setLoading(text: string) {
     this.post({ type: 'loading', text });
+  }
+
+  /** Send an arbitrary message to the webview (queued until it is ready). */
+  send(msg: unknown) {
+    this.post(msg);
   }
 
   setOptions(options: OptionsModel) {

@@ -12,6 +12,7 @@ import {
   readCompileCommands,
 } from './clangRunner';
 import { buildCtuIndex } from './ctu';
+import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import {
   AnalyzerConfigOption,
@@ -24,15 +25,23 @@ import {
   parseAnalyzerConfigHelp,
   saveOptions,
 } from './options';
-import { InspectorModel, InspectorPanel, OptionsModel } from './panel';
+import { CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
 import {
+  BugReport,
+  checkerActivity,
+  groupReports,
   parseAnalyzedFunctions,
   parseCallGraphDump,
   parseCfgDump,
+  parseCheckerHelp,
   parseClangDiagnostics,
+  parseConfigDump,
   parseExplodedGraphDot,
   parseLivenessDump,
   parsePairsDump,
+  parsePrintStateDumps,
+  parseStats,
+  parseTrace,
 } from './parsers';
 
 let runner: ClangRunner | undefined;
@@ -40,6 +49,9 @@ let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
 let last: { uri: vscode.Uri; fn?: string } | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
+let catalogCache: CheckerCatalog | undefined;
+/** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
+let trimOverride: boolean | undefined;
 
 const SUPPORTED = new Set(['c', 'cpp', 'objective-c', 'objective-cpp', 'cuda']);
 
@@ -204,6 +216,40 @@ async function getConfigHelp(): Promise<AnalyzerConfigOption[]> {
   return configHelpCache;
 }
 
+async function getCheckerCatalog(): Promise<CheckerCatalog> {
+  if (!catalogCache) {
+    const help = await getRunner().checkerHelp();
+    const stable = parseCheckerHelp(help.stable).map((c) => ({ ...c, group: 'stable' as const }));
+    const alpha = parseCheckerHelp(help.alpha).map((c) => ({ ...c, group: 'alpha' as const }));
+    const developer = parseCheckerHelp(help.developer).map((c) => ({ ...c, group: 'developer' as const }));
+    const all = [...stable, ...alpha, ...developer].filter((c, i, a) => a.findIndex((x) => x.name === c.name) === i);
+    const debugNames = new Set([...developer.map((c) => c.name).filter((n) => n.startsWith('debug.')), ...Object.keys(DEBUG_CHECKERS)]);
+    catalogCache = {
+      all,
+      debug: [...debugNames].sort().map((name) => ({
+        name,
+        description: all.find((c) => c.name === name)?.description ?? '',
+        inThisClang: all.some((c) => c.name === name),
+        ...coverageFor(name),
+      })),
+    };
+  }
+  return catalogCache;
+}
+
+/** Checkers of the exploded-graph run for a file: per-file list or setting, plus debug.Stats. */
+function pathCheckersFor(file: string): { base: string[]; extra: string[] } {
+  const fo = fileOptionsFor(file);
+  return {
+    base: fo.checkers ?? readConfig(file).pathCheckers,
+    extra: defaultPathDebugCheckers(settings().get<boolean>('collectStats', true)),
+  };
+}
+
+function trimEnabled(): boolean {
+  return trimOverride ?? settings().get<boolean>('trimExplodedGraph', false);
+}
+
 async function optionsModel(file: string): Promise<OptionsModel> {
   const root = rootFor(file);
   const opts = safeLoadOptions(root);
@@ -236,7 +282,8 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
     }
   }
   const r = getRunner(file);
-  const trim = settings().get<boolean>('trimExplodedGraph', false);
+  const trim = trimEnabled();
+  const pathCheckers = pathCheckersFor(file);
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const fo = fileOptionsFor(file);
   last = { uri, fn };
@@ -259,7 +306,7 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         skip(r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo), empty),
         r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo),
         r.listFunctions(file, fo),
-        skip(r.runExplodedGraph(file, fn, trim, fo), { ...empty, dotPath: '' }),
+        skip(r.runExplodedGraph(file, fn, trim, fo, pathCheckers.extra), { ...empty, dotPath: '' }),
       ]);
       const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
 
@@ -299,12 +346,16 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
           dot: g.nodes.length > maxNodes ? '' : egraphToDot(g),
           nodes: g.nodes,
           edges: g.edges,
+          actors: checkerActivity(g),
+          trimmed: trim,
         };
       }
 
       const diags = parseClangDiagnostics(eg.stderr);
+      const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
+      const stats = parseStats(diags);
       if (fn) {
-        publishDiagnostics(uri, eg.cwd, diags);
+        publishDiagnostics(uri, eg.cwd, reports, stats);
       }
 
       const model: InspectorModel = {
@@ -331,6 +382,11 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
         egraph: egraphModel,
         diagnostics: diags,
+        reports,
+        stats,
+        printStates: parsePrintStateDumps(eg.stdout + '\n' + eg.stderr),
+        pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
+        catalog: await getCheckerCatalog(),
         options: await optionsModel(file),
         raw: Object.entries(runs).map(([name, res]) => ({
           name,
@@ -344,24 +400,50 @@ async function inspect(uri: vscode.Uri, fn: string | undefined, opts: { pushHist
   );
 }
 
-function publishDiagnostics(uri: vscode.Uri, cwd: string, diags: ReturnType<typeof parseClangDiagnostics>) {
+function publishDiagnostics(
+  uri: vscode.Uri,
+  cwd: string,
+  reports: BugReport[],
+  stats: ReturnType<typeof parseStats>,
+) {
   const byFile = new Map<string, vscode.Diagnostic[]>();
-  for (const d of diags) {
-    if (d.severity === 'note') {
-      continue;
-    }
-    const f = path.resolve(cwd, d.file);
-    const pos = new vscode.Position(Math.max(0, d.line - 1), Math.max(0, d.column - 1));
-    const diag = new vscode.Diagnostic(
-      new vscode.Range(pos, pos.translate(0, 1)),
-      d.message,
-      d.checker?.startsWith('debug.') ? vscode.DiagnosticSeverity.Information : vscode.DiagnosticSeverity.Warning,
-    );
-    diag.source = d.checker ? `CSA ${d.checker}` : 'CSA';
+  const push = (file: string, d: vscode.Diagnostic) => {
+    const f = path.resolve(cwd, file);
     if (!byFile.has(f)) {
       byFile.set(f, []);
     }
-    byFile.get(f)!.push(diag);
+    byFile.get(f)!.push(d);
+  };
+  const pos = (line: number, col: number) => new vscode.Position(Math.max(0, line - 1), Math.max(0, col - 1));
+  for (const rep of reports) {
+    const p = pos(rep.line, rep.column);
+    const diag = new vscode.Diagnostic(
+      new vscode.Range(p, p.translate(0, 1)),
+      rep.message,
+      rep.checker?.startsWith('debug.') ? vscode.DiagnosticSeverity.Information : vscode.DiagnosticSeverity.Warning,
+    );
+    diag.source = rep.checker ? `CSA ${rep.checker}` : 'CSA';
+    // The bug path, step by step, shows up under the warning in the Problems view.
+    diag.relatedInformation = rep.path.map(
+      (n, i) =>
+        new vscode.DiagnosticRelatedInformation(
+          new vscode.Location(vscode.Uri.file(path.resolve(cwd, n.file)), pos(n.line, n.column)),
+          `${i + 1}. ${n.message}`,
+        ),
+    );
+    push(rep.file, diag);
+  }
+  for (const st of stats) {
+    for (const sp of st.sinkPoints) {
+      const p = pos(sp.line, sp.column);
+      const diag = new vscode.Diagnostic(
+        new vscode.Range(p, p.translate(0, 1)),
+        `The analyzer stopped exploring ${st.function} here: block visit limit (-analyzer-max-loop) reached (debug.Stats)`,
+        vscode.DiagnosticSeverity.Information,
+      );
+      diag.source = 'CSA debug.Stats';
+      push(sp.file, diag);
+    }
   }
   diagnostics.clear();
   for (const [f, list] of byFile) {
@@ -421,6 +503,82 @@ async function saveOptionsFromPanel(scope: 'file' | 'defaults', set: OptionSet, 
   } else {
     InspectorPanel.current?.setOptions(await optionsModel(last.uri.fsPath));
   }
+}
+
+/** Change some fields of this file's option set, keeping the rest. */
+async function patchFileOptions(file: string, patch: Partial<OptionSet>) {
+  const root = rootFor(file);
+  if (!root) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to save analyzer options.');
+    return;
+  }
+  const opts = safeLoadOptions(root);
+  const key = fileKey(root, file);
+  const next: OptionSet = { ...(opts.files?.[key] ?? {}) };
+  for (const [k, v] of Object.entries(patch) as [keyof OptionSet, unknown][]) {
+    if (v === undefined) {
+      delete next[k];
+    } else {
+      (next as Record<string, unknown>)[k] = v;
+    }
+  }
+  const cleaned = cleanOptionSet(next);
+  opts.files = opts.files ?? {};
+  if (cleaned) {
+    opts.files[key] = cleaned;
+  } else {
+    delete opts.files[key];
+  }
+  saveOptions(root, opts);
+}
+
+/** Run one debug checker on the current function on top of the path-sensitive checkers. */
+async function runDebugCheckerOnce(checker: string) {
+  const panel = InspectorPanel.current;
+  if (!last || !checker || !panel) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const cov = coverageFor(checker);
+  if (cov.coverage === 'replaced') {
+    panel.showTab(cov.tab ?? 'cfg');
+    return;
+  }
+  panel.send({ type: 'debugRunning', checker });
+  const r = getRunner(file);
+  const fo = fileOptionsFor(file);
+  const res =
+    cov.coverage === 'view' || cov.coverage === 'options'
+      ? await r.runDebugChecker(file, checker, cov.coverage === 'options' ? undefined : last.fn, fo)
+      : await r.runWithPathCheckers(file, [checker], cov.config ?? {}, last.fn, fo);
+  output.appendLine(`[${checker}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
+  const text = res.stdout + '\n' + res.stderr;
+  // Only this checker's reports: the path checkers' own reports are already in the Reports tab.
+  const reports = groupReports(parseClangDiagnostics(res.stderr)).filter((x) => x.checker === checker);
+  panel.send({
+    type: 'debugResult',
+    result: {
+      checker,
+      functionName: last.fn,
+      command: `cd ${res.cwd} && ${res.args.join(' ')}`,
+      exitCode: res.code,
+      reports,
+      trace: cov.coverage === 'trace' ? parseTrace(checker, text).slice(0, 20000) : undefined,
+      output: text.slice(0, 300_000),
+    },
+  });
+}
+
+/** debug.ConfigDumper: the effective -analyzer-config clang uses for this file. */
+async function dumpEffectiveConfig() {
+  const panel = InspectorPanel.current;
+  if (!last || !panel) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const res = await getRunner(file).runDebugChecker(file, 'debug.ConfigDumper', undefined, fileOptionsFor(file));
+  output.appendLine(`[debug.ConfigDumper] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
+  panel.send({ type: 'configDump', values: parseConfigDump(res.stdout + '\n' + res.stderr), exitCode: res.code, stderr: res.stderr.slice(0, 20000) });
 }
 
 async function buildCtu(): Promise<void> {
@@ -662,6 +820,32 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       }
       break;
     }
+    case 'runDebugChecker':
+      await runDebugCheckerOnce(String(msg.checker ?? ''));
+      break;
+    case 'configDump':
+      await dumpEffectiveConfig();
+      break;
+    case 'setTrim':
+      trimOverride = !!msg.value;
+      if (last) {
+        await inspect(last.uri, last.fn, { pushHistory: false, tab: 'egraph' });
+      }
+      break;
+    case 'setPathCheckers': {
+      // Per-file list of checkers for the exploded-graph run (empty = back to the setting).
+      if (!last) {
+        return;
+      }
+      const list = ((msg.checkers as string[] | undefined) ?? []).map((c) => c.trim()).filter(Boolean);
+      await patchFileOptions(last.uri.fsPath, { checkers: list.length ? list : undefined });
+      await inspect(last.uri, last.fn, { pushHistory: false, tab: typeof msg.tab === 'string' ? msg.tab : undefined });
+      break;
+    }
+    case 'copyExprInspectionSnippet':
+      await vscode.env.clipboard.writeText(EXPR_INSPECTION_SNIPPET);
+      vscode.window.showInformationMessage('CSA Inspector: clang_analyzer_* declarations copied to the clipboard.');
+      break;
     case 'openEGraphDot':
       if (typeof msg.path === 'string' && fs.existsSync(msg.path)) {
         await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: vscode.ViewColumn.One });
@@ -698,6 +882,12 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     vscode.commands.registerCommand('csaInspector.buildCtuIndex', buildCtu),
+    vscode.commands.registerCommand('csaInspector.showDebugCheckers', async () => {
+      if (!last) {
+        await inspectCmd(false)();
+      }
+      InspectorPanel.current?.showTab('debug');
+    }),
     vscode.commands.registerCommand('csaInspector.editFileOptions', async () => {
       if (!last) {
         await inspectCmd(false)();
@@ -724,6 +914,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('csaInspector.clangPath')) {
         configHelpCache = undefined;
+        catalogCache = undefined;
       }
     }),
     { dispose: () => runner?.dispose() },

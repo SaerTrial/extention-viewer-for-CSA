@@ -16,6 +16,19 @@
     optScope: 'file',
     optFilter: '',
     optDraft: null,
+    focusActor: '', // checker highlighted in the exploded graph
+    egOnlyFocus: false,
+    egPathFor: null, // node whose path from the root stays highlighted
+    egFocusPending: false,
+    report: { idx: 0, step: -1 }, // selected report and path step
+    actorSel: null,
+    debugSel: null,
+    debugResults: {},
+    debugRunning: null,
+    traceFilter: '',
+    configDump: null,
+    checkerDraft: null,
+    checkerSearch: '',
   };
 
   const TABS = [
@@ -24,7 +37,9 @@
     ['liveness', 'Liveness'],
     ['dominators', 'Dominators'],
     ['egraph', 'Exploded graph'],
-    ['diagnostics', 'Diagnostics'],
+    ['reports', 'Reports'],
+    ['checkers', 'Checkers'],
+    ['debug', 'Debug checkers'],
     ['options', 'Options'],
     ['raw', 'Raw'],
   ];
@@ -250,6 +265,17 @@
     const header = el('header', {},
       el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn' }, m.functionName)] : ' (translation unit)'),
     );
+    const st = (m.stats || []).find((x) => m.functionName && (x.function === m.functionName || x.function === m.functionName.replace(/\(.*$/, ''))) || (m.stats || [])[0];
+    if (st && m.functionName) {
+      const why = [
+        !st.emptyWorkList ? 'node budget ran out (max-nodes)' : null,
+        st.exhausted ? `block visit limit hit at ${st.sinkPoints.length} point${st.sinkPoints.length === 1 ? '' : 's'} (-analyzer-max-loop)` : null,
+      ].filter(Boolean);
+      header.append(el('span', {
+        class: 'badge ' + (st.budgetHit ? 'bad' : 'good'),
+        title: 'debug.Stats: ' + (st.budgetHit ? 'the analyzer stopped exploring some paths: ' + why.join('; ') + '. Unreachable counts then include blocks it never got to. Details in the Reports tab.' : 'every path was explored within budget.'),
+      }, `${st.totalBlocks} blocks · ${st.unreachableBlocks} not reached · ${st.budgetHit ? why.join(', ') : 'within budget'}`));
+    }
     const back = btn('← Back', () => post({ type: 'back' }), '', 'Go back to the previous function');
     back.disabled = !m.canGoBack;
     header.append(
@@ -260,9 +286,11 @@
       btn('↻ Re-run', () => post({ type: 'refresh' }), 'primary'),
     );
     const counts = {
-      diagnostics: m.diagnostics.filter((d) => d.severity !== 'note').length,
+      reports: (m.reports || []).length,
       egraph: m.egraph ? m.egraph.nodeCount : 0,
       callgraph: m.functions.length,
+      checkers: m.egraph ? m.egraph.actors.length : 0,
+      debug: m.catalog ? m.catalog.debug.filter((d) => d.inThisClang).length : 0,
     };
     const nav = el('nav', { class: 'tabs' },
       TABS.map(([id, label]) =>
@@ -271,14 +299,14 @@
       ),
     );
     const main = el('main', {});
-    const needsFn = ['cfg', 'liveness', 'dominators', 'egraph', 'diagnostics'];
+    const needsFn = ['cfg', 'liveness', 'dominators', 'egraph', 'reports', 'checkers'];
     if (!m.functionName && needsFn.includes(S.tab)) {
       main.append(el('div', { class: 'pane' },
         el('p', { class: 'note' }, 'No function selected. Double-click a function in the call graph, or pick one:'),
         functionList(m),
       ));
     } else {
-      const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, diagnostics: tabDiagnostics, options: tabOptions, raw: tabRaw }[S.tab];
+      const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
       main.append(fn(m));
     }
     app.append(header, nav, main);
@@ -474,9 +502,22 @@
     }
     const side = el('div', { class: 'side' });
     let view = null;
-    const label = (n) => {
-      const ids = n.points.map((p) => p.node_id).filter((x) => x !== undefined);
-      return `#${ids[0] ?? '?'}  state ${n.stateId ?? '?'}`;
+    const label = egLabel;
+    const actor = eg.actors.find((a) => a.name === S.focusActor);
+    const focusTag = new Set(actor ? actor.events.filter((e) => e.kind === 'tag').map((e) => e.nodeId) : []);
+    const focusState = new Set(actor ? actor.events.filter((e) => e.kind === 'state').map((e) => e.nodeId) : []);
+    const applyFocus = () => {
+      if (!view) return;
+      view.nodes().forEach((g) => {
+        const id = g.id.replace(/^eg-/, '');
+        g.classList.toggle('focus', focusTag.has(id));
+        g.classList.toggle('focus-state', focusState.has(id));
+      });
+    };
+    const markPath = (id) => {
+      if (!view) return;
+      view.nodes().forEach((g) => g.classList.remove('onpath'));
+      for (const x of pathToRoot(id)) { const g = view.node('eg-' + x); if (g) g.classList.add('onpath'); }
     };
     const pathToRoot = (id) => {
       const out = [];
@@ -504,11 +545,7 @@
       add(side, 
         el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, 'report')] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
         el('div', { class: 'actions' },
-          btn('Path from root', () => {
-            if (!view) return;
-            view.nodes().forEach((g) => g.classList.remove('onpath'));
-            for (const x of pathToRoot(id)) { const g = view.node('eg-' + x); if (g) g.classList.add('onpath'); }
-          }),
+          btn('Path from root', () => { S.egPathFor = id; markPath(id); }),
           btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })),
         ),
         nav(preds.get(id) || [], 'Predecessors'),
@@ -522,6 +559,9 @@
             p.location ? el('div', {}, link(`${shortLoc(p.location.file)}:${p.location.line}:${p.location.column}`, () => reveal(p.location))) : null,
             p.tag ? el('div', { class: 'note' }, 'tag: ' + p.tag) : null,
           ))),
+        stateOwners(n).length ? [el('h4', {}, 'Checker state'), stateOwners(n).map((cm) => el('div', { class: 'mono' },
+          link(cm.checker, () => { S.tab = 'checkers'; S.actorSel = cm.checker; render(); }),
+          el('pre', {}, (cm.messages || []).filter(Boolean).join('\n'))))] : null,
         el('h4', {}, 'Program state'),
         n.raw ? el('pre', {}, n.raw) : el('div', { class: 'json-tree' }, jsonTree(n.state, undefined, true)),
       );
@@ -542,22 +582,35 @@
       table.innerHTML = '';
       let shown = 0;
       for (const n of eg.nodes) {
-        const text = label(n) + ' ' + n.points.map((p) => `${p.kind} ${p.stmt_point_kind || ''} ${p.stmt_kind || ''} ${p.pretty || ''}`).join(' ');
+        const text = label(n) + ' ' + n.points.map((p) => `${p.kind} ${p.stmt_point_kind || ''} ${p.stmt_kind || ''} ${p.pretty || ''} ${p.tag || ''}`).join(' ');
         if (f && !text.toLowerCase().includes(f)) continue;
+        if (actor && S.egOnlyFocus && !focusTag.has(n.id) && !focusState.has(n.id)) continue;
         if (++shown > 500) {
           table.append(el('tr', {}, el('td', { class: 'note' }, 'More than 500 matches; refine the filter.')));
           break;
         }
         const last = n.points[n.points.length - 1] || {};
         table.append(el('tr', { 'data-id': n.id, class: S.selected.egraph === n.id ? 'sel' : '', onclick: () => select(n.id, true) },
-          el('td', {}, label(n), n.hasReport ? ' ⚠' : '', n.isSink ? ' ⊥' : ''),
+          el('td', {}, label(n), n.hasReport ? ' ⚠' : '', n.isSink ? ' ⊥' : '', focusTag.has(n.id) ? ' ●' : '', focusState.has(n.id) ? ' ◆' : ''),
           el('td', {}, `${last.kind || ''} ${last.stmt_point_kind || ''} ${last.pretty ? String(last.pretty).slice(0, 60) : ''}`),
         ));
       }
     };
     filterInput.addEventListener('input', () => { S.egFilter = filterInput.value; fillTable(); });
     fillTable();
-    const listBox = el('div', {}, el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;border-top:1px solid var(--border)' }, filterInput), el('div', { class: 'eg-list' }, table));
+    const onlyFocus = el('label', { style: 'white-space:nowrap', title: 'List only the nodes where the focused checker acted or its state changed' },
+      el('input', { type: 'checkbox', checked: S.egOnlyFocus || undefined, disabled: !actor || undefined, onchange: (e) => { S.egOnlyFocus = e.target.checked; fillTable(); } }), ' only focused');
+    const listBox = el('div', {}, el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;border-top:1px solid var(--border);flex-wrap:nowrap' }, filterInput, onlyFocus), el('div', { class: 'eg-list' }, table));
+    const reportNodes = eg.nodes.filter((n) => n.hasReport);
+    const toolbar = el('div', { class: 'subtabs' },
+      el('label', { title: 'Color the nodes where this checker made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
+        el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
+          el('option', { value: '' }, '(none)'),
+          eg.actors.map((a) => el('option', { value: a.name, selected: a.name === S.focusActor || undefined }, `${a.name} (${a.taggedNodes}● ${a.stateChanges}◆)`)))),
+      el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
+        el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
+      reportNodes.length ? el('span', { class: 'note' }, 'Report nodes: ', reportNodes.slice(0, 8).map((n) => [link(label(n), () => { S.egPathFor = n.id; select(n.id, true); markPath(n.id); }), ' '])) : null,
+    );
 
     let graphArea;
     if (eg.tooLarge) {
@@ -568,27 +621,259 @@
       view = graphView(eg.dot, {
         onClick: (id) => select(id.replace(/^eg-/, ''), false),
         onDblClick: (id) => select(id.replace(/^eg-/, ''), true),
-        onReady: () => { if (S.selected.egraph) showNode(S.selected.egraph); },
+        onReady: () => {
+          applyFocus();
+          if (S.selected.egraph) showNode(S.selected.egraph);
+          if (S.egPathFor) {
+            markPath(S.egPathFor);
+            if (S.egFocusPending) view.focus(view.node('eg-' + S.egPathFor));
+            S.egFocusPending = false;
+          }
+        },
       });
       graphArea = view.wrap;
     }
     showNode(S.selected.egraph);
-    return el('div', { class: 'split' }, el('div', { class: 'col' }, graphArea, listBox), side);
+    return el('div', { class: 'split' }, el('div', { class: 'col' }, toolbar, graphArea, listBox), side);
   }
 
-  // ---------- Diagnostics ----------
-  function tabDiagnostics(m) {
-    const list = m.diagnostics;
-    return el('div', { class: 'pane' },
-      el('p', { class: 'note' }, 'Warnings from the path-sensitive run (including debug.ExprInspection: clang_analyzer_eval / clang_analyzer_dump / …). They also appear in the Problems view.'),
-      list.length
-        ? el('table', {}, el('tr', {}, el('th', {}, 'Location'), el('th', {}, 'Message'), el('th', {}, 'Checker')),
-            list.map((d) => el('tr', {},
-              el('td', { class: 'mono' }, link(`${d.file}:${d.line}:${d.column}`, () => reveal(d))),
-              el('td', { class: 'mono' }, d.severity === 'note' ? el('span', { class: 'note' }, 'note: ' + d.message) : d.message),
-              el('td', { class: 'mono note' }, d.checker || ''))))
-        : el('p', {}, 'No diagnostics.'),
+  // ---------- shared helpers for checker views ----------
+  function egLabel(n) {
+    const ids = n.points.map((p) => p.node_id).filter((x) => x !== undefined);
+    return `#${ids[0] ?? '?'}  state ${n.stateId ?? '?'}`;
+  }
+  function stateOwners(n) {
+    const cm = n && n.state && n.state.checker_messages;
+    return Array.isArray(cm) ? cm : [];
+  }
+  /** The exploded-graph node that emitted a report: has_report and the same source line. */
+  function findReportNode(m, r) {
+    if (!m.egraph) return null;
+    const base = (f) => (f || '').replace(/^.*[\\/]/, '');
+    const hit = (n, strict) => n.points.some((p) => p.has_report && p.location && p.location.line === r.line && (!strict || base(p.location.file) === base(r.file)));
+    const cands = m.egraph.nodes.filter((n) => n.hasReport);
+    return cands.find((n) => hit(n, true)) || cands.find((n) => hit(n, false)) ||
+      cands.find((n) => n.points.some((p) => p.location && p.location.line === r.line)) || null;
+  }
+  function gotoEGraphNode(id, withPath) {
+    S.selected.egraph = id;
+    S.egPathFor = withPath ? id : null;
+    S.egFocusPending = true;
+    S.tab = 'egraph';
+    render();
+  }
+  const locText = (l) => `${shortLoc(l.file)}:${l.line}:${l.column}`;
+
+  // ---------- Reports ----------
+  function tabReports(m) {
+    const reports = m.reports || [];
+    const side = el('div', { class: 'side' });
+    const list = el('div', { class: 'pane' });
+    const st = m.stats || [];
+    S.report.idx = Math.min(S.report.idx, Math.max(0, reports.length - 1));
+
+    const showReport = () => {
+      side.innerHTML = '';
+      const r = reports[S.report.idx];
+      if (!r) {
+        add(side, el('p', { class: 'note' }, 'No reports for this function. Enable checkers in the Checkers tab, or add clang_analyzer_* calls (Debug checkers tab → debug.ExprInspection).'));
+        return;
+      }
+      const node = findReportNode(m, r);
+      const step = (i) => {
+        S.report.step = i;
+        const n = r.path[i];
+        if (n) reveal(n);
+        showReport();
+      };
+      add(side,
+        el('h3', {}, r.message),
+        el('div', { class: 'note mono' }, r.checker || r.severity, ' · ', link(locText(r), () => reveal(r))),
+        el('div', { class: 'actions' },
+          btn('◀ Prev step', () => step(Math.max(0, S.report.step - 1)), '', 'Previous step of the bug path (moves the editor)'),
+          btn('Next step ▶', () => step(Math.min(r.path.length - 1, S.report.step + 1)), 'primary', 'Next step of the bug path (moves the editor)'),
+          node ? btn('Show in exploded graph', () => gotoEGraphNode(node.id, true), '', 'Select the node that emitted this report and highlight a path to it from the root') :
+            el('span', { class: 'note', title: 'No node with has_report on this line (graph trimmed, too large, or report not path-sensitive)' }, 'no report node found'),
+        ),
+        el('h4', {}, r.path.length ? `Bug path (${r.path.length} steps)` : 'No path notes'),
+        el('ol', { class: 'steps mono' }, r.path.map((n, i) =>
+          el('li', { class: i === S.report.step ? 'cur' : '', onclick: () => step(i) },
+            el('span', { class: 'link' }, locText(n)), ' ', n.message))),
+      );
+    };
+
+    const byChecker = new Map();
+    for (const r of reports) byChecker.set(r.checker || r.severity, (byChecker.get(r.checker || r.severity) || 0) + 1);
+    add(list,
+      el('p', { class: 'note' }, 'Reports from the path-sensitive run, each with the path the analyzer took to it. They are also in the Problems view, with the path as related information.'),
+      byChecker.size ? el('div', { class: 'toolbar' }, [...byChecker].map(([k, v]) => el('span', { class: 'badge' }, `${k}: ${v}`))) : null,
+      reports.length
+        ? el('table', { class: 'reports' },
+            el('tr', {}, el('th', {}, 'Location'), el('th', {}, 'Message'), el('th', {}, 'Checker'), el('th', {}, 'Steps')),
+            reports.map((r, i) => el('tr', { class: i === S.report.idx ? 'sel' : '', onclick: () => { S.report = { idx: i, step: -1 }; render(); } },
+              el('td', { class: 'mono' }, locText(r)),
+              el('td', { class: 'mono' }, r.message),
+              el('td', { class: 'mono note' }, r.checker || ''),
+              el('td', { class: 'mono note' }, String(r.path.length)))))
+        : el('p', {}, 'No reports.'),
+      st.length ? [el('h3', {}, 'Analysis statistics (debug.Stats)'),
+        el('table', {}, el('tr', {}, el('th', {}, 'Function'), el('th', {}, 'CFG blocks'), el('th', {}, 'Not reached'), el('th', {}, 'Budget'), el('th', {}, 'Gave up at')),
+          st.map((x) => el('tr', {},
+            el('td', { class: 'mono' }, x.function), el('td', {}, String(x.totalBlocks)), el('td', {}, String(x.unreachableBlocks)),
+            el('td', { class: x.budgetHit ? 'warn' : '' }, [!x.emptyWorkList ? 'max-nodes ran out' : null, x.exhausted ? 'block visit limit' : null].filter(Boolean).join(', ') || 'ok'),
+            el('td', { class: 'mono' }, x.sinkPoints.length ? x.sinkPoints.map((p) => [link(locText(p), () => reveal(p)), ' ']) : '—'))))] : null,
+      (m.printStates || []).length ? [el('h3', {}, `clang_analyzer_printState() output (${m.printStates.length})`),
+        m.printStates.map((ps, i) => el('div', { class: 'json-tree' }, el('div', { class: 'note' }, `call #${i + 1}`), jsonTree(ps, undefined, i === 0)))] : null,
     );
+    showReport();
+    return el('div', { class: 'split' }, list, side);
+  }
+
+  // ---------- Checkers ----------
+  function tabCheckers(m) {
+    const all = (m.catalog && m.catalog.all) || [];
+    if (!S.checkerDraft) S.checkerDraft = [...m.pathCheckers];
+    const draft = S.checkerDraft;
+    const changed = JSON.stringify(draft) !== JSON.stringify(m.pathCheckers);
+    const chips = el('div', { class: 'chips' }, draft.map((c) =>
+      el('span', { class: 'chip mono' }, c, c === 'debug.Stats'
+        ? el('span', { class: 'note', title: 'Added automatically; turn off with csaInspector.collectStats' }, ' auto')
+        : el('span', { class: 'x', title: 'Remove', onclick: () => { S.checkerDraft = draft.filter((x) => x !== c); render(); } }, '×'))));
+    const search = el('input', { type: 'text', placeholder: `Add a checker or package (${all.length} known to this clang)…`, value: S.checkerSearch });
+    const results = el('div', { class: 'checker-results' });
+    const fill = () => {
+      results.innerHTML = '';
+      const q = S.checkerSearch.toLowerCase().trim();
+      if (!q) return;
+      const hits = all.filter((c) => (c.name + ' ' + c.description).toLowerCase().includes(q)).slice(0, 30);
+      add(results, hits.map((c) => el('div', { class: 'hit', onclick: () => { if (!draft.includes(c.name)) draft.push(c.name); S.checkerSearch = ''; render(); } },
+        el('b', { class: 'mono' }, c.name), ' ', c.group !== 'stable' ? el('span', { class: 'badge' }, c.group) : null, el('div', { class: 'note' }, c.description))));
+      if (!hits.length) add(results, el('div', { class: 'note' }, 'No match. Press Enter to add it as typed (e.g. a package such as "unix").'));
+    };
+    search.addEventListener('input', () => { S.checkerSearch = search.value; fill(); });
+    search.addEventListener('keydown', (e) => { if (e.key === 'Enter' && search.value.trim()) { draft.push(search.value.trim()); S.checkerSearch = ''; render(); } });
+    fill();
+
+    const actors = m.egraph ? m.egraph.actors : [];
+    if (!S.actorSel && actors.length) S.actorSel = actors[0].name;
+    const actor = actors.find((a) => a.name === S.actorSel);
+    const reportsOf = (name) => (m.reports || []).filter((r) => r.checker === name);
+
+    const timeline = el('div', { class: 'side wide' });
+    if (actor) {
+      const reps = reportsOf(actor.name);
+      add(timeline,
+        el('h3', { class: 'mono' }, actor.name),
+        el('p', { class: 'note' }, `${actor.taggedNodes} transitions tagged by it (●), ${actor.stateChanges} changes of its own state (◆), ${reps.length} reports. Events are in exploration order; click one to open it in the exploded graph.`),
+        el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
+        reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
+        el('h4', {}, `Timeline (${actor.events.length})`),
+        el('ol', { class: 'timeline mono' }, actor.events.slice(0, 400).map((e) =>
+          el('li', { class: e.kind },
+            el('span', { class: 'link', onclick: () => gotoEGraphNode(e.nodeId, true) }, (e.kind === 'tag' ? '● ' : '◆ ') + '#' + e.order),
+            e.location ? [' ', link(locText(e.location), () => reveal(e.location))] : null,
+            ' ', e.detail,
+            e.kind === 'state' ? diffView(e.before || [], e.after || []) : null))),
+        actor.events.length > 400 ? el('p', { class: 'note' }, `${actor.events.length - 400} more events not shown.`) : null,
+      );
+    } else {
+      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph. Add checkers on the left and re-run.' : 'No exploded graph for this function.'));
+    }
+
+    const left = el('div', { class: 'pane narrow' },
+      el('h3', {}, 'Checkers in the path-sensitive run'),
+      el('p', { class: 'note' }, 'These run together with the exploded graph dump for this file. The list is saved per file in .vscode/csa-inspector.json.'),
+      chips,
+      search, results,
+      el('div', { class: 'toolbar', style: 'margin-top:6px' },
+        btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: S.checkerDraft.filter((c) => c !== 'debug.Stats'), tab: 'checkers' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
+        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Use csaInspector.pathSensitiveCheckers again')),
+      el('h3', {}, 'What each checker did'),
+      el('p', { class: 'note' }, 'Checkers seen in this exploded graph: as the tag of a transition, or as the owner of state in program_state.checker_messages. Modeling checkers often hold the state for the checker that reports (e.g. unix.Malloc reports, unix.DynamicMemoryModeling keeps the state).'),
+      actors.length ? el('table', {},
+        el('tr', {}, el('th', {}, 'Checker'), el('th', {}, '●'), el('th', {}, '◆'), el('th', {}, 'Reports')),
+        actors.map((a) => el('tr', { class: a.name === S.actorSel ? 'sel' : '', onclick: () => { S.actorSel = a.name; render(); } },
+          el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
+    );
+    return el('div', { class: 'split' }, left, timeline);
+  }
+
+  function diffView(before, after) {
+    const b = new Set(before), a = new Set(after);
+    const lines = [
+      ...before.filter((x) => !a.has(x)).map((x) => el('div', { class: 'del' }, '- ' + x)),
+      ...after.filter((x) => !b.has(x)).map((x) => el('div', { class: 'add' }, '+ ' + x)),
+    ];
+    return lines.length ? el('div', { class: 'diff' }, lines) : null;
+  }
+
+  // ---------- Debug checkers ----------
+  const COVERAGE_LABEL = { view: 'built-in view', replaced: 'replaced by a view', trace: 'trace', path: 'run with path checkers', options: 'Options tab' };
+  function tabDebug(m) {
+    const cat = (m.catalog && m.catalog.debug) || [];
+    if (!S.debugSel && cat.length) S.debugSel = cat.find((d) => d.coverage === 'trace' && d.inThisClang)?.name || cat[0].name;
+    const d = cat.find((x) => x.name === S.debugSel);
+    const inRun = new Set(m.pathCheckers);
+    const side = el('div', { class: 'side wide' });
+    if (d) {
+      const res = S.debugResults[d.name];
+      const canRun = d.inThisClang && (d.coverage === 'trace' || d.coverage === 'path');
+      add(side,
+        el('h3', { class: 'mono' }, d.name),
+        el('p', {}, d.summary),
+        d.description ? el('p', { class: 'note' }, 'clang: ', d.description) : null,
+        !d.inThisClang ? el('p', { class: 'warn' }, 'Your clang does not have this checker.') : null,
+        el('div', { class: 'actions' },
+          d.tab && d.tab !== 'reports' ? btn('Open ' + (TABS.find(([id]) => id === d.tab) || [, d.tab])[1], () => { S.tab = d.tab; render(); }, 'primary') : null,
+          canRun ? btn(S.debugRunning === d.name ? 'Running…' : (d.coverage === 'trace' ? 'Run trace on ' : 'Run once on ') + (m.functionName || 'this file'), () => post({ type: 'runDebugChecker', checker: d.name }), d.tab ? '' : 'primary') : null,
+          d.coverage === 'path' && d.inThisClang && !inRun.has(d.name) ? btn('Add to the run for this file', () => post({ type: 'setPathCheckers', checkers: [...m.pathCheckers.filter((c) => c !== 'debug.Stats'), d.name], tab: 'reports' }), '', 'Keep it in the exploded-graph run; its reports go to the Reports tab') : null,
+          d.coverage === 'path' && inRun.has(d.name) ? el('span', { class: 'badge good' }, 'in the run') : null,
+          d.name === 'debug.ExprInspection' ? btn('Copy clang_analyzer_* declarations', () => post({ type: 'copyExprInspectionSnippet' })) : null,
+        ),
+        canRun && !m.functionName ? el('p', { class: 'note' }, 'Pick a function first; traces run on one function.') : null,
+        res ? debugResultView(d, res) : null,
+      );
+    }
+    const table = el('table', {},
+      el('tr', {}, el('th', {}, 'Checker'), el('th', {}, 'How it is shown')),
+      cat.map((x) => el('tr', { class: (x.name === S.debugSel ? 'sel ' : '') + (x.inThisClang ? '' : 'missing'), onclick: () => { S.debugSel = x.name; render(); } },
+        el('td', { class: 'mono' }, x.name, inRun.has(x.name) ? ' ✓' : ''),
+        el('td', {}, el('span', { class: 'badge cov-' + x.coverage }, COVERAGE_LABEL[x.coverage] || x.coverage)))));
+    const left = el('div', { class: 'pane narrow' },
+      el('p', { class: 'note' }, `All debug checkers of your clang (${cat.filter((x) => x.inThisClang).length}), and how each one is shown here. ✓ = in the exploded-graph run for this file.`),
+      table);
+    return el('div', { class: 'split' }, left, side);
+  }
+
+  function debugResultView(d, res) {
+    const out = [el('h4', {}, `Result for ${res.functionName || 'the file'} (exit ${res.exitCode})`)];
+    if (res.trace) {
+      const filter = el('input', { type: 'text', placeholder: 'Filter lines…', value: S.traceFilter });
+      const box = el('div', { class: 'trace mono' });
+      const fill = () => {
+        box.innerHTML = '';
+        const f = S.traceFilter.toLowerCase();
+        let n = 0;
+        for (const t of res.trace) {
+          if (f && !t.text.toLowerCase().includes(f)) continue;
+          if (++n > 3000) { add(box, el('div', { class: 'note' }, 'More lines not shown; filter to narrow down.')); break; }
+          add(box, el('div', { style: `padding-left:${t.depth * 8}px`, class: t.text.startsWith('Returning ') ? 'ret' : /^--(BEGIN|END) FUNCTION--/.test(t.text) ? 'fnmark' : '' },
+            t.line ? [link('line ' + t.line, () => reveal({ file: '', line: t.line, column: 1 })), ' '] : null, t.text));
+        }
+        if (!n) add(box, el('div', { class: 'note' }, 'No output.'));
+      };
+      filter.addEventListener('input', () => { S.traceFilter = filter.value; fill(); });
+      fill();
+      out.push(el('div', { class: 'note' }, `${res.trace.length} lines`), filter, box);
+    }
+    if (res.reports.length) {
+      out.push(el('h4', {}, `${res.reports.length} reports`), el('ul', { class: 'plain mono' }, res.reports.slice(0, 500).map((r) =>
+        el('li', {}, link(locText(r), () => reveal(r)), ' ', r.message))));
+    } else if (!res.trace) {
+      out.push(el('p', { class: 'note' }, 'No reports from this checker.'));
+    }
+    out.push(el('details', {}, el('summary', {}, 'Command and raw output'), el('pre', { class: 'note' }, res.command), el('pre', {}, res.output)));
+    return out;
   }
 
   // ---------- Options ----------
@@ -607,7 +892,15 @@
     }
     const d = S.optDraft;
     const inherited = S.optScope === 'file' ? (o.defaults.analyzerConfig || {}) : {};
-    const byName = new Map(o.available.map((a) => [a.name, a]));
+    // Checker options (unix.Malloc:Optimistic, ...) are not in -analyzer-config-help;
+    // debug.ConfigDumper lists them, so they become editable once it has run.
+    const dumped = S.configDump ? S.configDump.values : {};
+    const available = [
+      ...o.available,
+      ...Object.keys(dumped).filter((k) => k.includes(':') && !o.available.some((a) => a.name === k))
+        .map((k) => ({ name: k, type: 'checker option', description: 'Checker option (from debug.ConfigDumper).', defaultValue: dumped[k] })),
+    ];
+    const byName = new Map(available.map((a) => [a.name, a]));
     const input = (a) => {
       const val = d.analyzerConfig[a.name] ?? '';
       const ph = inherited[a.name] !== undefined ? `project: ${inherited[a.name]}` : a.defaultValue !== undefined ? `default: ${a.defaultValue}` : '';
@@ -629,7 +922,7 @@
     const fillAll = () => {
       allBox.innerHTML = '';
       const f = S.optFilter.toLowerCase();
-      for (const a of o.available) {
+      for (const a of available) {
         if (o.featured.includes(a.name)) continue;
         if (f && !(a.name + ' ' + a.description).toLowerCase().includes(f)) continue;
         allBox.append(row(a));
@@ -661,6 +954,12 @@
         ' — this file ', o.fromCompileDb ? 'uses its compile command.' : el('span', { class: 'warn' }, 'is not in it; analyzed with no extra flags.')),
       el('h3', {}, 'Effective analyzer flags for this file'),
       el('pre', {}, [...effFlags, ...eff.cc1Args.map((x) => '-Xclang ' + x), ...eff.extraArgs].join('\n') || '(none: clang defaults)'),
+      el('div', { class: 'toolbar', style: 'margin-top:6px' },
+        btn(S.configDump ? 'Reload config from clang' : 'Show the config clang actually uses (debug.ConfigDumper)', () => post({ type: 'configDump' })),
+        S.configDump ? el('span', { class: 'note' }, `${Object.keys(dumped).length} values; checker options are now in the list below.`) : null),
+      S.configDump ? el('details', {}, el('summary', {}, 'Effective -analyzer-config (bold = set by you)'),
+        el('table', { class: 'mono' }, Object.entries(dumped).map(([k, v]) =>
+          el('tr', { class: eff.analyzerConfig[k] !== undefined ? 'opt-row set' : '' }, el('td', {}, k), el('td', {}, v))))) : null,
       el('h3', {}, 'Common options (inlining, budget, CTU)'),
       el('table', {}, featured.map(row)),
       el('div', { class: 'toolbar', style: 'margin-top:8px' },
@@ -675,7 +974,7 @@
       el('h3', {}, 'Extra -cc1 flags'),
       el('p', { class: 'note' }, 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.'),
       el('textarea', { oninput: (e) => { d.cc1Args = e.target.value; } }, d.cc1Args),
-      el('h3', {}, `All analyzer-config options (${o.available.length}, from this clang)`),
+      el('h3', {}, `All analyzer-config options (${available.length}, from this clang)`),
       filter,
       el('table', {}, allBox),
     );
@@ -702,7 +1001,12 @@
       if (!sameFn) {
         S.selected = {};
         S.optDraft = null;
+        S.debugResults = {};
+        S.report = { idx: 0, step: -1 };
+        S.egPathFor = null;
       }
+      if (!prev || prev.file !== msg.model.file) S.configDump = null;
+      S.checkerDraft = null;
       S.model = msg.model;
       if (msg.model.initialTab) S.tab = msg.model.initialTab;
       render();
@@ -715,6 +1019,18 @@
     } else if (msg.type === 'tab') {
       S.tab = msg.tab;
       render();
+    } else if (msg.type === 'debugRunning') {
+      S.debugRunning = msg.checker;
+      if (S.tab === 'debug') render();
+    } else if (msg.type === 'debugResult') {
+      S.debugRunning = null;
+      S.debugResults[msg.result.checker] = msg.result;
+      S.debugSel = msg.result.checker;
+      S.traceFilter = '';
+      if (S.tab === 'debug') render();
+    } else if (msg.type === 'configDump') {
+      S.configDump = { values: msg.values, exitCode: msg.exitCode };
+      if (S.tab === 'options') render();
     }
   });
   render();

@@ -11,13 +11,20 @@ import { buildCtuIndex } from '../src/ctu';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from '../src/dot';
 import { effectiveOptions, parseAnalyzerConfigHelp } from '../src/options';
 import {
+  checkerActivity,
+  groupReports,
   parseAnalyzedFunctions,
   parseCallGraphDump,
   parseCfgDump,
+  parseCheckerHelp,
   parseClangDiagnostics,
+  parseConfigDump,
   parseExplodedGraphDot,
   parseLivenessDump,
   parsePairsDump,
+  parsePrintStateDumps,
+  parseStats,
+  parseTrace,
 } from '../src/parsers';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -182,5 +189,99 @@ describe('CTU', () => {
       },
     });
     assert.match(r.stderr, /CTU loaded AST file: .*other\.c\.ast/);
+  });
+});
+
+describe('debug checker coverage', () => {
+  it('knows every debug checker of this clang and every one in the DebugChecks docs', async () => {
+    const { DEBUG_CHECKERS } = await import('../src/debugCheckers');
+    const help = await runner.checkerHelp();
+    const dev = parseCheckerHelp(help.developer).map((c) => c.name).filter((n) => n.startsWith('debug.'));
+    assert.ok(dev.length >= 14, `found ${dev.length} debug checkers`);
+    assert.deepEqual(dev.filter((n) => !(n in DEBUG_CHECKERS)), [], 'debug checkers without a coverage entry');
+    // The list on https://clang.llvm.org/docs/analyzer/developer-docs/DebugChecks.html
+    const documented = [
+      'debug.DumpCallGraph', 'debug.ViewCallGraph', 'debug.DumpCFG', 'debug.ViewCFG', 'debug.DumpDominators',
+      'debug.DumpLiveVars', 'debug.DumpLiveExprs', 'debug.ViewExplodedGraph', 'debug.DumpCalls', 'debug.DumpTraversal',
+      'debug.TaintTest', 'debug.ExprInspection', 'debug.Stats', 'debug.ReportStmts',
+    ];
+    assert.deepEqual(documented.filter((n) => !(n in DEBUG_CHECKERS)), []);
+    const all = [...parseCheckerHelp(help.stable), ...parseCheckerHelp(help.alpha)];
+    assert.ok(all.some((c) => c.name === 'unix.Malloc'));
+    assert.ok(all.some((c) => c.name === 'core.UndefinedBinaryOperatorResult' && c.description.length > 0));
+  });
+});
+
+describe('checker behavior', () => {
+  const file = () => path.join(fixtures, 'leak.c');
+  const fo = { analyzerConfig: {}, cc1Args: [], extraArgs: [], checkers: ['core', 'unix.Malloc', 'debug.ExprInspection'] };
+
+  it('groups a report with its bug path, collects stats and printState output', async () => {
+    const r = await runner.runExplodedGraph(file(), 'process', false, fo, ['debug.Stats']);
+    const diags = parseClangDiagnostics(r.stderr);
+    const reports = groupReports(diags).filter((x) => x.checker !== 'debug.Stats');
+    const leak = reports.find((x) => x.checker === 'unix.Malloc');
+    assert.ok(leak, 'leak reported');
+    assert.match(leak!.message, /leak/i);
+    assert.ok(leak!.path.length >= 3, 'has path notes');
+    assert.ok(leak!.path.some((n) => /allocated/i.test(n.message)));
+    const stats = parseStats(diags);
+    assert.equal(stats.length, 1);
+    assert.equal(stats[0].function, 'process');
+    assert.ok(stats[0].totalBlocks > 3);
+    assert.equal(stats[0].exhausted, false);
+    const states = parsePrintStateDumps(r.stdout + '\n' + r.stderr) as any[];
+    assert.ok(states.length >= 1);
+    assert.ok('store' in states[0]);
+
+    const g = parseExplodedGraphDot(fs.readFileSync(r.dotPath, 'utf8'));
+    const actors = checkerActivity(g);
+    const modeling = actors.find((a) => a.name === 'unix.DynamicMemoryModeling');
+    assert.ok(modeling && modeling.stateChanges >= 1, 'malloc state changes are tracked');
+    assert.ok(modeling!.events.some((e) => e.kind === 'state' && e.after?.some((l) => /Allocated/.test(l))));
+    assert.ok(actors.some((a) => a.name === 'MallocChecker' && a.taggedNodes >= 1), 'leak transition tagged');
+    assert.ok(!actors.some((a) => a.name === 'ExprEngine'));
+    assert.ok(g.nodes.some((n) => n.hasReport));
+  });
+
+  it('a tight budget shows up as exhausted with sink points', async () => {
+    const r = await runner.runExplodedGraph(path.join(fixtures, 'sample.c'), 'compute', false,
+      { ...fo, analyzerConfig: { 'max-nodes': '20' } }, ['debug.Stats']);
+    const stats = parseStats(parseClangDiagnostics(r.stderr));
+    assert.equal(stats[0]?.emptyWorkList, false, 'stopped with work left');
+    assert.equal(stats[0]?.budgetHit, true);
+    // A block visit limit instead produces sink points.
+    const r2 = await runner.run(path.join(fixtures, 'sample.c'), ['-analyzer-checker=core,debug.Stats', '-analyzer-max-loop', '1'], {
+      analyzeFunction: 'compute',
+    });
+    const s2 = parseStats(parseClangDiagnostics(r2.stderr));
+    assert.equal(s2[0]?.exhausted, true);
+    assert.ok(s2[0].sinkPoints.length >= 1);
+    assert.equal(s2[0].sinkPoints[0].line, 19);
+  });
+
+  it('traces calls, branches and checker callbacks', async () => {
+    const calls = await runner.runWithPathCheckers(file(), ['debug.DumpCalls'], {}, 'process', fo);
+    const ct = parseTrace('debug.DumpCalls', calls.stdout + calls.stderr);
+    assert.ok(ct.some((l) => /^malloc\(n\)/.test(l.text)));
+    assert.ok(ct.some((l) => l.text.startsWith('Returning ')));
+    assert.ok(!ct.some((l) => /program_state|"store"/.test(l.text)), 'printState output is not part of the trace');
+    const trav = await runner.runWithPathCheckers(file(), ['debug.DumpTraversal'], {}, 'process', fo);
+    const tt = parseTrace('debug.DumpTraversal', trav.stdout + trav.stderr);
+    assert.deepEqual(tt.filter((l) => l.line).map((l) => `${l.line} ${l.text}`).slice(0, 2), ['9 IfStmt', '11 IfStmt']);
+    const order = await runner.runWithPathCheckers(file(), ['debug.AnalysisOrder'], { 'debug.AnalysisOrder:*': 'true' }, 'process', fo);
+    const ot = parseTrace('debug.AnalysisOrder', order.stdout + order.stderr);
+    assert.ok(ot.some((l) => /^PreCall \(malloc\)/.test(l.text)));
+    assert.ok(ot.some((l) => l.text === 'EndFunction'));
+  });
+
+  it('dumps the effective config including what we set', async () => {
+    const r = await runner.runDebugChecker(file(), 'debug.ConfigDumper', undefined, {
+      ...fo,
+      analyzerConfig: { 'max-inlinable-size': '7' },
+    });
+    const cfg = parseConfigDump(r.stdout + r.stderr);
+    assert.equal(cfg['max-inlinable-size'], '7');
+    assert.ok(Object.keys(cfg).some((k) => k.includes(':')), 'includes checker options');
   });
 });

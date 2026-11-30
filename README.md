@@ -12,7 +12,15 @@ in a panel beside your code.
 | CFG (with liveness inside each block) | `debug.DumpCFG`, `debug.DumpLiveVars`, `debug.DumpLiveExprs` |
 | Dominators, post-dominators, control dependencies | `debug.DumpDominators`, `debug.DumpPostDominators`, `debug.DumpControlDependencies` |
 | Exploded graph and program states | `-analyzer-dump-egraph` (the same data `debug.ViewExplodedGraph` shows) |
-| Diagnostics, including `clang_analyzer_eval` / `clang_analyzer_dump` | `debug.ExprInspection` and any other checker you enable |
+| Bug reports with their path, stepped through in the editor | the path-sensitive run (`-analyzer-output=text` notes) |
+| What each checker did: tagged transitions and changes to its own state | exploded graph tags and `program_state.checker_messages` |
+| Call, branch and checker-callback traces | `debug.DumpCalls`, `debug.DumpTraversal`, `debug.AnalysisOrder` |
+| Budget and coverage per function, and where the analyzer gave up | `debug.Stats` |
+| The `-analyzer-config` clang actually used, checker options included | `debug.ConfigDumper` |
+| `clang_analyzer_eval` / `dump` / `printState` / … results | `debug.ExprInspection` and the other `debug.*` helpers |
+
+Every `debug.*` checker of your clang is listed in the **Debug checkers** tab. See
+[Debug checker coverage](#debug-checker-coverage) for how each one is shown.
 
 ## Using it
 
@@ -44,6 +52,27 @@ in a panel beside your code.
   `csaInspector.maxExplodedGraphNodes` nodes, only the searchable list is shown.
 * Every graph pans by dragging and zooms with the mouse wheel. Saving the file
   re-runs the analysis.
+
+### Understanding what a checker does
+
+* **Checkers**: choose the checkers that run with the exploded graph for this file
+  (search covers every stable, alpha and developer checker of your clang). The
+  list of checkers that left a trace in the exploded graph shows, for each one, a
+  timeline of the transitions it tagged (●) and every change of its own state
+  (◆, shown as a diff of its `checker_messages`, e.g. MallocChecker's `Allocated →
+  Released`). Click an event to open that node in the exploded graph. Modeling
+  checkers often keep the state for the checker that reports, for example
+  `unix.DynamicMemoryModeling` for `unix.Malloc`.
+* **Reports**: every report with its bug path. *Next step* / *Prev step* move the
+  editor along the path. *Show in exploded graph* selects the node that emitted
+  the report and highlights a path to it from the root. The Problems view gets
+  the same path as related information. Below the reports are the `debug.Stats`
+  numbers and any `clang_analyzer_printState()` output as a state tree.
+* **Exploded graph**: *Focus checker* colors the nodes where a checker acted (blue)
+  or changed its state (purple). *Only paths to reports* re-runs with `-trim-egraph`.
+* The header shows `debug.Stats` for the function: CFG blocks, blocks not
+  reached, and whether the node budget (`max-nodes`) or the block visit limit
+  (`-analyzer-max-loop`) cut exploration short.
 
 ## Analyzer options per file
 
@@ -113,13 +142,38 @@ remote host needs no Graphviz.
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
 | `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |
-| `csaInspector.trimExplodedGraph` | `false` | pass `-trim-egraph` |
+| `csaInspector.trimExplodedGraph` | `false` | pass `-trim-egraph` (also a toggle in the Exploded graph tab) |
+| `csaInspector.collectStats` | `true` | add `debug.Stats` to the exploded-graph run |
 | `csaInspector.maxExplodedGraphNodes` | `2000` | above this, show the node list only |
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
 | `csaInspector.timeoutSeconds` | `120` | per clang run |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | `clang-extdef-mapping` | for the CTU index |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel AST dumps |
+
+## Debug checker coverage
+
+The **Debug checkers** tab lists the `debug.*` checkers your clang reports in
+`-analyzer-checker-help-developer`, so checkers that exist only in newer or
+patched clangs show up too. Those can still be run on the current function; you
+then see their output and their reports.
+
+| Checker | How it is shown |
+| --- | --- |
+| `debug.DumpCallGraph` | Call graph tab |
+| `debug.DumpCFG` | CFG tab |
+| `debug.DumpDominators`, `debug.DumpPostDominators`, `debug.DumpControlDependencies` | Dominators tab, and in each CFG block's details |
+| `debug.DumpLiveVars`, `debug.DumpLiveExprs` | Liveness tab, and inside each CFG block |
+| `debug.ViewCFG`, `debug.ViewCallGraph`, `debug.ViewExplodedGraph` | Replaced by the CFG, Call graph and Exploded graph tabs. They are not run, because they open an external viewer, which won't work on a remote host. |
+| `debug.DumpCalls` | Trace: each evaluated call, indented by stack depth, with its return value |
+| `debug.DumpTraversal` | Trace: branch statements in visiting order, linked to source lines |
+| `debug.AnalysisOrder` | Trace: every checker callback in order (runs with `debug.AnalysisOrder:*=true`) |
+| `debug.ExprInspection` | On by default. Results are in the Reports tab, and `printState` output is a state tree. *Copy clang_analyzer_\* declarations* gives you the prototypes. |
+| `debug.Stats` | On by default (`csaInspector.collectStats`). Shown in the header and the Reports tab, and sink points go to the Problems view. |
+| `debug.ConfigDumper` | Options tab: the effective `-analyzer-config`. Checker options (`unix.DynamicMemoryModeling:Optimistic`, …) become editable. |
+| `debug.TaintTest` | Run once, or add to the run. Tainted expressions show up as reports. It needs a taint checker in the run. |
+| `debug.ReportStmts` | Run once, or add to the run. Gives one report per statement. |
+| `debug.ErrnoTest`, `debug.DebugContainerModeling`, `debug.DebugIteratorModeling`, `debug.StdCLibraryFunctionsTester`, `debug.StreamTester` | Add to the run. Their test helpers report in the Reports tab. |
 
 ## How it runs clang
 

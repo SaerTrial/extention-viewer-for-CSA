@@ -247,10 +247,11 @@ export class ClangRunner {
     analyzeFunction: string | undefined,
     trim: boolean,
     fileOptions?: FileOptions,
+    extraCheckers: string[] = [],
   ): Promise<RunResult & { dotPath: string }> {
-    const dotPath = this.tempFile(`egraph-${Date.now()}.dot`);
-    const checkers = fileOptions?.checkers ?? this.cfg.pathCheckers;
-    const flags = [...checkers.map((c) => `-analyzer-checker=${c}`), `-analyzer-dump-egraph=${dotPath}`];
+    const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
+    const checkers = [...new Set([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers])];
+    const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`];
     if (trim) {
       flags.push('-trim-egraph');
     }
@@ -260,10 +261,41 @@ export class ClangRunner {
 
   /** `clang -cc1 -analyzer-config-help` for the configured clang. */
   configHelp(): Promise<string> {
+    return this.cc1Help('-analyzer-config-help');
+  }
+
+  /** Checker lists: stable, alpha and developer (debug.*) checkers of the configured clang. */
+  async checkerHelp(): Promise<{ stable: string; alpha: string; developer: string }> {
+    const [stable, alpha, developer] = await Promise.all([
+      this.cc1Help('-analyzer-checker-help'),
+      this.cc1Help('-analyzer-checker-help-alpha'),
+      this.cc1Help('-analyzer-checker-help-developer'),
+    ]);
+    return { stable, alpha, developer };
+  }
+
+  private cc1Help(flag: string): Promise<string> {
     return new Promise((resolve) => {
-      execFile(this.cfg.clangPath, ['-cc1', '-analyzer-config-help'], { maxBuffer: 16 * 1024 * 1024 }, (_e, so, se) =>
-        resolve(so + se),
-      );
+      execFile(this.cfg.clangPath, ['-cc1', flag], { maxBuffer: 16 * 1024 * 1024 }, (_e, so, se) => resolve(so + se));
     });
+  }
+
+  /**
+   * Run extra checkers on top of the path-sensitive checkers, so the engine
+   * explores exactly as in the exploded-graph run (checkers can split states).
+   */
+  runWithPathCheckers(
+    file: string,
+    extraCheckers: string[],
+    extraConfig: Record<string, string>,
+    analyzeFunction: string | undefined,
+    fileOptions?: FileOptions,
+  ): Promise<RunResult> {
+    const checkers = [...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers];
+    const fo: FileOptions = {
+      ...(fileOptions ?? NO_FILE_OPTIONS),
+      analyzerConfig: { ...(fileOptions?.analyzerConfig ?? {}), ...extraConfig },
+    };
+    return this.run(file, [`-analyzer-checker=${[...new Set(checkers)].join(',')}`], { analyzeFunction, fileOptions: fo });
   }
 }
