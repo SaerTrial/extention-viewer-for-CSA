@@ -18,6 +18,7 @@ import type {
 import type { RunChanges } from './runDiff';
 import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
+import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -96,6 +97,14 @@ export interface InspectorModel {
     edges: [string, string][];
     actors: CheckerActor[];
     trimmed: boolean;
+    /** Stack frames: 0 is the inspected function, the others are inlined calls. */
+    frames: EGraphFrame[];
+    /** Node id → frame. */
+    nodeFrame: Record<string, number>;
+    /** Every call on the explored paths: inlined, not inlined, or modeled. */
+    sites: EGraphCallSite[];
+    /** Sources whose AST the analyzer loaded for CTU in this run. */
+    ctuLoaded: string[];
   };
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;

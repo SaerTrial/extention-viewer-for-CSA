@@ -23,8 +23,9 @@ import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex } from '../src/ctu';
+import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
-import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot, wrappedList } from '../src/dot';
+import { callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
 import {
   analysisTimeMs,
@@ -741,6 +742,160 @@ describe('CTU', () => {
     });
     assert.match(res.toolMissing ?? '', /ENOENT/);
     assert.equal(fs.existsSync(path.join(ctuDir, 'ast')), false);
+  });
+});
+
+describe('calls in the exploded graph', () => {
+  const cxx = () => path.join(fixtures, 'cxx.cpp');
+  type Calls = EGraphCalls & { g: ReturnType<typeof parseExplodedGraphDot>; reports: number; loaded: string[] };
+
+  /** The frames and call sites of one function of cxx.cpp, as the extension computes them. */
+  async function callsOf(t: TestContext, fn: string, ctuDir?: string): Promise<Calls | undefined> {
+    const fileOptions = ctuDir
+      ? { analyzerConfig: { 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': ctuDir, 'display-ctu-progress': 'true' }, cc1Args: [], extraArgs: [] }
+      : undefined;
+    const r = await runner.runExplodedGraph(cxx(), fn, false, fileOptions);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const g = parseExplodedGraphDot(dot);
+    assert.equal(g.nodes.filter((n) => n.raw).length, 0, `${fn}: every node label parses`);
+    const loaded = ctuLoadedSources(r.stderr);
+    const calls = egraphCalls(g, { top: fn.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, r.cwd, loaded) });
+    return { ...calls, g, loaded, reports: parseClangDiagnostics(r.stderr).filter((d) => d.checker === 'core.DivideZero').length };
+  }
+  const names = (c: EGraphCalls) => c.frames.map(frameName);
+  const site = (c: EGraphCalls, text: RegExp) => {
+    const s = c.sites.find((x) => text.test(x.text));
+    assert.ok(s, `no call site ${text} in ${c.sites.map((x) => x.text).join(' | ')}`);
+    return s;
+  };
+
+  it('puts every node in a frame, and frames in a tree', async (t) => {
+    for (const fn of ['virtual_known()', 'heap_object()', 'dtor_writes()', 'lambda_capture(int)']) {
+      const c = await callsOf(t, fn);
+      if (!c) return;
+      assert.equal(names(c)[0], fn.replace(/\(.*$/, ''));
+      assert.ok(c.g.nodes.every((n) => c.nodeFrame[n.id] !== undefined), `${fn}: a node without a frame`);
+      assert.equal(c.frames.reduce((a, f) => a + f.nodes, 0), c.g.nodes.length);
+      for (const f of c.frames.slice(1)) {
+        const parent = c.frames[f.parent!];
+        assert.ok(parent && parent.id < f.id && f.depth === parent.depth + 1, `${fn}: frame ${f.id}`);
+        assert.ok(f.enters.length > 0 && f.call, `${fn}: frame ${f.id} has no CallEnter`);
+      }
+    }
+  });
+
+  it('names inlined C++ calls: constructors, methods in headers, lambdas, templates, destructors', async (t) => {
+    const known = await callsOf(t, 'virtual_known()');
+    if (!known) return;
+    assert.ok(names(known).includes('geo::Square::Square') && names(known).includes('geo::Square::per_side'), names(known).join(', '));
+    const perSide = known.frames.find((f) => f.callee === 'geo::Square::per_side')!;
+    assert.match(perSide.body?.file ?? '', /cxx\.h$/);
+    assert.equal(perSide.foreign, undefined, 'a header of this translation unit is not CTU');
+    assert.equal(known.reports, 1);
+    assert.deepEqual([site(known, /per_side/).inlined.length, site(known, /per_side/).opaque.length], [1, 0]);
+
+    const lambda = await callsOf(t, 'lambda_capture(int)');
+    assert.ok(names(lambda!).some((n) => /operator\(\)/.test(n)), names(lambda!).join(', '));
+    const tmpl = await callsOf(t, 'template_int()');
+    assert.ok(names(tmpl!).some((n) => /^half_of/.test(n)), names(tmpl!).join(', '));
+    const dtor = await callsOf(t, 'dtor_writes()');
+    const d = dtor!.frames.find((f) => f.callee === 'Guard::~Guard');
+    assert.equal(d?.call?.kind, 'destructor');
+    assert.equal(dtor!.reports, 1, 'the write in the destructor is seen');
+  });
+
+  it('nests the box of a call made inside an inlined call', async (t) => {
+    const c = await callsOf(t, 'heap_object()');
+    if (!c) return;
+    const ctor = c.frames.find((f) => f.callee === 'geo::Square::Square')!;
+    const base = c.frames.find((f) => f.parent === ctor.id)!;
+    assert.ok(base, 'the base class constructor is a frame inside the constructor');
+    assert.equal(frameName(base), 'constructor');
+    const dot = egraphToDot(c.g, 4, c);
+    const inner = dot.indexOf(`subgraph cluster_f${base.id} `);
+    const outer = dot.indexOf(`subgraph cluster_f${ctor.id} `);
+    assert.ok(outer >= 0 && inner > outer);
+    assert.doesNotMatch(dot.slice(outer, inner), /^\s*\}$/m, 'the inner box opens before the outer one closes');
+    assert.match(frameLabel(ctor), /^geo::Square::Square\(\) {2}· {2}cxx\.h:\d+$/);
+    const svg = layout(dot);
+    assert.match(svg, new RegExp(`id="egf(-|&#45;)${ctor.id}" class="cluster"`));
+    assert.doesNotMatch(egraphToDot(c.g), /subgraph/, 'no boxes without the calls');
+  });
+
+  it('tells calls that were not inlined from inlined ones', async (t) => {
+    const unknown = await callsOf(t, 'via_unknown_pointer(int (*)(int), int)');
+    if (!unknown) return;
+    assert.equal(unknown.frames.length, 1);
+    const fnCall = site(unknown, /^fn\(x\)$/);
+    assert.deepEqual([fnCall.inlined.length, fnCall.opaque.length], [0, 1]);
+    assert.equal(unknown.reports, 0, 'the result is unknown: no division by zero');
+    assert.ok(unknown.g.nodes.some((n) => n.id === fnCall.opaque[0]));
+
+    const knownPtr = await callsOf(t, 'via_known_pointer()');
+    assert.deepEqual(names(knownPtr!), ['via_known_pointer', 'twice']);
+    assert.equal(knownPtr!.reports, 1);
+
+    // The dynamic type of the reference is unknown: clang either doesn't inline
+    // sides() or splits the path (inlined on one side, not on the other).
+    const virt = await callsOf(t, 'virtual_unknown(const geo::Shape &)');
+    assert.ok(site(virt!, /sides\(\)/).opaque.length >= 1);
+
+    const alloc = await callsOf(t, 'heap_object()');
+    assert.equal(site(alloc!, /Square/).kind === 'CXXNewExpr' || alloc!.sites.some((x) => x.kind === 'CXXNewExpr'), true);
+  });
+
+  it('without CTU, a callee in another file is not inlined', async (t) => {
+    const c = await callsOf(t, 'cross_tu(int)');
+    if (!c) return;
+    assert.equal(c.frames.length, 1);
+    assert.deepEqual([site(c, /scale/).inlined.length, site(c, /scale/).opaque.length], [0, 1]);
+    assert.equal(c.reports, 0);
+  });
+
+  it('with CTU, marks the calls whose body came from another translation unit', async (t) => {
+    const ctuDir = path.join(work, 'ctu-calls');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: path.join(work, 'compile_commands.json'), ctuDir, jobs: 2 });
+    if (res.toolMissing) {
+      t.skip(`set CSA_EXTDEF: ${res.toolMissing}`);
+      return;
+    }
+    assert.deepEqual(res.failures, []);
+    const c = await callsOf(t, 'cross_tu(int)', ctuDir);
+    if (!c) return;
+    assert.ok(c.loaded.some((f) => /cxx_util\.cpp$/.test(f)), c.loaded.join(', '));
+    const scale = c.frames.find((f) => f.callee === 'geo::scale')!;
+    assert.ok(scale, names(c).join(', '));
+    assert.equal(scale.foreign, true);
+    assert.match(scale.body?.file ?? '', /cxx_util\.cpp$/);
+    assert.match(scale.call?.loc?.file ?? '', /cxx\.cpp$/);
+    // Too large for CTU's first phase: evaluated conservatively there, inlined in the second.
+    assert.deepEqual([site(c, /scale/).inlined.length, site(c, /scale/).opaque.length], [1, 1]);
+    assert.equal(c.reports, 1, 'the division by zero needs the body of scale()');
+    assert.match(frameLabel(scale), /^geo::scale\(\) {2}· {2}cxx_util\.cpp:\d+ {2}· {2}CTU$/);
+    const dot = egraphToDot(c.g, 4, c);
+    assert.match(dot, new RegExp(`subgraph cluster_f${scale.id} \\{\\n[^\\n]*color="#d9822b"`));
+    assert.match(layout(dot), new RegExp(`id="egf(-|&#45;)${scale.id}" class="cluster"`));
+
+    const method = await callsOf(t, 'cross_tu_method()', ctuDir);
+    const byName = Object.fromEntries(method!.frames.map((f) => [frameName(f), f.foreign === true]));
+    assert.deepEqual([byName['Counter::step'], byName['Counter::value']], [true, false], 'step() is in cxx_util.cpp, value() in the header');
+    assert.equal(method!.reports, 1);
+
+    const virt = await callsOf(t, 'cross_tu_virtual()', ctuDir);
+    assert.ok(virt!.frames.some((f) => f.callee === 'geo::Polygon::Polygon' && f.foreign));
+    assert.ok(virt!.frames.some((f) => f.callee === 'geo::Polygon::sides' && f.foreign));
+    assert.equal(virt!.reports, 1);
+  });
+
+  it('reads which ASTs CTU loaded', () => {
+    const out = 'CTU loaded AST file: /p/.csa-ctu/ast/p/src/table.c.ast\nwarning: x\nCTU loaded AST file: /p/.csa-ctu/ast/p/lib/util.cpp.ast\n';
+    const loaded = ctuLoadedSources(out);
+    assert.deepEqual(loaded, ['/p/.csa-ctu/ast/p/src/table.c', '/p/.csa-ctu/ast/p/lib/util.cpp']);
+    assert.equal(isCtuSource('/p/src/table.c', '/p', loaded), true);
+    assert.equal(isCtuSource('src/table.c', '/p', loaded), true);
+    assert.equal(isCtuSource('/p/src/report.c', '/p', loaded), false);
+    assert.equal(isCtuSource('/p/src/table.c', '/p', []), false);
   });
 });
 

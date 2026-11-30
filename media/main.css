@@ -226,3 +226,11 @@ button.icon { padding: 2px 6px; }
 textarea.note-input { display: block; resize: vertical; font-family: inherit; }
 .notes-group { margin: 0 0 14px; max-width: 900px; }
 .notes-group h4 { margin: 10px 0 4px; font-weight: 600; }
+
+/* ---- calls in the exploded graph ---- */
+.badge.ctu { background: #d9822b66; color: inherit; }
+.eg-stack li { padding: 1px 0; }
+.eg-listtabs { display: inline-flex; flex: none; gap: 2px; margin-right: 6px; }
+.eg-listtabs button.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.eg-list.calls td { padding-right: 14px; white-space: nowrap; }
+.graph-wrap g.cluster text { font-weight: bold; }

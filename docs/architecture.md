@@ -46,7 +46,8 @@ binary.
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
 | `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
-| `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `cg-<name>`) |
+| `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
+| `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`) |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json` |
 | `src/toolchain.ts` | Checks what the configured clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
@@ -201,6 +202,39 @@ finds the sources of at least half the commands that point nowhere, and
 `mapCompileDb()` writes a copy with that prefix replaced in directories, files,
 arguments and outputs. The file is recorded with `useCompileDb()` and summarized
 from up to 20 distinct commands.
+
+### Calls in the exploded graph
+
+clang's dump gives a `CallEnter` point neither a callee nor a call site, so
+`egraphCalls()` puts them together from three things the dump does have:
+
+* A node's program state prints its stack for the node's first program point:
+  `environment.items[]`, innermost first, each with `lctx_id`, `calling`
+  (the qualified function name) and the `location` of its call site. An empty
+  environment prints as `null`, so not every node has one.
+* `CallEnter` pushes a frame and `CallExitEnd` pops one. The dump merges chains
+  of nodes into one, so a node can start in the caller and end in the callee.
+* The point after a call that was not inlined is tagged
+  `ExprEngine : Conservative eval call`.
+
+Frames are followed along the edges from the root. A `CallEnter` opens a
+provisional frame whose call is the point before it (`PreStmt` of the call
+expression, or `PreCall` with the declaration for an implicit call such as a
+destructor). When a later node prints its stack, the provisional frames are
+unified with the ones clang names by `lctx_id`. A frame no state ever named
+keeps the call's text (a trivial base class constructor, for example).
+
+The result is `frames` (a tree; 0 is the function the analysis started in),
+`nodeFrame` (node id → its deepest frame) and `sites` (one per call expression:
+the frames it was inlined as, the nodes where it was evaluated conservatively,
+and the nodes where it finished with neither). `egraphToDot()` draws each frame
+but the first as a nested `subgraph cluster_f<k>` with the id `egf-<k>`.
+
+A frame is CTU's when its body is in a source whose AST clang loaded: the
+exploded graph run sets `display-ctu-progress=true` when CTU is on, and
+`ctuLoadedSources()` reads the `CTU loaded AST file:` lines. The index keeps an
+AST at `<ctuDir>/ast/<absolute source path>.ast`, which is how
+`isCtuSource()` matches a body's file.
 
 ### Large exploded graphs
 

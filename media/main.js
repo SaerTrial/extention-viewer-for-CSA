@@ -19,6 +19,8 @@
     optDraft: null,
     focusActor: '', // checker highlighted in the exploded graph
     egOnlyFocus: false,
+    egList: 'nodes', // the list under the graph: 'nodes' or 'calls'
+    egCallFilter: 'all', // calls list: all, inlined, opaque (not inlined), ctu
     egPathFor: null, // node whose path from the root stays highlighted
     egFocusPending: false,
     report: { idx: 0, step: -1 }, // selected report and path step
@@ -746,6 +748,26 @@
       }
       return out;
     };
+    const frames = eg.frames || [];
+    const frameOf = (id) => frames[(eg.nodeFrame || {})[id] || 0];
+    const locLink = (loc) => (loc ? link(`${shortLoc(loc.file)}:${loc.line}:${loc.column}`, (e) => { e.stopPropagation(); reveal(loc); }) : null);
+    const ctuBadge = (f) => (f && f.foreign ? el('span', { class: 'badge ctu', title: 'Imported from another translation unit by CTU' }, 'CTU') : null);
+    // The call stack of a node: the inspected function, then each inlined call down to the node's frame.
+    const stackSection = (n) => {
+      if (frames.length < 2) return null;
+      const stack = [];
+      for (let f = frameOf(n.id); f; f = f.parent === undefined ? null : frames[f.parent]) stack.unshift(f);
+      return [
+        el('h4', {}, 'Call stack'),
+        el('ul', { class: 'plain mono eg-stack' }, stack.map((f, i) =>
+          el('li', { style: `padding-left:${i * 10}px` },
+            i ? '↳ ' : '',
+            f.enters.length ? link(egFrameName(f), () => select(f.enters[0], true)) : egFrameName(f),
+            ' ', ctuBadge(f),
+            f.call && f.call.loc ? el('div', { class: 'note' }, 'called at ', locLink(f.call.loc)) : null,
+            i && f.body ? el('div', { class: 'note' }, 'body at ', locLink(f.body)) : null))),
+      ];
+    };
     const showNode = (id) => {
       S.selected.egraph = id;
       side.innerHTML = '';
@@ -765,6 +787,7 @@
           btn('Open raw .dot', () => post({ type: 'openEGraphDot', path: eg.dotPath })),
         ),
         notesSection('egraph', id),
+        stackSection(n),
         nav(preds.get(id) || [], 'Predecessors'),
         nav(succs.get(id) || [], 'Successors'),
         el('h4', {}, `Program points (${n.points.length})`),
@@ -795,9 +818,11 @@
       if (loc && toSource) reveal(loc.location);
     }
 
-    const filterInput = el('input', { type: 'text', placeholder: 'Filter nodes: id, state id, statement text, kind…', value: S.egFilter });
+    const sites = eg.sites || [];
+    const showCalls = S.egList === 'calls' && sites.length > 0;
+    const filterInput = el('input', { type: 'text', placeholder: showCalls ? 'Filter calls: callee, expression, file…' : 'Filter nodes: id, state id, statement text, kind…', value: S.egFilter });
     const table = el('table', { class: 'mono' });
-    const fillTable = () => {
+    const fillNodes = () => {
       const f = S.egFilter.toLowerCase();
       const noted = notedIds('egraph');
       table.innerHTML = '';
@@ -817,12 +842,80 @@
         ));
       }
     };
+    // Each click on a chip goes to its next node: an inlined call's CallEnter, or the node after a call that was not inlined.
+    const cycle = {};
+    const chip = (key, cls, text, title, ids) => el('span', {
+      class: 'badge clickable ' + cls, title,
+      onclick: (e) => { e.stopPropagation(); cycle[key] = ((cycle[key] ?? -1) + 1) % ids.length; select(ids[cycle[key]], true); },
+    }, ids.length > 1 ? `${text} ×${ids.length}` : text);
+    const fillCalls = () => {
+      const f = S.egFilter.toLowerCase();
+      table.innerHTML = '';
+      let shown = 0;
+      for (const c of sites) {
+        const into = c.inlined.map((i) => frames[i]).filter(Boolean);
+        const enters = into.flatMap((fr) => fr.enters.slice(0, 1));
+        const ctu = into.some((fr) => fr.foreign);
+        if (S.egCallFilter === 'inlined' && !into.length) continue;
+        if (S.egCallFilter === 'opaque' && !c.opaque.length) continue;
+        if (S.egCallFilter === 'ctu' && !ctu) continue;
+        const name = egCallName(c, into[0]);
+        const body = into[0] && into[0].body;
+        const text = `${name} ${c.text} ${c.kind} ${c.loc ? c.loc.file : ''} ${body ? body.file : ''}`;
+        if (f && !text.toLowerCase().includes(f)) continue;
+        shown++;
+        const first = enters[0] || c.opaque[0] || c.modeled[0];
+        table.append(el('tr', { onclick: () => first && select(first, true) },
+          el('td', {},
+            enters.length ? chip(c.key + 'i', 'good', 'inlined', 'Inlined: its body is explored inside this graph. Click for its CallEnter node.', enters) : null,
+            enters.length && c.opaque.length ? ' ' : '',
+            c.opaque.length ? chip(c.key + 'o', 'warn', 'not inlined', 'Evaluated conservatively: the result is a fresh symbol, and what the call could reach is invalidated. Click for the node.', c.opaque) : null,
+            c.modeled.length ? chip(c.key + 'm', 'cov-none', 'modeled', 'Neither inlined nor conservative: a checker or the engine itself evaluated it. Click for the node.', c.modeled) : null),
+          el('td', {}, el('b', {}, name), ' ', ctuBadge(into[0]), el('span', { class: 'note' }, '  ' + egCallKind(c.kind))),
+          el('td', { class: 'note' }, 'in ', egFrameName(frames[c.caller] || frames[0] || {}), c.loc ? [' at ', locLink(c.loc)] : null),
+          el('td', { class: 'note' }, body ? ['body ', locLink(body)] : ''),
+        ));
+      }
+      if (!shown) table.append(el('tr', {}, el('td', { class: 'note' }, 'No calls match.')));
+    };
+    const fillTable = showCalls ? fillCalls : fillNodes;
     filterInput.addEventListener('input', () => { S.egFilter = filterInput.value; fillTable(); });
     fillTable();
     const onlyFocus = el('label', { style: 'white-space:nowrap', title: 'List only the nodes where the focused checker acted or its state changed' },
       el('input', { type: 'checkbox', checked: S.egOnlyFocus || undefined, disabled: !actor || undefined, onchange: (e) => { S.egOnlyFocus = e.target.checked; fillTable(); } }), ' only focused');
-    const listBox = el('div', { class: 'eg-listbox' }, el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;flex-wrap:nowrap' }, filterInput, onlyFocus), el('div', { class: 'eg-list' }, table));
+    const nInlined = sites.filter((c) => c.inlined.length).length;
+    const nOpaque = sites.filter((c) => c.opaque.length).length;
+    const nCtu = frames.filter((fr) => fr.foreign).length;
+    const callFilter = el('select', { title: 'Which calls to list', onchange: (e) => { S.egCallFilter = e.target.value; fillTable(); } },
+      [['all', `all (${sites.length})`], ['inlined', `inlined (${nInlined})`], ['opaque', `not inlined (${nOpaque})`], ['ctu', `from another file, CTU (${nCtu})`]]
+        .map(([v, t]) => el('option', { value: v, selected: S.egCallFilter === v || undefined }, t)));
+    const listMode = (mode, text, title) => el('button', { class: (showCalls ? 'calls' : 'nodes') === mode ? 'active' : '', title, onclick: () => { S.egList = mode; S.egFilter = ''; render(); } }, text);
+    const listTabs = sites.length
+      ? el('span', { class: 'eg-listtabs' },
+          listMode('nodes', 'Nodes', 'Every node of the graph'),
+          listMode('calls', `Calls (${sites.length})`, `${nInlined} inlined${nCtu ? ` (${nCtu} from another file by CTU)` : ''}, ${nOpaque} not inlined`))
+      : null;
+    const listBox = el('div', { class: 'eg-listbox' },
+      el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;flex-wrap:nowrap' }, listTabs, filterInput, showCalls ? callFilter : onlyFocus),
+      el('div', { class: 'eg-list' + (showCalls ? ' calls' : '') }, table));
     const reportNodes = eg.nodes.filter((n) => n.hasReport);
+    // Jump to a node with a bug report, and mark its path from the root.
+    const reportText = (n) => {
+      const p = [...n.points].reverse().find((x) => x.has_report) || n.points[n.points.length - 1] || {};
+      const loc = (p.location || ([...n.points].reverse().find((x) => x.location) || {}).location);
+      return [label(n), p.tag ? String(p.tag).split(' : ')[0] : '', p.pretty ? String(p.pretty).replace(/\s+/g, ' ').slice(0, 40) : '', loc ? `${shortLoc(loc.file)}:${loc.line}` : ''].filter(Boolean).join('  ·  ');
+    };
+    const reportPicker = el('select', {
+      class: 'eg-reports', title: 'Go to a node that has a bug report and highlight its path from the root',
+      onchange: (e) => {
+        const id = e.target.value;
+        e.target.value = '';
+        if (!id) return;
+        S.egPathFor = id;
+        select(id, true);
+        markPath(id);
+      },
+    }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n))));
     const toolbar = el('div', { class: 'subtabs' },
       el('label', { title: 'Color the nodes where this checker made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
         el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
@@ -870,6 +963,24 @@
   }
 
   // ---------- shared helpers for checker views ----------
+  // A frame's function: the name clang's stack gives it, or what its call says.
+  function egFrameName(f) {
+    if (f.callee) return f.callee;
+    const c = f.call;
+    if (!c) return '(call)';
+    if (c.kind === 'destructor' || c.kind === 'implicit call') return c.text;
+    if (/Construct|TemporaryObject|InheritedCtor/.test(c.kind)) return 'constructor';
+    return c.text || '(call)';
+  }
+  const CALL_KINDS = { CallExpr: 'call', CXXMemberCallExpr: 'method call', CXXOperatorCallExpr: 'operator call', CXXConstructExpr: 'constructor', CXXTemporaryObjectExpr: 'constructor', CXXInheritedCtorInitExpr: 'constructor', CXXNewExpr: 'operator new', CXXDeleteExpr: 'operator delete', ObjCMessageExpr: 'message' };
+  const egCallKind = (k) => CALL_KINDS[k] || k;
+  // What a call site is called in the list: the callee when a frame names it, else the expression.
+  function egCallName(c, frame) {
+    const ctor = /Construct|TemporaryObject|InheritedCtor/.test(c.kind);
+    if (frame && frame.callee) return ctor ? `${frame.callee}(${c.text})` : frame.callee;
+    if (ctor) return `constructor(${c.text})`;
+    return c.text || egCallKind(c.kind);
+  }
   function egLabel(n) {
     const ids = n.points.map((p) => p.node_id).filter((x) => x !== undefined);
     return `#${ids[0] ?? '?'}  state ${n.stateId ?? '?'}`;
@@ -899,23 +1010,6 @@
   // ---------- Reports ----------
   function tabReports(m) {
     const reports = m.reports || [];
-    // Jump to a node with a bug report, and mark its path from the root.
-    const reportText = (n) => {
-      const p = [...n.points].reverse().find((x) => x.has_report) || n.points[n.points.length - 1] || {};
-      const loc = (p.location || ([...n.points].reverse().find((x) => x.location) || {}).location);
-      return [label(n), p.tag ? String(p.tag).split(' : ')[0] : '', p.pretty ? String(p.pretty).replace(/\s+/g, ' ').slice(0, 40) : '', loc ? `${shortLoc(loc.file)}:${loc.line}` : ''].filter(Boolean).join('  ·  ');
-    };
-    const reportPicker = el('select', {
-      class: 'eg-reports', title: 'Go to a node that has a bug report and highlight its path from the root',
-      onchange: (e) => {
-        const id = e.target.value;
-        e.target.value = '';
-        if (!id) return;
-        S.egPathFor = id;
-        select(id, true);
-        markPath(id);
-      },
-    }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n))));
     const side = el('div', { class: 'side' });
     const list = el('div', { class: 'pane' });
     const st = m.stats || [];

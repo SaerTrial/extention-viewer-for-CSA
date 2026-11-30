@@ -153,7 +153,34 @@ selects its node and centers it; double-clicking a node in the graph also jumps
 to the source location, and so does each program point's location in the side
 panel. *Path from root* highlights how the analyzer got there. Red nodes carry
 a bug report and grey nodes are sinks. *only paths to reports* re-runs with
-`-trim-egraph`. *Open raw .dot* opens the file clang wrote.
+`-trim-egraph`. *Report nodes* lists the nodes with a bug report: choosing one
+selects it and highlights its path from the root. *Open raw .dot* opens the
+file clang wrote.
+
+#### Inlined calls
+
+The graph starts in the function you picked and goes into every call the
+analyzer inlined:
+
+* The nodes of an inlined call sit in a box labelled with the callee and where
+  its body is (`geo::scale()  ·  cxx_util.cpp:6`). Calls made inside it nest. A
+  box is one stack frame: one call site in one caller frame.
+* An orange box marked **CTU** is a call whose body came from another
+  translation unit's AST. Without CTU that call is not inlined at all.
+* The side panel shows the **call stack** of the selected node: each frame with
+  its call site and its body, both links, in whatever file they are.
+* **Calls**, next to *Nodes* under the graph, lists every call of the graph and
+  what the analyzer did with it: *inlined* (click for its `CallEnter` node),
+  *not inlined* (evaluated conservatively: the result is a fresh symbol and what
+  the call could reach is invalidated; click for that node), or *modeled* (a
+  checker or the engine evaluated it). The filter keeps the inlined ones, the
+  ones that were not, or the ones CTU brought in.
+
+One call can be both. With CTU, a callee in another file that is larger than
+`ipa-always-inline-size` is evaluated conservatively in the first phase and
+inlined in the second (`ctu-phase1-inlining`), so the graph has both paths. A
+virtual call whose dynamic type is not known is split the same way
+(`ipa=dynamic-bifurcate`).
 
 Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list is
 shown. With clang's default budget (`max-nodes=225000`) one function can write
@@ -306,6 +333,10 @@ with a button for the fix.
 
 `csaInspector.extdefMappingPath` must point to the `clang-extdef-mapping` that
 matches `csaInspector.clangPath`.
+
+With CTU on, the exploded graph run adds `display-ctu-progress=true`, and the
+calls whose body came from an AST clang loaded are marked **CTU** (see
+[Inlined calls](#inlined-calls)).
 
 ## Working over SSH
 

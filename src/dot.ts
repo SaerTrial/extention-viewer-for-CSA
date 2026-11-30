@@ -1,6 +1,7 @@
 // Turn parsed analyzer dumps into Graphviz dot source for the webview.
 
 import type { LivenessFacts } from './liveness';
+import { EGraphCalls, EGraphFrame, frameName } from './egraphCalls';
 import {
   CallGraphEdge,
   CfgFunction,
@@ -205,11 +206,28 @@ export function callGraphToDot(nodes: string[], edges: CallGraphEdge[], focus?: 
   return out.join('\n');
 }
 
-/** A compact exploded graph: one line per program point, colored sinks/reports. */
-export function egraphToDot(g: EGraph, maxPointsPerNode = 4): string {
+/** "…/src/table.c" → "table.c". */
+function baseName(file: string): string {
+  return file.replace(/^.*[\\/]/, '');
+}
+
+/** The label of an inlined call's box: callee, where its body is, and whether CTU imported it. */
+export function frameLabel(f: EGraphFrame): string {
+  const name = clip(frameName(f), 64);
+  const where = f.body ? `${baseName(f.body.file)}:${f.body.line}` : f.call?.loc ? `called at ${baseName(f.call.loc.file)}:${f.call.loc.line}` : '';
+  return [name.endsWith(')') || /operator/.test(name) ? name : `${name}()`, where, f.foreign ? 'CTU' : ''].filter(Boolean).join('  ·  ');
+}
+
+/**
+ * A compact exploded graph: one line per program point, colored sinks/reports.
+ * With `calls`, the nodes of each inlined call sit in a box (nested for nested
+ * calls); a call CTU imported from another translation unit gets an orange one.
+ */
+export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls): string {
   const out: string[] = [];
   out.push('digraph ExplodedGraph {');
   out.push(`  node [shape=box,style=filled,fillcolor="#f4f6fa",${FONT}];`);
+  const lines = new Map<number, string[]>();
   for (const n of g.nodes) {
     const pts = n.points.slice(0, maxPointsPerNode).map(summarizePoint);
     if (n.points.length > maxPointsPerNode) {
@@ -224,8 +242,34 @@ export function egraphToDot(g: EGraph, maxPointsPerNode = 4): string {
     } else if (n.isSink) {
       fill = '#c9c9c9';
     }
-    out.push(`  ${n.id} [id="eg-${n.id}",label=${q(label).replace(/\\\\l/g, '\\l')},fillcolor="${fill}"];`);
+    const frame = calls?.nodeFrame[n.id] ?? 0;
+    if (!lines.has(frame)) {
+      lines.set(frame, []);
+    }
+    lines.get(frame)!.push(`${n.id} [id="eg-${n.id}",label=${q(label).replace(/\\\\l/g, '\\l')},fillcolor="${fill}"];`);
   }
+  const kids = new Map<number, number[]>();
+  for (const f of calls?.frames ?? []) {
+    if (f.parent !== undefined) {
+      kids.set(f.parent, [...(kids.get(f.parent) ?? []), f.id]);
+    }
+  }
+  const emit = (frame: number, indent: string) => {
+    for (const l of lines.get(frame) ?? []) {
+      out.push(indent + l);
+    }
+    for (const k of kids.get(frame) ?? []) {
+      const f = calls!.frames[k];
+      out.push(`${indent}subgraph cluster_f${k} {`);
+      out.push(
+        `${indent}  id="egf-${k}"; label=${q(frameLabel(f))}; labeljust="l"; ${FONT.replace(',', '; ')}; style="rounded,filled"; ` +
+          (f.foreign ? 'color="#d9822b"; fillcolor="#fff4e5"; penwidth=1.5;' : 'color="#7a93c4"; fillcolor="#eef3fb";'),
+      );
+      emit(k, indent + '  ');
+      out.push(`${indent}}`);
+    }
+  };
+  emit(0, '  ');
   for (const [a, b] of g.edges) {
     out.push(`  ${a} -> ${b};`);
   }

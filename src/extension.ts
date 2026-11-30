@@ -21,6 +21,7 @@ import { buildCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
+import { ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
@@ -67,7 +68,8 @@ const LAYOUT_KEY = 'csaInspector.layout';
 let noteContext: (NoteContext & { root: string }) | undefined;
 let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
-let last: { uri: vscode.Uri; fn?: string } | undefined;
+/** cwd: the directory of the file's compile command; clang names other files relative to it. */
+let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
@@ -527,6 +529,11 @@ async function inspect(
   const pathCheckers = pathCheckersFor(file);
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const fo = fileOptionsFor(file);
+  // With CTU, have the analyzer name the ASTs it loads: that tells which inlined calls it imported.
+  const egFo: FileOptions =
+    fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true'
+      ? { ...fo, analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } }
+      : fo;
   last = { uri, fn };
 
   const panel = InspectorPanel.show(onWebviewMessage);
@@ -548,9 +555,12 @@ async function inspect(
         skip(r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo), empty),
         r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo),
         r.listFunctions(file, fo),
-        skip(r.runExplodedGraph(file, fn, trim, fo, pathCheckers.extra), { ...empty, dotPath: '' }),
+        skip(r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra), { ...empty, dotPath: '' }),
       ]);
       const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+      if (last?.uri.fsPath === file) {
+        last.cwd = cg.cwd;
+      }
 
       const alerts = fileAlerts(file, tc, list, fn ? [eg] : []);
 
@@ -588,19 +598,25 @@ async function inspect(
         if (bytes > EGRAPH_MAX_BYTES) {
           // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
           const counts = await countExplodedGraphFile(eg.dotPath);
-          egraphModel = { dotPath: eg.dotPath, nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim };
+          egraphModel = { dotPath: eg.dotPath, nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], ctuLoaded: [] };
         } else {
           g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
+          const ctuLoaded = ctuLoadedSources(eg.stderr);
+          const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
           egraphModel = {
             dotPath: eg.dotPath,
             nodeCount: g.nodes.length,
             tooLarge: g.nodes.length > maxNodes,
             drawLimit: maxNodes,
-            dot: g.nodes.length > maxNodes ? '' : egraphToDot(g),
+            dot: g.nodes.length > maxNodes ? '' : egraphToDot(g, 4, calls),
             nodes: g.nodes,
             edges: g.edges,
             actors: checkerActivity(g),
             trimmed: trim,
+            frames: calls.frames,
+            nodeFrame: calls.nodeFrame,
+            sites: calls.sites,
+            ctuLoaded,
           };
         }
         // Keep only the dot file of the views on screen (Open raw .dot); they can be large.
@@ -1311,9 +1327,10 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       const col = Number(msg.column ?? 1);
       let target = last?.uri;
       if (file) {
-        const base = last ? path.dirname(last.uri.fsPath) : '';
-        const abs = path.isAbsolute(file) ? file : path.resolve(base, file);
-        if (fs.existsSync(abs)) {
+        // A location in another file (a header, a function CTU imported) is relative to the compile command's directory.
+        const bases = path.isAbsolute(file) ? [''] : [last?.cwd, last && path.dirname(last.uri.fsPath), last && rootFor(last.uri.fsPath)];
+        const abs = bases.filter((b): b is string => b !== undefined).map((b) => path.resolve(b, file)).find((f) => fs.existsSync(f));
+        if (abs) {
           target = vscode.Uri.file(abs);
         }
       }

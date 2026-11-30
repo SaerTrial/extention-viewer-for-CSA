@@ -67,6 +67,8 @@ Fixtures (`test/fixtures/src`):
 | `cfgshapes.c` | a switch with 10 successors, a pruned `if (0)` edge, a noreturn block, a statement expression |
 | `lifetimes.cpp` | destructors, references, `operator=`, range-for |
 | `shapes.cpp` | qualified C++ names and overloads |
+| `cxx.cpp` | one function per C++ feature, through the exploded graph: virtual calls with a known and an unknown dynamic type, a lambda, a template, a destructor, `new`, `throw`, calls through a function pointer, and callees in another file |
+| `cxx_util.cpp`, `include/cxx.h` | the other translation unit of `cxx.cpp` (bodies only CTU can inline), and the header both include (methods defined in a header) |
 | `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
 | `strings.c` | exploded graph labels with escaped string literals |
 
@@ -151,6 +153,10 @@ followed by `name <file:line:col>` lines, sorted by declaration location. Withou
 **Exploded graph** (`-analyzer-dump-egraph`): a dot file whose node labels are
 escaped JSON. `unescapeEGraphLabel()` decodes them in one pass; a label whose
 program state is not valid JSON keeps its program points.
+`CallEnter`, `CallExitBegin` and `CallExitEnd` points carry no callee; the frames
+come from `program_state.environment.items[]` (`lctx_id`, `calling`, `location`)
+and the tag `ExprEngine : Conservative eval call`, see
+[Calls in the exploded graph](architecture.md#calls-in-the-exploded-graph).
 
 **`debug.Stats`, `debug.ExprInspection`**: ordinary warnings on stderr, parsed by
 `parseClangDiagnostics()` and grouped with their notes into reports.
