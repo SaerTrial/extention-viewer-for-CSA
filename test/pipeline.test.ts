@@ -22,7 +22,8 @@ import { mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompile
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
-import { buildCtuIndex } from '../src/ctu';
+import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
+import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { checkToolchain, llvmMajor } from '../src/toolchain';
 import { callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
@@ -33,6 +34,7 @@ import {
   compileErrors,
   countExplodedGraph,
   countExplodedGraphFile,
+  ctuImportErrors,
   egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
@@ -47,6 +49,7 @@ import {
   parsePrintStateDumps,
   parseStats,
   parseTrace,
+  splitCallGraphNames,
   unlocatedErrors,
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
@@ -896,6 +899,278 @@ describe('calls in the exploded graph', () => {
     assert.equal(isCtuSource('src/table.c', '/p', loaded), true);
     assert.equal(isCtuSource('/p/src/report.c', '/p', loaded), false);
     assert.equal(isCtuSource('/p/src/table.c', '/p', []), false);
+  });
+});
+
+describe('why a call was not inlined', () => {
+  const gapsDir = path.join(root, 'test', 'fixtures', 'gaps');
+  let gapRunner: ClangRunner;
+  let gapsDb: string;
+  let index: CtuIndex | undefined;
+  let ctuDir: string;
+
+  before(async () => {
+    const dir = fs.mkdtempSync(path.join(work, 'gaps-'));
+    gapsDb = path.join(dir, 'compile_commands.json');
+    const std: Record<string, string> = { 'main.cpp': 'c++20', 'lib.cpp': 'c++20', 'old.cpp': 'c++14', 'stl.cpp': 'c++17' };
+    fs.writeFileSync(gapsDb, JSON.stringify(Object.entries(std).map(([f, s]) => ({ directory: gapsDir, file: f, arguments: ['c++', `-std=${s}`, '-c', f] }))));
+    gapRunner = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: gapsDb, workspaceRoots: [dir], timeoutMs: 60_000 });
+    ctuDir = path.join(dir, 'ctu');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: gapsDb, ctuDir, jobs: 2 });
+    index = res.toolMissing ? undefined : readCtuIndex(ctuDir);
+  });
+  after(() => gapRunner?.dispose());
+
+  interface Explained {
+    reasons: CallReason[];
+    div0: number;
+    stderr: string;
+    inlined: number;
+  }
+  /** One function of the gaps fixtures, explained the way the extension does it. */
+  async function explain(t: TestContext, name: string, fn: string, config: Record<string, string> = {}, withIndex = true): Promise<Explained | undefined> {
+    const file = path.join(gapsDir, name);
+    const r = await gapRunner.runExplodedGraph(file, fn, false, { analyzerConfig: config, cc1Args: [], extraArgs: [] });
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const g = parseExplodedGraphDot(dot);
+    const loaded = ctuLoadedSources(r.stderr);
+    const calls = egraphCalls(g, { top: fn.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, r.cwd, loaded) });
+    const all = parseClangDiagnostics(r.stderr);
+    const cfg = { clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: gapsDb, workspaceRoots: [gapsDir], timeoutMs: 60_000 };
+    const self = compileFlagsFor(cfg, file);
+    const reasons = explainCalls(calls.sites, {
+      top: fn.replace(/\(.*$/, ''),
+      frames: calls.frames,
+      edges: parseCallGraphDump(text(await gapRunner.runDebugChecker(file, 'debug.DumpCallGraph'))).edges,
+      bodies: parseAnalyzedFunctions(text(await gapRunner.listFunctions(file))),
+      config,
+      cxx: isCxxUnit(file, self.flags),
+      ctu: {
+        on: config['experimental-enable-naive-ctu-analysis'] === 'true',
+        dir: withIndex ? ctuDir : undefined,
+        index: withIndex ? index : undefined,
+        loaded,
+        importErrors: ctuImportErrors(all),
+        mismatch: (source) => compileMismatch({ file, flags: self.flags }, { file: source, flags: compileFlagsFor(cfg, source).flags }, 18),
+      },
+    });
+    assert.deepEqual(compileErrors(all), [], 'an import error is not a compile error');
+    assert.ok(!groupReports(all).some((x) => /cannot import/.test(x.message)), 'nor a report');
+    return {
+      reasons: Object.values(reasons),
+      div0: all.filter((d) => d.checker === 'core.DivideZero').length,
+      stderr: r.stderr,
+      inlined: calls.frames.length - 1,
+    };
+  }
+  const ctuOn = () => ({ 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': ctuDir, 'display-ctu-progress': 'true' });
+  const needIndex = (t: TestContext) => {
+    if (!index) t.skip('set CSA_EXTDEF to build a CTU index');
+    return !!index;
+  };
+
+  it('splits qualified C++ names', () => {
+    assert.deepEqual(nameParts('std::vector<int>::operator[]'), ['std', 'vector<int>', 'operator[]']);
+    assert.deepEqual(nameParts('std::map<int, std::pair<int, int>>::at'), ['std', 'map<int, std::pair<int, int>>', 'at']);
+    assert.deepEqual(nameParts('lambda_capture(int)::(anonymous class)::operator()'), ['lambda_capture(int)', '(anonymous class)', 'operator()']);
+    assert.deepEqual(nameParts('P::operator<=>'), ['P', 'operator<=>']);
+    assert.equal(plainName('std::map<int, int>::operator[]'), 'std::map::operator[]');
+    assert.equal(plainName('geo::scale'), 'geo::scale');
+    assert.equal(calleeText('geo::scale(mode)'), 'geo::scale');
+    assert.equal(calleeText('puts("a) (b")'), 'puts');
+    assert.equal(calleeText('table[i](f(x), 2)'), 'table[i]');
+    assert.deepEqual(
+      splitCallGraphNames(' operator new std::map<int, int>::operator[] f(int)::(anonymous class)::operator() X::operator bool geo::Square::Square P::operator<=> a::b '),
+      ['operator new', 'std::map<int, int>::operator[]', 'f(int)::(anonymous class)::operator()', 'X::operator bool', 'geo::Square::Square', 'P::operator<=>', 'a::b'],
+    );
+    const cg = parseCallGraphDump('  Function: map_at calls: std::map<int, int>::operator[] operator delete[] \n');
+    assert.deepEqual(cg.edges.map((e) => e.callee), ['std::map<int, int>::operator[]', 'operator delete[]']);
+  });
+
+  it('names the callee of a call from the call graph', () => {
+    const edges = [
+      { caller: 'f', callee: 'geo::scale' },
+      { caller: 'f', callee: 'Counter::step' },
+      { caller: 'f', callee: 'std::vector<int>::vector' },
+      { caller: 'f', callee: 'std::allocator<int>::allocator' },
+      { caller: 'f', callee: 'std::vector<int>::operator[]' },
+      { caller: 'g', callee: 'A::A' },
+      { caller: 'g', callee: 'B::B' },
+    ];
+    const callee = (kind: string, callText: string, caller = 'f') => resolveCallee({ kind, text: callText }, caller, edges);
+    assert.equal(callee('CallExpr', 'geo::scale(mode)').name, 'geo::scale');
+    assert.equal(callee('CallExpr', 'scale(mode)').name, 'geo::scale', 'unqualified inside the namespace');
+    assert.equal(callee('CXXMemberCallExpr', 'c.step()').name, 'Counter::step');
+    assert.equal(callee('CXXMemberCallExpr', 'this->c->step()').name, 'Counter::step');
+    assert.equal(callee('CXXOperatorCallExpr', 'v[5]').name, 'std::vector<int>::operator[]');
+    assert.equal(callee('CXXConstructExpr', '3').name, 'std::vector<int>::vector', "the container's, not its allocator's");
+    assert.deepEqual(callee('CXXConstructExpr', '', 'g').candidates, ['A::A', 'B::B']);
+    assert.deepEqual(callee('CallExpr', 'fn(x)'), { name: undefined, direct: false }, 'a variable, not a function');
+    assert.equal(callee('CallExpr', '(*table[i])(x)').direct, false);
+    assert.equal(callee('destructor', 'Guard::~Guard').name, 'Guard::~Guard');
+    assert.equal(callee('CXXNewExpr', 'new int').name, 'operator new');
+    assert.equal(callee('CallExpr', '__builtin_expect(x, 0)').name, '__builtin_expect');
+  });
+
+  it('reads function names and files back from a CTU index', () => {
+    assert.equal(usrName('13:c:@F@maybe_null'), 'maybe_null');
+    assert.equal(usrName('c:@N@geo@F@scale#I#'), 'geo::scale');
+    assert.equal(usrName('c:@N@geo@S@Polygon@F@sides#1'), 'geo::Polygon::sides');
+    assert.equal(usrName('c:@N@geo@S@Polygon@F@Polygon#I#'), 'geo::Polygon::Polygon');
+    assert.equal(usrName('c:@S@P@F@operator<=>#&1$@S@P#1'), 'P::operator<=>');
+    assert.equal(usrName('c:@ST>1#T@Box@F@get#'), 'Box::get');
+    assert.equal(usrName('c:util.c@F@helper'), 'helper');
+    assert.equal(usrName('c:@aN@F@hidden#'), '(anonymous namespace)::hidden');
+    assert.equal(usrName('c:@counter'), undefined, 'a variable');
+    const idx = parseCtuIndex('20:c:@N@geo@F@scale#I# ast/p/src/util.cpp.ast\n22:c:@N@geo@F@scale#I#I# ast/p/src/util.cpp.ast\n20:c:@F@variadic_fn#I.# ast/p/lib.cpp.ast\n9:c:@count ast/p/x.c.ast\n');
+    assert.deepEqual(idx.find('geo::scale').map((d) => d.source), ['/p/src/util.cpp', '/p/src/util.cpp']);
+    assert.equal(idx.find('variadic_fn')[0].variadic, true);
+    assert.equal(idx.find('geo::scale')[0].variadic, undefined);
+    assert.deepEqual(idx.find('scale'), []);
+  });
+
+  it('compares two compile commands the way CTU does', () => {
+    const unit = (file: string, ...flags: string[]) => ({ file, flags });
+    assert.equal(compileMismatch(unit('/p/a.cpp', '-std=c++20'), unit('/p/b.cpp', '-std=c++14'))?.kind, 'ctu-dialect');
+    assert.match(compileMismatch(unit('/p/a.cpp', '-std=c++20'), unit('/p/b.cpp', '-std=c++14'))!.text, /^b\.cpp is compiled with -std=c\+\+14, this file with -std=c\+\+20/);
+    assert.equal(compileMismatch(unit('/p/a.cpp', '-std=gnu++17'), unit('/p/b.cpp', '-std=c++1z')), undefined, 'same level');
+    assert.equal(compileMismatch(unit('/p/a.cpp', '-std=c++23'), unit('/p/b.cpp', '-std=c++20')), undefined, 'clang compares up to C++20');
+    assert.equal(compileMismatch(unit('/p/a.cpp'), unit('/p/b.cpp', '-std=c++17'), 18), undefined, "clang 18's default is C++17");
+    assert.equal(compileMismatch(unit('/p/a.cpp'), unit('/p/b.cpp', '-std=c++17'), 15)?.kind, 'ctu-dialect', "clang 15's is C++14");
+    assert.equal(compileMismatch(unit('/p/a.c'), unit('/p/b.cpp'))?.kind, 'ctu-language');
+    assert.equal(compileMismatch(unit('/p/a.c', '-std=c99'), unit('/p/b.c', '-std=gnu11')), undefined, 'C standards may differ');
+    assert.equal(compileMismatch(unit('/p/a.c', '--target=arm-none-eabi'), unit('/p/b.c'))?.kind, 'ctu-target');
+    assert.equal(compileMismatch(unit('/p/a.h', '-x', 'c++'), unit('/p/b.c'))?.kind, 'ctu-language');
+  });
+
+  it("reads CTU's import failures, which are neither compile errors nor reports", () => {
+    const out =
+      'CTU loaded AST file: ast/p/lib.cpp.ast\n' +
+      '/p/lib.cpp:21:33: error: cannot import unsupported AST node CXXParenListInitExpr\n' +
+      '/usr/include/c++/13/compare:455:15: error: cannot import unsupported AST node Concept\n' +
+      '/p/lib.cpp:21:33: error: cannot import unsupported AST node CXXParenListInitExpr\n' +
+      'main.cpp:6:31: warning: Division by zero [core.DivideZero]\n' +
+      'main.cpp:9:3: error: use of undeclared identifier \'x\'\n';
+    const diags = parseClangDiagnostics(out);
+    assert.deepEqual(ctuImportErrors(diags), [
+      { node: 'CXXParenListInitExpr', file: '/p/lib.cpp', line: 21, column: 33, count: 2 },
+      { node: 'Concept', file: '/usr/include/c++/13/compare', line: 455, column: 15, count: 1 },
+    ]);
+    assert.deepEqual(compileErrors(diags).map((d) => d.message), ["use of undeclared identifier 'x'"]);
+    assert.deepEqual(groupReports(diags).map((x) => x.message), ['Division by zero', "use of undeclared identifier 'x'"]);
+  });
+
+  it('without CTU: no body here, or a body the index knows', async (t) => {
+    const noIndex = await explain(t, 'main.cpp', 't_plain(int)', {}, false);
+    if (!noIndex) return;
+    assert.deepEqual(noIndex.reasons.map((r) => [r.kind, r.callee, r.action]), [['no-body', 'plain_fn', 'buildCtu']]);
+    if (!needIndex(t)) return;
+    const off = await explain(t, 'main.cpp', 't_plain(int)');
+    assert.equal(off!.reasons[0].kind, 'ctu-off');
+    assert.match(off!.reasons[0].text, /^its body is in lib\.cpp; CTU is off/);
+    assert.deepEqual(off!.reasons[0].fixes, [
+      { option: 'experimental-enable-naive-ctu-analysis', value: 'true' },
+      { option: 'ctu-dir', value: ctuDir },
+    ]);
+    // The fix does it.
+    const on = await explain(t, 'main.cpp', 't_plain(int)', ctuOn());
+    assert.deepEqual([on!.reasons.length, on!.inlined, on!.div0], [0, 1, 1]);
+    const nowhere = await explain(t, 'main.cpp', 't_nowhere(int)', ctuOn());
+    assert.deepEqual(nowhere!.reasons.map((r) => [r.kind, r.callee, r.action]), [['no-body', 'nowhere_fn', undefined]]);
+    assert.match(nowhere!.reasons[0].text, /the CTU index/);
+  });
+
+  it("with CTU: the first phase's size limit, variadic functions, the import threshold", async (t) => {
+    if (!needIndex(t)) return;
+    const big = await explain(t, 'main.cpp', 't_big(int)', ctuOn());
+    if (!big) return;
+    assert.deepEqual(big.reasons.map((r) => [r.kind, r.info, r.fixes]), [['ctu-phase1', true, [{ option: 'ctu-phase1-inlining', value: 'all' }]]]);
+    const all = await explain(t, 'main.cpp', 't_big(int)', { ...ctuOn(), 'ctu-phase1-inlining': 'all' });
+    assert.deepEqual(all!.reasons, [], 'with the fix nothing is left out');
+
+    const variadic = await explain(t, 'main.cpp', 't_variadic(int)', ctuOn());
+    assert.deepEqual(variadic!.reasons.map((r) => [r.kind, r.callee, r.fixes]), [['variadic', 'variadic_fn', undefined]]);
+    assert.equal(variadic!.div0, 0);
+
+    const none = await explain(t, 'main.cpp', 't_plain(int)', { ...ctuOn(), 'ctu-import-cpp-threshold': '0' });
+    assert.deepEqual(none!.reasons.map((r) => [r.kind, r.fixes]), [['ctu-threshold', [{ option: 'ctu-import-cpp-threshold', value: '32' }]]]);
+    assert.doesNotMatch(none!.stderr, /CTU loaded AST file/);
+  });
+
+  it('with CTU: a callee compiled with another C++ standard is not imported, silently', async (t) => {
+    if (!needIndex(t)) return;
+    const old = await explain(t, 'main.cpp', 't_old(int)', ctuOn());
+    if (!old) return;
+    assert.match(old.stderr, /CTU loaded AST file: .*old\.cpp\.ast/, 'clang loads the AST');
+    assert.equal(parseClangDiagnostics(old.stderr).filter((d) => d.severity !== 'note' && !/Path diagnostic report/.test(d.message)).length, 0, 'and says nothing');
+    assert.deepEqual([old.inlined, old.div0], [0, 0]);
+    assert.deepEqual(old.reasons.map((r) => [r.kind, r.callee]), [['ctu-dialect', 'old_fn']]);
+    assert.match(old.reasons[0].text, /^old\.cpp is compiled with -std=c\+\+14, this file with -std=c\+\+20/);
+  });
+
+  it("with CTU: what clang's ASTImporter can't import", async (t) => {
+    if (!needIndex(t)) return;
+    for (const [fn, callee] of [['t_paren_init(int)', 'paren_init_fn'], ['t_requires(int)', 'requires_fn']]) {
+      const r = await explain(t, 'main.cpp', fn, ctuOn());
+      if (!r) return;
+      if (r.inlined) {
+        // This clang's importer knows the node: nothing to explain.
+        assert.deepEqual(r.reasons.filter((x) => !x.info), [], fn);
+        continue;
+      }
+      assert.deepEqual(r.reasons.map((x) => [x.kind, x.callee]), [['ctu-import', callee]], fn);
+      assert.match(r.reasons[0].text, /^CTU could not import its body from lib\.cpp: clang's ASTImporter doesn't support \w+/);
+      assert.match(r.reasons[0].links?.[0].file ?? '', /lib\.cpp$/);
+      assert.ok((r.reasons[0].links?.[0].line ?? 0) > 0);
+    }
+  });
+
+  it('standard containers: not inlined until c++-container-inlining is on', async (t) => {
+    const size = await explain(t, 'stl.cpp', 'vec_size(std::vector<int> &)', {}, false);
+    if (!size) return;
+    assert.deepEqual(size.reasons.map((r) => [r.kind, r.fixes]), [['container', [{ option: 'c++-container-inlining', value: 'true' }]]]);
+    assert.match(size.reasons[0].callee ?? '', /^std::(__\w+::)?vector<int.*>::size$/);
+    assert.equal(size.inlined, 0);
+    const on = await explain(t, 'stl.cpp', 'vec_size(std::vector<int> &)', { 'c++-container-inlining': 'true' }, false);
+    assert.ok(on!.inlined >= 1, 'with the fix size() is inlined');
+    assert.ok(!on!.reasons.some((r) => r.kind === 'container'));
+
+    const oob = await explain(t, 'stl.cpp', 'vec_oob()', {}, false);
+    const kinds = oob!.reasons.map((r) => `${r.kind} ${plainName(r.callee ?? '').replace(/^std::__\w+::/, 'std::')}`);
+    assert.ok(kinds.includes('container std::vector::operator[]'), kinds.join(' | '));
+    assert.ok(kinds.includes('container std::vector::vector'), kinds.join(' | '));
+  });
+
+  it('same file: an unknown pointer, a virtual call that is split, operator new', async (t) => {
+    const calls = async (fn: string) => {
+      const file = path.join(fixtures, 'cxx.cpp');
+      const r = await runner.runExplodedGraph(file, fn, false);
+      const dot = egraphOrSkip(t, r);
+      if (!dot) return undefined;
+      const c = egraphCalls(parseExplodedGraphDot(dot), { top: fn.replace(/\(.*$/, '') });
+      return Object.values(
+        explainCalls(c.sites, {
+          top: fn.replace(/\(.*$/, ''),
+          frames: c.frames,
+          edges: parseCallGraphDump(text(await runner.runDebugChecker(file, 'debug.DumpCallGraph'))).edges,
+          bodies: parseAnalyzedFunctions(text(await runner.listFunctions(file))),
+          config: {},
+          cxx: true,
+          ctu: { on: false, loaded: [], importErrors: [] },
+        }),
+      );
+    };
+    const ptr = await calls('via_unknown_pointer(int (*)(int), int)');
+    if (!ptr) return;
+    assert.deepEqual(ptr.map((r) => [r.kind, r.callee]), [['pointer', undefined]]);
+    assert.deepEqual(await calls('via_known_pointer()'), []);
+    const virt = await calls('virtual_unknown(const geo::Shape &)');
+    assert.deepEqual(virt!.map((r) => [r.kind, r.info, r.callee]), [['bifurcated', true, 'geo::Shape::sides']]);
+    const heap = await calls('heap_object()');
+    assert.deepEqual(heap!.map((r) => [r.kind, r.info, r.callee]), [['allocator', true, 'operator new']]);
+    const cross = await calls('cross_tu(int)');
+    assert.deepEqual(cross!.map((r) => [r.kind, r.callee]), [['no-body', 'geo::scale']]);
   });
 });
 

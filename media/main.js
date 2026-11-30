@@ -752,6 +752,28 @@
     const frameOf = (id) => frames[(eg.nodeFrame || {})[id] || 0];
     const locLink = (loc) => (loc ? link(`${shortLoc(loc.file)}:${loc.line}:${loc.column}`, (e) => { e.stopPropagation(); reveal(loc); }) : null);
     const ctuBadge = (f) => (f && f.foreign ? el('span', { class: 'badge ctu', title: 'Imported from another translation unit by CTU' }, 'CTU') : null);
+    // Why a call was not inlined, with the options that change it (set for this file, then re-run).
+    const reasons = eg.reasons || {};
+    const fixButton = (r) => (r.fixes && r.fixes.length
+      ? btn('Set ' + r.fixes.map((o) => `${o.option}=${o.value.length > 28 ? '…' + o.value.slice(-26) : o.value}`).join(', '),
+          (e) => { e.stopPropagation(); post({ type: 'setFileOptions', options: Object.fromEntries(r.fixes.map((o) => [o.option, o.value])), tab: 'egraph' }); },
+          'small', 'Set for this file and re-run')
+      : null);
+    const reasonView = (r) => [r.text, (r.links || []).map((l) => [' ', locLink(l)]), ' ', fixButton(r),
+      r.action === 'buildCtu' ? btn('Build CTU index', (e) => { e.stopPropagation(); post({ type: 'buildCtu' }); }, 'small') : null];
+    const opaqueSite = {};
+    for (const c of eg.sites || []) for (const id of c.opaque) opaqueSite[id] = c;
+    // For the node after a call that was evaluated without inlining: which call, and why.
+    const notInlinedSection = (n) => {
+      const c = opaqueSite[n.id];
+      const r = c && reasons[c.key];
+      if (!c) return null;
+      return [
+        el('h4', {}, 'Call not inlined'),
+        el('div', { class: 'mono' }, (r && r.callee) || c.text || egCallKind(c.kind)),
+        r ? el('div', { class: r.info ? 'note' : 'eg-why' }, reasonView(r)) : null,
+      ];
+    };
     // The call stack of a node: the inspected function, then each inlined call down to the node's frame.
     const stackSection = (n) => {
       if (frames.length < 2) return null;
@@ -784,6 +806,7 @@
         el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, 'report')] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
         el('div', { class: 'actions' }, btn('Path from root', () => { S.egPathFor = id; markPath(id); })),
         notesSection('egraph', id),
+        notInlinedSection(n),
         stackSection(n),
         nav(preds.get(id) || [], 'Predecessors'),
         nav(succs.get(id) || [], 'Successors'),
@@ -856,9 +879,11 @@
         if (S.egCallFilter === 'inlined' && !into.length) continue;
         if (S.egCallFilter === 'opaque' && !c.opaque.length) continue;
         if (S.egCallFilter === 'ctu' && !ctu) continue;
-        const name = egCallName(c, into[0]);
+        const why = reasons[c.key];
+        if (S.egCallFilter === 'gaps' && !(why && !why.info)) continue;
+        const name = (why && why.callee) || egCallName(c, into[0]);
         const body = into[0] && into[0].body;
-        const text = `${name} ${c.text} ${c.kind} ${c.loc ? c.loc.file : ''} ${body ? body.file : ''}`;
+        const text = `${name} ${c.text} ${c.kind} ${c.loc ? c.loc.file : ''} ${body ? body.file : ''} ${why ? why.text : ''}`;
         if (f && !text.toLowerCase().includes(f)) continue;
         shown++;
         const first = enters[0] || c.opaque[0] || c.modeled[0];
@@ -870,7 +895,7 @@
             c.modeled.length ? chip(c.key + 'm', 'cov-none', 'modeled', 'Neither inlined nor conservative: a checker or the engine itself evaluated it. Click for the node.', c.modeled) : null),
           el('td', {}, el('b', {}, name), ' ', ctuBadge(into[0]), el('span', { class: 'note' }, '  ' + egCallKind(c.kind))),
           el('td', { class: 'note' }, 'in ', egFrameName(frames[c.caller] || frames[0] || {}), c.loc ? [' at ', locLink(c.loc)] : null),
-          el('td', { class: 'note' }, body ? ['body ', locLink(body)] : ''),
+          el('td', { class: why && !why.info ? 'eg-why' : 'note' }, why ? reasonView(why) : body ? ['body ', locLink(body)] : ''),
         ));
       }
       if (!shown) table.append(el('tr', {}, el('td', { class: 'note' }, 'No calls match.')));
@@ -883,8 +908,9 @@
     const nInlined = sites.filter((c) => c.inlined.length).length;
     const nOpaque = sites.filter((c) => c.opaque.length).length;
     const nCtu = frames.filter((fr) => fr.foreign).length;
+    const nGaps = sites.filter((c) => reasons[c.key] && !reasons[c.key].info).length;
     const callFilter = el('select', { title: 'Which calls to list', onchange: (e) => { S.egCallFilter = e.target.value; fillTable(); } },
-      [['all', `all (${sites.length})`], ['inlined', `inlined (${nInlined})`], ['opaque', `not inlined (${nOpaque})`], ['ctu', `from another file, CTU (${nCtu})`]]
+      [['all', `all (${sites.length})`], ['inlined', `inlined (${nInlined})`], ['opaque', `not inlined (${nOpaque})`], ['gaps', `never inlined (${nGaps})`], ['ctu', `from another file, CTU (${nCtu})`]]
         .map(([v, t]) => el('option', { value: v, selected: S.egCallFilter === v || undefined }, t)));
     const listMode = (mode, text, title) => el('button', { class: (showCalls ? 'calls' : 'nodes') === mode ? 'active' : '', title, onclick: () => { S.egList = mode; S.egFilter = ''; render(); } }, text);
     const listTabs = sites.length
@@ -921,6 +947,8 @@
       el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
         el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
       reportNodes.length ? reportPicker : null,
+      nGaps ? el('span', { class: 'badge warn clickable', title: 'Calls the analyzer never inlined in this graph: their results are unknown values. Click for the list, with the reason and the option that changes it.',
+        onclick: () => { S.egList = 'calls'; S.egCallFilter = 'gaps'; S.egFilter = ''; render(); } }, `${nGaps} call${nGaps === 1 ? '' : 's'} not inlined`) : null,
     );
 
     let graphArea;

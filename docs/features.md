@@ -181,6 +181,34 @@ inlined in the second (`ctu-phase1-inlining`), so the graph has both paths. A
 virtual call whose dynamic type is not known is split the same way
 (`ipa=dynamic-bifurcate`).
 
+#### Calls that were not inlined
+
+A call the analyzer did not inline is where it stops knowing: the result is a
+fresh symbol, and everything the call could reach is invalidated. The toolbar
+counts them (*3 calls not inlined*, click for the list), each row of *Calls*
+says why, and so does the side panel of the node after such a call. Where an
+analyzer option changes it, a *Set option=value* button saves the option for
+this file and re-runs.
+
+| Reason | What you see | Changes it |
+| --- | --- | --- |
+| The body is in another file and CTU is off | *its body is in lib.cpp; CTU is off for this file* | *Set* turns CTU on for this file |
+| No body in this file, no CTU index | *no body found in this file's functions* | *Build CTU index* |
+| CTU's importer can't import the body | *CTU could not import its body from lib.cpp: clang's ASTImporter doesn't support CXXParenListInitExpr*, with the place | nothing in the options: a newer clang, or different code |
+| The other file is compiled with another C++ standard, as C instead of C++, or for another target | *old.cpp is compiled with -std=c++14, this file with -std=c++20* | compile both the same way; clang says nothing about this |
+| CTU already imported from as many files as it may | *ctu-import-cpp-threshold=8 translation units were already imported* | `ctu-import-cpp-threshold` / `ctu-import-threshold` |
+| A method of a standard container | *not inlined while c++-container-inlining=false* | `c++-container-inlining=true` |
+| A variadic function | *the analyzer never inlines a variadic function* | nothing |
+| A call through a pointer with an unknown target | *its target is not known on this path* | nothing |
+| A constructor or destructor of an object the analyzer did not model | *inlined only for an object the analyzer modeled* | nothing |
+| Has a body, still not inlined | *probably an inlining limit* (size, stack depth, how often) | `max-inlinable-size`, `analyzer-inline-max-stack-depth` |
+
+Reasons worded with *probably* are what is left after the checks that can be
+made from outside the analyzer: clang doesn't say why it did not inline a
+call. Calls that are only informative are grey: the ones inlined on another
+path, `operator new`, compiler builtins. *never inlined* in the filter leaves
+those out.
+
 Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list is
 shown. With clang's default budget (`max-nodes=225000`) one function can write
 a dump of more than a gigabyte; above 128 MB the nodes are only counted, not
@@ -336,6 +364,15 @@ matches `csaInspector.clangPath`.
 With CTU on, the exploded graph run adds `display-ctu-progress=true`, and the
 calls whose body came from an AST clang loaded are marked **CTU** (see
 [Inlined calls](#inlined-calls)).
+
+When clang's ASTImporter can't import a definition (it doesn't support every
+C++ AST node: concepts and parenthesized aggregate initialization in clang 18,
+for example), clang prints `cannot import unsupported AST node …` as an error
+located in the other file, and evaluates the call without inlining. The panel
+shows these as a warning of their own, *CTU import failed at N places*, not as
+compile errors of the file you opened and not as reports, and
+[Calls that were not inlined](#calls-that-were-not-inlined) names the call each
+one cost.
 
 ## Working over SSH
 

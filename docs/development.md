@@ -69,6 +69,7 @@ Fixtures (`test/fixtures/src`):
 | `shapes.cpp` | qualified C++ names and overloads |
 | `cxx.cpp` | one function per C++ feature, through the exploded graph: virtual calls with a known and an unknown dynamic type, a lambda, a template, a destructor, `new`, `throw`, calls through a function pointer, and callees in another file |
 | `cxx_util.cpp`, `include/cxx.h` | the other translation unit of `cxx.cpp` (bodies only CTU can inline), and the header both include (methods defined in a header) |
+| `../gaps/main.cpp`, `lib.cpp`, `old.cpp`, `gaps.h`, `stl.cpp` | one caller per reason a call is not inlined: CTU's first phase, a variadic callee, two AST nodes clang 18's ASTImporter can't import, a callee compiled as C++14 against a C++20 caller, a function defined nowhere, methods of `std::vector`. Not in the generated compile database: the test writes its own, with a standard per file |
 | `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
 | `strings.c` | exploded graph labels with escaped string literals |
 

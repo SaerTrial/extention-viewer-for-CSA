@@ -234,3 +234,6 @@ textarea.note-input { display: block; resize: vertical; font-family: inherit; }
 .eg-listtabs button.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 .eg-list.calls td { padding-right: 14px; white-space: nowrap; }
 .graph-wrap g.cluster text { font-weight: bold; }
+.eg-why { color: var(--vscode-editorWarning-foreground); }
+.eg-list.calls td:last-child { white-space: normal; }
+button.small { padding: 0 6px; font-size: 90%; margin: 0 0 0 4px; }

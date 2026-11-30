@@ -145,6 +145,47 @@ export interface CallGraphEdge {
 }
 
 /** Parse `debug.DumpCallGraph` output. */
+const OPERATOR_SYMBOL = /^(\(\)|\[\]|->\*|->|<=>|<<=|>>=|<<|>>|&&|\|\||\+\+|--|[-+*/%^&|~!=<>]=?|,)/;
+const OPERATOR_WORDS = /^ (?:(?:new|delete)(?:\[\])?|(?:(?:const|volatile|unsigned|signed|long|short|struct|class|enum) )*[\w:]+(?:<[^ ]*>)?(?: ?[*&]+)?)/;
+
+/**
+ * The callees of one line of the call graph dump. Names are separated by
+ * spaces, and C++ names have spaces of their own: `std::map<int, int>::at`,
+ * `f(int)::(anonymous class)::operator()`, `operator new`, `X::operator bool`.
+ */
+export function splitCallGraphNames(list: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < list.length) {
+    while (i < list.length && /\s/.test(list[i])) {
+      i++;
+    }
+    const start = i;
+    let depth = 0;
+    while (i < list.length) {
+      if (list.startsWith('operator', i) && (i === start || list.slice(i - 2, i) === '::') && !/\w/.test(list[i + 8] ?? '')) {
+        i += 8;
+        const rest = list.slice(i);
+        i += (OPERATOR_SYMBOL.exec(rest) ?? OPERATOR_WORDS.exec(rest) ?? [''])[0].length;
+        continue;
+      }
+      const c = list[i];
+      if (c === '<' || c === '(') {
+        depth++;
+      } else if (c === '>' || c === ')') {
+        depth = Math.max(0, depth - 1);
+      } else if (depth === 0 && /\s/.test(c)) {
+        break;
+      }
+      i++;
+    }
+    if (i > start) {
+      out.push(list.slice(start, i));
+    }
+  }
+  return out;
+}
+
 export function parseCallGraphDump(text: string): { nodes: string[]; edges: CallGraphEdge[] } {
   const nodes = new Set<string>();
   const edges: CallGraphEdge[] = [];
@@ -155,7 +196,7 @@ export function parseCallGraphDump(text: string): { nodes: string[]; edges: Call
     }
     const caller = m[1].trim();
     nodes.add(caller);
-    for (const callee of m[2].trim().split(/\s+/).filter(Boolean)) {
+    for (const callee of splitCallGraphNames(m[2])) {
       nodes.add(callee);
       edges.push({ caller, callee });
     }
@@ -404,7 +445,48 @@ export function parseClangDiagnostics(text: string): Diagnostic[] {
 
 /** Compile errors: clang does not analyze a TU that has any. */
 export function compileErrors(diags: Diagnostic[]): Diagnostic[] {
-  return diags.filter((d) => d.severity === 'error' || d.severity === 'fatal error');
+  return diags.filter((d) => (d.severity === 'error' || d.severity === 'fatal error') && !isCtuImportDiagnostic(d));
+}
+
+/**
+ * `lib.cpp:21:33: error: cannot import unsupported AST node CXXParenListInitExpr`:
+ * clang's ASTImporter could not bring a definition from another translation unit
+ * into this one (CTU). The location is in the other file or in a header it
+ * includes, the exit code stays 0, and the call is evaluated without inlining.
+ */
+export interface CtuImportError {
+  /** The AST node kind the importer doesn't support. */
+  node: string;
+  file: string;
+  line: number;
+  column: number;
+  count: number;
+}
+
+const CTU_IMPORT_ERROR = /^cannot import unsupported AST node (\S+)/;
+
+/** A diagnostic of CTU's importer, not of the file under analysis: neither a compile error nor a report. */
+export function isCtuImportDiagnostic(d: Diagnostic): boolean {
+  return CTU_IMPORT_ERROR.test(d.message);
+}
+
+/** The import failures of a run, each location once. */
+export function ctuImportErrors(diags: Diagnostic[]): CtuImportError[] {
+  const seen = new Map<string, CtuImportError>();
+  for (const d of diags) {
+    const m = CTU_IMPORT_ERROR.exec(d.message);
+    if (!m) {
+      continue;
+    }
+    const key = `${d.file}:${d.line}:${d.column}:${m[1]}`;
+    const e = seen.get(key);
+    if (e) {
+      e.count++;
+    } else {
+      seen.set(key, { node: m[1], file: d.file, line: d.line, column: d.column, count: 1 });
+    }
+  }
+  return [...seen.values()];
 }
 
 /**
@@ -746,7 +828,7 @@ export function groupReports(diags: Diagnostic[]): BugReport[] {
       cur?.path.push(d);
       continue;
     }
-    if (d.severity === 'remark') {
+    if (d.severity === 'remark' || isCtuImportDiagnostic(d)) {
       continue;
     }
     cur = {

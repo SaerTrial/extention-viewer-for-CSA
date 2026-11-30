@@ -9,6 +9,7 @@
 import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { plainName } from './callGaps';
 import { CompileEntry, adaptCompileFlags, compileEntryCommand, readCompileCommands } from './clangRunner';
 
 export interface CtuBuildOptions {
@@ -131,4 +132,105 @@ export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult>
   const indexPath = path.join(o.ctuDir, 'externalDefMap.txt');
   fs.writeFileSync(indexPath, out.join('\n') + '\n');
   return { indexPath, astCount: sources.size - failures.filter((f) => !f.file.startsWith('(')).length, failures, mappedSymbols: out.length };
+}
+
+// ---------------------------------------------------------------------------
+// Reading an index back: which file defines a function
+// ---------------------------------------------------------------------------
+
+export interface CtuDef {
+  /** Qualified name read from the USR: "geo::Polygon::sides". */
+  name: string;
+  /** The source file the definition is in. */
+  source: string;
+  /** Its AST, as the index names it (relative to ctu-dir). */
+  ast: string;
+  /** Takes `...`: the analyzer never inlines it. */
+  variadic?: boolean;
+}
+
+/**
+ * The qualified name in a USR, for the functions an index holds:
+ * `c:@N@geo@S@Polygon@F@sides#1` → `geo::Polygon::sides`, `c:@F@maybe_null` →
+ * `maybe_null`. Undefined for a USR that is not a function's.
+ */
+export function usrName(usr: string): string | undefined {
+  const s = usr.replace(/^\d+:/, '');
+  const f = s.lastIndexOf('@F@');
+  if (!s.startsWith('c:') || f < 0) {
+    return undefined;
+  }
+  const after = s.slice(f + 3);
+  const fn = /^operator\b/.test(after) ? after.split('#')[0] : after.split(/[#<]/)[0];
+  if (!fn) {
+    return undefined;
+  }
+  const scope = /@(?:(aN)|[NSUE]@([^@>#]+)|S[TP]>[^@]*@([^@>#]+))/y;
+  const nextScope = /@(?:aN|[NSUE]@|S[TP]>)/;
+  const parts: string[] = [];
+  let pos = s.indexOf('@');
+  while (pos >= 0 && pos < f) {
+    scope.lastIndex = pos;
+    const m = scope.exec(s);
+    if (m) {
+      parts.push(m[1] ? '(anonymous namespace)' : m[2] ?? m[3]);
+      pos = scope.lastIndex;
+    } else {
+      pos++;
+    }
+    if (s[pos] !== '@' || !m) {
+      // template arguments of a specialization: go on at the next scope
+      const next = s.slice(pos, f).search(nextScope);
+      if (next < 0) {
+        break;
+      }
+      pos += next;
+    }
+  }
+  return [...parts, fn].join('::');
+}
+
+/** The definitions an index knows, by name. */
+export class CtuIndex {
+  private readonly byName = new Map<string, CtuDef[]>();
+
+  constructor(readonly defs: CtuDef[]) {
+    for (const d of defs) {
+      const key = plainName(d.name);
+      this.byName.set(key, [...(this.byName.get(key) ?? []), d]);
+    }
+  }
+
+  /** Where `name` ("geo::scale", template arguments ignored) is defined; every overload is one entry. */
+  find(name: string): CtuDef[] {
+    return this.byName.get(plainName(name)) ?? [];
+  }
+}
+
+/** `externalDefMap.txt`: "<len>:<USR> <AST path>" per line. buildCtuIndex() keeps an AST at ast/<absolute source>.ast. */
+export function parseCtuIndex(text: string): CtuIndex {
+  const defs: CtuDef[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^(\d+:\S+) (.+)$/.exec(line);
+    const name = m && usrName(m[1]);
+    if (!m || !name) {
+      continue;
+    }
+    const ast = m[2].trim();
+    const rel = /^ast\/(.+)\.ast$/.exec(ast.replace(/\\/g, '/'));
+    const source = rel ? (/^[A-Za-z]\//.test(rel[1]) && process.platform === 'win32' ? rel[1].replace(/^([A-Za-z])\//, '$1:/') : '/' + rel[1]) : ast.replace(/\.ast$/, '');
+    // After the parameter types a variadic function has "." before the closing "#".
+    const variadic = /\.#[S\d&]*$/.test(m[1]) || undefined;
+    defs.push({ name, source, ast, variadic });
+  }
+  return new CtuIndex(defs);
+}
+
+/** The index in `ctuDir`, or undefined when there is none. */
+export function readCtuIndex(ctuDir: string, indexName = 'externalDefMap.txt'): CtuIndex | undefined {
+  try {
+    return parseCtuIndex(fs.readFileSync(path.join(ctuDir, indexName), 'utf8'));
+  } catch {
+    return undefined;
+  }
 }

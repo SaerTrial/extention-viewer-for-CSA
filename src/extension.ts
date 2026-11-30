@@ -17,11 +17,12 @@ import {
 } from './clangRunner';
 import { mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
-import { buildCtuIndex } from './ctu';
-import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
+import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps';
+import { CtuIndex, buildCtuIndex, readCtuIndex } from './ctu';
+import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
-import { ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
+import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
@@ -39,10 +40,14 @@ import {
 import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
 import {
   BugReport,
+  CallGraphEdge,
+  CtuImportError,
   checkerActivity,
   compileErrors,
   countExplodedGraphFile,
+  ctuImportErrors,
   groupReports,
+  isCtuImportDiagnostic,
   parseAnalyzedFunctions,
   egraphDumpProblem,
   parseCallGraphDump,
@@ -357,6 +362,88 @@ function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: Ru
   return alerts;
 }
 
+/** What CTU's importer could not bring in during a run, as one alert. */
+function importErrorAlert(errors: CtuImportError[], oneFunction: boolean): Alert {
+  const kinds = [...new Set(errors.map((e) => e.node))];
+  const first = errors[0];
+  return {
+    level: 'warning',
+    text:
+      `CTU import failed at ${errors.length} place${errors.length === 1 ? '' : 's'}: clang's ASTImporter doesn't support ` +
+      `${kinds.slice(0, 4).join(', ')}${kinds.length > 4 ? ` and ${kinds.length - 4} more node kinds` : ''} ` +
+      `(first: ${path.basename(first.file)}:${first.line}). The calls that needed them are not inlined` +
+      (oneFunction ? ': see Calls in the Exploded graph tab.' : '.'),
+    file: first.file,
+    line: first.line,
+    column: first.column,
+  };
+}
+
+const ctuIndexCache = new Map<string, { mtimeMs: number; index: CtuIndex }>();
+
+/** The CTU index in `dir`, re-read when the file changes. */
+function ctuIndexAt(dir: string, indexName?: string): CtuIndex | undefined {
+  const file = path.join(dir, indexName || 'externalDefMap.txt');
+  let mtimeMs: number;
+  try {
+    mtimeMs = fs.statSync(file).mtimeMs;
+  } catch {
+    return undefined;
+  }
+  const hit = ctuIndexCache.get(file);
+  if (hit && hit.mtimeMs === mtimeMs) {
+    return hit.index;
+  }
+  const index = readCtuIndex(dir, indexName);
+  if (index) {
+    ctuIndexCache.set(file, { mtimeMs, index });
+  }
+  return index;
+}
+
+/** What explainCalls() needs to say why a call of `file` was not inlined. */
+function gapContext(
+  file: string,
+  fn: string | undefined,
+  fo: FileOptions,
+  tc: ToolchainReport,
+  frames: EGraphFrame[],
+  edges: CallGraphEdge[],
+  bodies: string[],
+  loaded: string[],
+  importErrors: CtuImportError[],
+): GapContext {
+  const cfg = readConfig(file);
+  const self = compileFlagsFor(cfg, file);
+  const root = rootFor(file);
+  const dir = fo.analyzerConfig['ctu-dir'] || (root ? path.resolve(root, settings().get<string>('ctuDir') || '.csa-ctu') : undefined);
+  const index = dir ? ctuIndexAt(dir, fo.analyzerConfig['ctu-index-name']) : undefined;
+  const major = llvmMajor(tc.clangVersion);
+  const mismatches = new Map<string, ReturnType<typeof compileMismatch>>();
+  return {
+    top: fn?.replace(/\(.*$/, ''),
+    frames,
+    edges,
+    bodies,
+    config: fo.analyzerConfig,
+    cxx: isCxxUnit(file, self.flags),
+    ctu: {
+      on: fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true',
+      dir: index ? dir : undefined,
+      index,
+      loaded,
+      importErrors,
+      mismatch: (source) => {
+        if (!mismatches.has(source)) {
+          const other = compileFlagsFor(cfg, source);
+          mismatches.set(source, other.fromCompileDb ? compileMismatch({ file, flags: self.flags }, { file: source, flags: other.flags }, major) : undefined);
+        }
+        return mismatches.get(source);
+      },
+    },
+  };
+}
+
 async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined, forcePick: boolean) {
   const file = uri.fsPath;
   const r = getRunner(file);
@@ -589,6 +676,14 @@ async function inspect(
         .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
       const callGraph = parseCallGraphDump(dumpText(cg));
 
+      // CTU's importer reports what it can't import as errors located in the other file:
+      // they are neither compile errors of this file nor reports.
+      const allDiags = parseClangDiagnostics(fn ? eg.stderr : list.stderr);
+      const importErrors = ctuImportErrors(allDiags).map((e) => ({ ...e, file: path.resolve((fn ? eg : list).cwd, e.file) }));
+      if (importErrors.length) {
+        alerts.push(importErrorAlert(importErrors, !!fn));
+      }
+
       let egraphModel: InspectorModel['egraph'];
       let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
       if (eg.dotPath && fs.existsSync(eg.dotPath)) {
@@ -596,7 +691,7 @@ async function inspect(
         if (bytes > EGRAPH_MAX_BYTES) {
           // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
           const counts = await countExplodedGraphFile(eg.dotPath);
-          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], ctuLoaded: [] };
+          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [] };
         } else {
           g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
           const ctuLoaded = ctuLoadedSources(eg.stderr);
@@ -613,6 +708,8 @@ async function inspect(
             frames: calls.frames,
             nodeFrame: calls.nodeFrame,
             sites: calls.sites,
+            reasons: explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors)),
+            importErrors,
             ctuLoaded,
           };
         }
@@ -620,7 +717,7 @@ async function inspect(
         fs.rmSync(eg.dotPath, { force: true });
       }
 
-      const diags = parseClangDiagnostics(eg.stderr);
+      const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
       const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
       const stats = parseStats(diags);
       if (fn) {
@@ -925,15 +1022,15 @@ async function compareOption(option: string, values: string[]) {
 }
 
 /** Set one analyzer-config option for the current file and re-run. */
-async function setFileOption(option: string, value: string) {
+async function setFileOptions(values: Record<string, string>, tab?: string) {
   if (!last) {
     return;
   }
   const file = last.uri.fsPath;
   const root = rootFor(file);
   const current = root ? safeLoadOptions(root).files?.[fileKey(root, file)]?.analyzerConfig ?? {} : {};
-  await patchFileOptions(file, { analyzerConfig: { ...current, [option]: value } });
-  await inspect(last.uri, last.fn, { pushHistory: false, rerun: true });
+  await patchFileOptions(file, { analyzerConfig: { ...current, ...values } });
+  await inspect(last.uri, last.fn, { pushHistory: false, rerun: true, tab });
 }
 
 /** Run one debug checker on the current function on top of the path-sensitive checkers. */
@@ -1467,9 +1564,17 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       break;
     case 'setFileOption':
       if (typeof msg.option === 'string' && typeof msg.value === 'string') {
-        await setFileOption(msg.option, msg.value);
+        await setFileOptions({ [msg.option]: msg.value });
       }
       break;
+    case 'setFileOptions': {
+      // Several analyzer options for this file at once (a fix offered next to a call that was not inlined).
+      const values = Object.entries((msg.options ?? {}) as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string');
+      if (values.length) {
+        await setFileOptions(Object.fromEntries(values), typeof msg.tab === 'string' ? msg.tab : undefined);
+      }
+      break;
+    }
     case 'checkToolchain':
       await checkToolchainCmd();
       break;

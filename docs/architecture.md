@@ -47,9 +47,10 @@ binary.
 | `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
+| `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`) |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
-| `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json` |
+| `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
 | `src/toolchain.ts` | Checks what the configured clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
 | `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
@@ -236,6 +237,47 @@ exploded graph run sets `display-ctu-progress=true` when CTU is on, and
 AST at `<ctuDir>/ast/<absolute source path>.ast`, which is how
 `isCtuSource()` matches a body's file.
 
+### Why a call was not inlined
+
+clang doesn't say why it evaluated a call conservatively, so `explainCall()`
+(`src/callGaps.ts`) works it out from what the extension has, checkable reasons
+first:
+
+1. **Who is called.** The dump has the call's text (`c.step()`, `v[5]`, or only
+   the arguments of a constructor). `resolveCallee()` takes the qualified name
+   from the TU call graph, which lists the callees of the calling function:
+   the one whose last component matches the call's name, the one constructor,
+   the one operator. With several candidates and no way to tell, the reason
+   says so. A plain name that is not a callee in the call graph is a variable:
+   a call through a pointer.
+2. **Inlined on another path** (CTU's first phase, a virtual call that is
+   split): informative, not a gap.
+3. **A body in another file.** `CtuIndex.find()` looks the name up in
+   `externalDefMap.txt` (`usrName()` reads the qualified name out of a USR, and
+   the AST path gives the source file). Then, in this order: CTU is off;
+   `compileMismatch()` of the two compile commands (C against C++, C++
+   standards that fall in different buckets of the ones clang compares, 11 / 14
+   / 17 / 20, or different `--target`), which clang rejects without a
+   diagnostic; the AST was not loaded (`display-ctu-progress`) and the import
+   threshold is reached; `cannot import unsupported AST node` errors of this
+   run (`ctuImportErrors()`), preferring the ones located in that source; a
+   variadic definition (the USR's parameter list ends in `.`).
+4. **The standard library**: a method of a container class while
+   `c++-container-inlining` is off; `c++-stdlib-inlining` off.
+5. **A body in this file** (the functions `-analyzer-display-progress` lists, or
+   a caller in the call graph): variadic, a constructor or destructor, or an
+   inlining limit. The stack depth is known from the frame; the callee's CFG
+   size is not, so that reason is worded as *probably*.
+6. Otherwise no body was found in the places looked at, which the text names.
+
+Each reason carries the analyzer options that change it (`fixes`); the webview
+sends them with `setFileOptions`, which saves them for the file and re-runs.
+
+CTU's import errors look like compile errors (`file:line:col: error:`) in
+another file, with exit code 0. `compileErrors()` and `groupReports()` leave
+them out, so they are neither "this file doesn't compile" nor reports, and
+`inspect()` turns them into one warning alert.
+
 ### Large exploded graphs
 
 With clang's default `max-nodes` one function can dump more than a gigabyte of
@@ -279,7 +321,7 @@ tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `importCompileDb`, 
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
-for this file and re-run), `addNote` (view, node, text), `editNote` (an empty
+for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes, kept in the extension's global state and sent back in
 every model as `layout`).

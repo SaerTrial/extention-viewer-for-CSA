@@ -9,6 +9,7 @@ import type {
   CfgBlock,
   CheckerActor,
   CheckerInfo,
+  CtuImportError,
   Diagnostic,
   EGraphNode,
   FunctionStats,
@@ -19,6 +20,7 @@ import type { RunChanges } from './runDiff';
 import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
+import type { CallReason } from './callGaps';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -102,6 +104,10 @@ export interface InspectorModel {
     nodeFrame: Record<string, number>;
     /** Every call on the explored paths: inlined, not inlined, or modeled. */
     sites: EGraphCallSite[];
+    /** Site key → why it was not inlined, and the options that change it. */
+    reasons: Record<string, CallReason>;
+    /** Definitions CTU could not import in this run. */
+    importErrors: CtuImportError[];
     /** Sources whose AST the analyzer loaded for CTU in this run. */
     ctuLoaded: string[];
   };
