@@ -99,7 +99,7 @@ textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
 .subtabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
 .subtabs label { white-space: nowrap; }
 .subtabs select { max-width: 260px; }
-.subtabs .eg-reports { margin: 0; }
+.subtabs select.eg-reports { margin: 0; max-width: 340px; }
 .subtabs button.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 .col { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .json-tree { font-family: var(--vscode-editor-font-family); font-size: 12px; }

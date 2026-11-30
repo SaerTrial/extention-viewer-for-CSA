@@ -830,7 +830,7 @@
           eg.actors.map((a) => el('option', { value: a.name, selected: a.name === S.focusActor || undefined }, `${a.name} (${a.taggedNodes}● ${a.stateChanges}◆)`)))),
       el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
         el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
-      reportNodes.length ? el('span', { class: 'note eg-reports' }, 'Report nodes: ', reportNodes.slice(0, 8).map((n) => [link(label(n), () => { S.egPathFor = n.id; select(n.id, true); markPath(n.id); }), ' '])) : null,
+      reportNodes.length ? reportPicker : null,
     );
 
     let graphArea;
@@ -899,6 +899,23 @@
   // ---------- Reports ----------
   function tabReports(m) {
     const reports = m.reports || [];
+    // Jump to a node with a bug report, and mark its path from the root.
+    const reportText = (n) => {
+      const p = [...n.points].reverse().find((x) => x.has_report) || n.points[n.points.length - 1] || {};
+      const loc = (p.location || ([...n.points].reverse().find((x) => x.location) || {}).location);
+      return [label(n), p.tag ? String(p.tag).split(' : ')[0] : '', p.pretty ? String(p.pretty).replace(/\s+/g, ' ').slice(0, 40) : '', loc ? `${shortLoc(loc.file)}:${loc.line}` : ''].filter(Boolean).join('  ·  ');
+    };
+    const reportPicker = el('select', {
+      class: 'eg-reports', title: 'Go to a node that has a bug report and highlight its path from the root',
+      onchange: (e) => {
+        const id = e.target.value;
+        e.target.value = '';
+        if (!id) return;
+        S.egPathFor = id;
+        select(id, true);
+        markPath(id);
+      },
+    }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n))));
     const side = el('div', { class: 'side' });
     const list = el('div', { class: 'pane' });
     const st = m.stats || [];
