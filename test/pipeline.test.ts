@@ -1457,6 +1457,9 @@ describe('where the analysis stops', () => {
     // Another checker's warning elsewhere does not account for it.
     const lost = droppedReports({ nodes: [div], edges: [] }, calls, { reports: [warning('core.NullDereference', 4)] });
     assert.deepEqual(lost.map((d) => [d.node, d.kind, d.checker]), [['b', 'unknown', 'core.DivideZero']]);
+    assert.deepEqual(lost[0].fixes, [[{ option: 'suppress-null-return-paths', value: 'false' }], [{ option: 'suppress-inlined-defensive-checks', value: 'false' }]]);
+    const set = droppedReports({ nodes: [div], edges: [] }, calls, { reports: [], config: { 'suppress-null-return-paths': 'false' } });
+    assert.deepEqual(set[0].fixes, [[{ option: 'suppress-inlined-defensive-checks', value: 'false' }]], 'options already set are not offered');
     // A warning on the node's line is its own, whatever the spelling of the path.
     assert.equal(droppedReports({ nodes: [div], edges: [] }, calls, { reports: [{ ...warning('core.DivideZero', 3), file: './f.c' }], resolve: (f) => path.resolve('/w', f) }).length, 0);
   });

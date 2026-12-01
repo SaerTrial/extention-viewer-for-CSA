@@ -4,6 +4,8 @@ Where the Clang Static Analyzer stops short on C++ code, how CSA Inspector
 shows it, and what there is to try. Every row was checked with clang 18. The
 functions named are in `test/fixtures/` (`paths/paths.cpp`, `gaps/`,
 `src/cxx.cpp`), and the tests keep the rows true for the clang they run with.
+To try them in VS Code, the demo project has one function per gap in
+[`examples/demo/src/gaps.cpp`](../examples/demo/src/gaps.cpp).
 
 Three things go wrong, in this order of how visible they are:
 
@@ -45,7 +47,7 @@ under *Report not emitted*, and the Reports tab lists them.
 
 | Code | What clang does | To try |
 | --- | --- | --- |
-| The error is inside `std::`: `*p` on an empty `std::unique_ptr` is found in `unique_ptr::operator*` | Dropped (`suppress-c++-stdlib`, `dropped_in_std`). | `suppress-c++-stdlib=false`. For smart pointers, the checker `alpha.cplusplus.SmartPtr` with `cplusplus.SmartPtrModeling:ModelSmartPtrDereference=true` reports at the use instead. |
+| The error is inside `std::`: `*p` on an empty `std::unique_ptr` is found in `unique_ptr::operator*` | Dropped (`suppress-c++-stdlib`, `dropped_in_std`). With libstdc++ a second visitor drops it too: the null comes back from an inlined `get()` (`suppress-null-return-paths`). | `suppress-c++-stdlib=false`, then `suppress-null-return-paths=false`; the report is *Returning null reference* in `unique_ptr.h`. For smart pointers, the checker `alpha.cplusplus.SmartPtr` with `cplusplus.SmartPtrModeling:ModelSmartPtrDereference=true` reports at the use instead. |
 | The path went through a library function that has a branch: `auto p = std::make_shared<int>(1); int *n = nullptr; return *n;` | Dropped: every report that tracks a variable (null dereference, division by zero, undefined value) is discarded when an inlined system-header function with a branch returned without writing that variable (`NoStoreFuncVisitor`, `dropped_after_call`). The same happens after a call of a `std::function`. | `c++-stdlib-inlining=false`, which gives up the inlining itself |
 
 ## Not modeled, and nothing to show

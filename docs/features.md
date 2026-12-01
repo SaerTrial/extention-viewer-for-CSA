@@ -267,8 +267,12 @@ emitted*:
   inlined system-header function that has a branch and did not write the
   tracked variable. A null dereference after `std::make_shared` goes this way.
   For `std::` callees there is *Set c++-stdlib-inlining=false*.
-* Otherwise one of the other report visitors dropped it
-  (`suppress-null-return-paths`, `suppress-inlined-defensive-checks`).
+* Otherwise another report visitor dropped it. Two can be turned off, and the
+  node offers both: *Set suppress-null-return-paths=false* (a null an inlined
+  function returned) and *Set suppress-inlined-defensive-checks=false* (a null
+  an inlined function checked for). Suppressions stack: `*p` on an empty
+  `std::unique_ptr` with libstdc++ needs `suppress-c++-stdlib=false`, and on the
+  re-run the node asks for `suppress-null-return-paths=false`.
 
 A system header is a file under an `-isystem` directory of the compile
 command, or outside both the workspace and the compile directory. A warning on

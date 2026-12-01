@@ -446,10 +446,19 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
       });
       continue;
     }
+    // The two visitors that drop reports behind an option: a null returned by an inlined
+    // function (ReturnVisitor), a null an inlined function checked for (SuppressInlineDefensiveChecksVisitor).
+    const visitors = unset(config, [
+      { option: 'suppress-null-return-paths', value: 'false' },
+      { option: 'suppress-inlined-defensive-checks', value: 'false' },
+    ]).map((f) => [f]);
     out.push({
       ...base,
       kind: 'unknown',
-      text: "No warning for this report: one of clang's report visitors dropped it (suppress-null-return-paths, suppress-inlined-defensive-checks, …).",
+      text:
+        "No warning for this report: one of clang's report visitors dropped it" +
+        (visitors.length ? '. Two of them can be turned off: a null an inlined function returned, a null an inlined function checked for.' : '.'),
+      fixes: visitors.length ? visitors : undefined,
     });
   }
   return out;

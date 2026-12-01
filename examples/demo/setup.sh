@@ -67,7 +67,7 @@ rm -rf "$probe"
 mkdir -p "$target"
 target="$(cd "$target" && pwd)"
 if [ "$target" != "$here" ]; then
-  cp -R "$here/src" "$here/include" "$here/Makefile" "$here/README.md" "$target/"
+  cp -R "$here/src" "$here/include" "$here/third_party" "$here/Makefile" "$here/README.md" "$target/"
 fi
 
 # compile_commands.json with absolute paths.
@@ -78,13 +78,14 @@ fi
     [ -e "$f" ] || continue
     rel="src/$(basename "$f")"
     case "$f" in
+      */gaps*.cpp) args="\"c++\", \"-std=c++20\"" ;;
       *.cpp) args="\"c++\", \"-std=c++17\"" ;;
       *) args="\"cc\", \"-std=c11\"" ;;
     esac
     [ $first = 1 ] || echo ","
     first=0
     printf '  {"directory": "%s", "file": "%s", "arguments": [%s, "-Iinclude", "-Wall", "-O0", "-g", "-c", "%s", "-o", "%s.o"]}' \
-      "$target" "$rel" "$args" "$rel" "${rel%.*}"
+      "$target" "$rel" "$args, \"-isystem\", \"third_party\"" "$rel" "${rel%.*}"
   done
   echo
   echo "]"
@@ -110,7 +111,8 @@ if [ ! -e "$target/.vscode/csa-inspector.json" ] || [ $force = 1 ]; then
     "src/buffer.c": { "checkers": ["core", "unix.Malloc", "debug.ExprInspection"] },
     "src/taint.c": { "checkers": ["core", "$taint", "debug.TaintTest"] },
     "src/inspect.c": { "checkers": ["core", "debug.ExprInspection"] },
-    "src/shapes.cpp": { "checkers": ["core", "cplusplus"] }
+    "src/shapes.cpp": { "checkers": ["core", "cplusplus"] },
+    "src/gaps.cpp": { "checkers": ["core", "cplusplus"] }
   }
 }
 JSON
