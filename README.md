@@ -3,8 +3,9 @@
 This project builds a VS Code extension to inspect the internal states of the
 Clang Static Analyzer and its checkers. It runs the analyzer's `debug.*`
 checkers on a file of your project and shows the call graph, the CFG with
-liveness, and the exploded graph with the program state at each node, as
-interactive views beside the code.
+liveness, the dominator trees with control and data dependencies, and the
+exploded graph with the program state at each node, as interactive views beside
+the code.
 
 It works over Remote-SSH: see [Working over SSH](docs/features.md#working-over-ssh).
 
@@ -73,12 +74,19 @@ own rules, cross builds.
 
    ![CFG of updatewindow with block B15 selected](docs/images/cfg-liveness.png)
 
-4. Open the **Exploded graph** tab. Type in the filter under the graph to find a
+4. Open the **Dominators** tab for the dominator tree. The buttons above it
+   switch to post-dominators, control dependencies and
+   [data dependencies](docs/features.md#data-dependencies) with a backward
+   slice per statement. Click a block for its elements:
+
+   ![Dominator tree of updatewindow with block B9 selected](docs/images/dominators.png)
+
+5. Open the **Exploded graph** tab. Type in the filter under the graph to find a
    node, and click it for its program points and program state:
 
    ![Exploded graph of updatewindow with node #1472 selected](docs/images/exploded-graph.png)
 
-5. The **Options** tab shows the `compile_commands.json` in use and sets
+6. The **Options** tab shows the `compile_commands.json` in use and sets
    analyzer options for the file or the project. *Export setup…* and *Import
    setup…* carry them to another project:
 

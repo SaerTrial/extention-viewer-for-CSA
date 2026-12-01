@@ -206,6 +206,8 @@ listed below the table.
 If clang crashes while it prints a tree (clang 18 does on the dominators of
 zlib's `inflate`), the tab shows what was printed and says it is incomplete.
 
+![Dominator tree of updatewindow with block B9 selected](images/dominators.png)
+
 #### Data dependencies
 
 Clang dumps control dependencies but not data dependencies, so the fourth view
