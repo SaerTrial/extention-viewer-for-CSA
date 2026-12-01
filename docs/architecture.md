@@ -114,6 +114,10 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
    `fontname="Courier"`: the wasm Graphviz has no fonts and sizes boxes from
    built-in metrics, which it only has for a few families (Courier is a fixed
    0.6 em), and `main.css` draws the text in a monospace font of that width.
+   Graphviz leaves most shapes of a node unfilled (the statement rows of a CFG
+   block), and an unfilled SVG shape takes a click only on its outline:
+   `main.css` sets `pointer-events: all` on node shapes, so the whole node
+   selects.
 
 Every command line and its output is kept in the model's `raw` list (Raw tab) and
 printed to the *CSA Inspector* output channel.

@@ -127,6 +127,20 @@ describe('C function views', () => {
     assert.deepEqual(fns.sort(), ['compute', 'deref', 'helper']);
   });
 
+  it('takes a click anywhere inside a block', async () => {
+    // Graphviz fills only the coloured rows of a block. An unfilled SVG shape takes a
+    // click on its outline and nothing inside it, so the stylesheet has to say otherwise.
+    const cfg = parseCfgDump(text(await runner.runDebugChecker(file(), 'debug.DumpCFG', 'compute')));
+    const dom = parsePairsDump(text(await runner.runDebugChecker(file(), 'debug.DumpDominators', 'compute')));
+    for (const svg of [layout(cfgToDot(cfg[0])), layout(pairsToDot(dom[0], cfg[0]))]) {
+      const nodes = svg.split(/<g id="[^"]*" class="node">/).slice(1).map((n) => n.split('</g>')[0]);
+      assert.ok(nodes.length > 2 && nodes.some((n) => /<(polygon|ellipse|path) fill="none"/.test(n)), 'the layout has no unfilled node shapes any more');
+    }
+    const css = fs.readFileSync(path.join(root, 'media', 'main.css'), 'utf8');
+    const rule = /\.graph-wrap g\.node polygon, \.graph-wrap g\.node path, \.graph-wrap g\.node ellipse \{ pointer-events: all; \}/;
+    assert.match(css, rule);
+  });
+
   it('CFG + liveness + dominators for one function', async () => {
     const cfg = parseCfgDump(text(await runner.runDebugChecker(file(), 'debug.DumpCFG', 'compute')));
     assert.equal(cfg.length, 1);

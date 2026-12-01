@@ -47,6 +47,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .graph-tools button { background: #fffd; color: #333; border: 1px solid #ccc; }
 .graph-tools button.on { background: #1e6fd9; color: #fff; border-color: #1e6fd9; }
 .graph-wrap g.node { cursor: pointer; }
+/* Graphviz leaves most table cells unfilled, and an unfilled shape only takes a click on its outline: make the whole node the target. */
+.graph-wrap g.node polygon, .graph-wrap g.node path, .graph-wrap g.node ellipse { pointer-events: all; }
 .graph-wrap g.node.selected polygon, .graph-wrap g.node.selected path, .graph-wrap g.node.selected ellipse {
   stroke: var(--hl) !important; stroke-width: 3px;
 }
