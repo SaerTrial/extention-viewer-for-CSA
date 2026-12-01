@@ -980,13 +980,29 @@
       side.innerHTML = '';
       const id = chosen();
       if (!id) {
+        // One line per term: what an edge says, then what is followed.
+        const code = (...terms) => el('span', { class: 'dep-key' }, terms.map((t) => el('code', {}, t)));
+        const line = (cls, word) => el('span', { class: 'dep-key' }, el('i', { class: 'dep-line ' + cls }), el('b', {}, word));
+        const legend = (rows) => el('div', { class: 'dep-legend' }, rows.map(([key, text]) => [key, el('span', {}, text)]));
         add(side,
           el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
-          el('p', { class: 'note' }, 'Definition → statement that reads it. ',
-            el('span', { class: 'mono' }, 'x[]  x.f  p->f  *p'), ': part of x. ', el('span', { class: 'mono' }, 'x()'), ': a call may write x. ',
-            'Dotted: an operand from another block. Dashed: control dependency. Orange: no value written yet.'),
-          el('p', { class: 'note' }, 'Follows parameters and locals by name; not writes through another pointer, globals or fields of this.'),
-          el('p', { class: 'note' }, 'Click a statement for its backward slice.'));
+          el('p', { class: 'note' }, 'Click a statement for its backward slice.'),
+          el('h4', {}, 'Edges'),
+          legend([
+            [line('solid', 'A → B'), 'B reads what A defines'],
+            [code('x'), 'the whole variable'],
+            [code('x[]', 'x.f', 'p->f', '*p'), 'part of x'],
+            [code('x()'), 'a call may write x'],
+            [code('[&x]'), 'a lambda may write x'],
+            [line('dotted', 'Dotted'), 'an operand from another block'],
+            [line('dashed', 'Dashed'), 'control dependency'],
+            [line('orange', 'Orange'), 'no value written yet'],
+          ]),
+          el('h4', {}, 'Limits'),
+          legend([
+            [el('b', {}, 'Followed'), 'parameters and locals, by name'],
+            [el('b', {}, 'Not followed'), ['writes through another pointer, globals, fields of ', el('code', {}, 'this')]],
+          ]));
         return;
       }
       const n = ix.byId.get(id);
