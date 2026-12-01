@@ -80,7 +80,8 @@ own rules, cross builds.
    ![Exploded graph of updatewindow with node #1472 selected](docs/images/exploded-graph.png)
 
 5. The **Options** tab shows the `compile_commands.json` in use and sets
-   analyzer options for the file or the project:
+   analyzer options for the file or the project. *Export setup…* and *Import
+   setup…* carry them to another project:
 
    ![Options tab for inflate.c](docs/images/options.png)
 
@@ -89,8 +90,8 @@ Toolchain**.
 
 ## Documentation
 
-* [Features](docs/features.md): every view, per-file options, notes, CTU,
-  Remote-SSH, settings
+* [Features](docs/features.md): every view, per-file options and sharing them,
+  notes, CTU, Remote-SSH, settings
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,

@@ -40,7 +40,7 @@ binary.
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
-| `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values) |
+| `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
 | `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
@@ -341,6 +341,7 @@ Host → webview:
 | `loading` | status text while clang runs |
 | `model` | the whole `InspectorModel` |
 | `options` | a fresh `OptionsModel` after a save |
+| `setupImported` | an imported option setup, fitted to this clang and project, for the Options form (scope, set, what was left out or kept) |
 | `tab` | switch to a tab |
 | `toolchain` | a new `ToolchainReport` |
 | `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
@@ -352,7 +353,7 @@ Host → webview:
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
-`openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
+`exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty

@@ -1608,11 +1608,19 @@
         btn('Save & re-run', () => saveDraft(true), 'primary'),
         btn('Save', () => saveDraft(false)),
         btn('Edit JSON', () => post({ type: 'openOptionsJson' })),
+        btn('Export setup…', () => post({ type: 'exportSetup', scope: d.scope, set: draftSet(d) }), '',
+          S.optScope === 'file' ? 'Write this file\'s options, on top of the project defaults, to a file someone else can import' : 'Write the project defaults to a file someone else can import'),
+        btn('Import setup…', () => post({ type: 'importSetup', scope: S.optScope }), '', 'Load a setup file into this form, for this file or the project defaults. clang uses it once you save.'),
       ),
       el('div', { id: 'opt-unsaved', class: 'unsaved', style: optionsDirty() ? '' : 'display:none' },
         el('span', {}, 'Unsaved changes. clang keeps using the saved options until you save them (Save or discard before switching scope).'),
         btn('Save & re-run', () => saveDraft(true), 'primary'),
         btn('Discard', () => { S.optDraft = null; render(); })),
+      d.imported ? el('p', { class: 'note imported' },
+        `Imported ${d.imported.name}`, d.imported.clang ? ` (made with ${d.imported.clang})` : '', `: ${d.imported.what}`,
+        optionsDirty() ? '.' : ', the same as the saved ones.',
+        d.imported.kept.length ? ` Kept this project's ${d.imported.kept.join(', ')}.` : '',
+        d.imported.unknown.length ? el('span', { class: 'warn' }, ` Left out, not in this clang: ${d.imported.unknown.join(', ')}.`) : null) : null,
       o.workspaceRoot ? null : el('p', { class: 'warn' }, 'Open a folder to save options (they are stored in .vscode/csa-inspector.json).'),
       el('p', { class: 'note' },
         'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found, so this file is analyzed with no flags.'),
@@ -1982,6 +1990,25 @@
         syncDraft(msg.options);
         if (S.tab === 'options') render();
         else refreshDirty();
+      }
+    } else if (msg.type === 'setupImported') {
+      // Import setup…: the setup replaces the form of the chosen scope, unsaved.
+      if (S.model) {
+        const o = S.model.options;
+        const set = msg.set || {};
+        S.optScope = msg.scope === 'defaults' ? 'defaults' : 'file';
+        S.optDraft = {
+          scope: S.optScope,
+          key: o.fileKey,
+          analyzerConfig: Object.assign({}, set.analyzerConfig || {}),
+          extraArgs: (set.extraArgs || []).join('\n'),
+          cc1Args: (set.cc1Args || []).join('\n'),
+          checkers: (set.checkers || []).join('\n'),
+          saved: optSnapshot(S.optScope === 'defaults' ? o.defaults : o.file),
+          imported: { name: msg.name, what: msg.what, clang: msg.clang, unknown: msg.unknown || [], kept: msg.kept || [] },
+        };
+        S.tab = 'options';
+        render();
       }
     } else if (msg.type === 'toolchain') {
       if (S.model) {

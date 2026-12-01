@@ -29,7 +29,7 @@ import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemH
 import { checkToolchain, llvmMajor, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
-import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
+import { describeOptionSet, enumValues, effectiveOptions, fitSetup, makeSetup, mergeOptionSets, numericDefault, parseAnalyzerConfigHelp, parseSetup } from '../src/options';
 import {
   analysisTimeMs,
   analyzedFunctionFiles,
@@ -306,6 +306,87 @@ describe('analyzer options', () => {
     if (!dot) return;
     const g = parseExplodedGraphDot(dot);
     assert.ok(!g.nodes.some((n) => n.points.some((p) => p.kind === 'CallEnter')));
+  });
+
+  it('exports an option setup and reads one back', () => {
+    // Empty values go, and ctu-dir stays behind: it names a directory of this project.
+    const { setup, leftOut } = makeSetup(
+      { analyzerConfig: { ipa: 'dynamic', 'max-nodes': ' ', 'ctu-dir': '/p/.csa-ctu' }, extraArgs: ['-DX'], cc1Args: [], checkers: [] },
+      'clang version 19.1.7',
+    );
+    assert.deepEqual(setup, { csaInspectorSetup: 1, clang: 'clang version 19.1.7', options: { analyzerConfig: { ipa: 'dynamic' }, extraArgs: ['-DX'] } });
+    assert.deepEqual(leftOut, ['ctu-dir']);
+    assert.equal(describeOptionSet(setup.options), '1 option, 1 flag');
+    assert.equal(describeOptionSet({ analyzerConfig: { a: '1', b: '2' }, checkers: ['core'], cc1Args: ['-x', '8'] }), '2 options, 2 flags, 1 checker');
+    assert.deepEqual(parseSetup(JSON.stringify(setup)), { options: setup.options, clang: 'clang version 19.1.7' });
+
+    // A project's .vscode/csa-inspector.json gives its defaults; values written as numbers or booleans are taken.
+    assert.deepEqual(
+      parseSetup(JSON.stringify({ compileCommands: 'x.json', defaults: { analyzerConfig: { 'max-nodes': 500, 'prune-paths': false } }, files: { 'a.c': { extraArgs: ['-DA'] } } })),
+      { options: { analyzerConfig: { 'max-nodes': '500', 'prune-paths': 'false' } } },
+    );
+    // So does a bare option set.
+    assert.deepEqual(parseSetup('{"checkers":["core"," unix.Malloc "]}'), { options: { checkers: ['core', 'unix.Malloc'] } });
+
+    for (const [bad, why] of [
+      ['{', /not JSON/],
+      ['[]', /not a JSON object/],
+      ['{"files":{"a.c":{}}}', /no project defaults/],
+      ['{"options":[]}', /"options" is not an object/],
+      ['{"options":{"analyzerConfig":{"ipa":["dynamic"]}}}', /value of "ipa"/],
+      ['{"options":{"checkers":"core"}}', /"checkers" is not a list of strings/],
+      ['{"options":{"analyzerConfig":{"ipa":""}}}', /sets no options/],
+      ['{"name":"something else"}', /sets no options/],
+    ] as const) {
+      const r = parseSetup(bad);
+      assert.ok('error' in r && why.test(r.error), `${bad}: ${JSON.stringify(r)}`);
+    }
+  });
+
+  it('fits an imported setup to this clang and this project', async (t) => {
+    const help = await runner.checkerHelp();
+    const known = {
+      options: [await runner.configHelp(), ...(await runner.checkerOptionHelp())].flatMap((x) => parseAnalyzerConfigHelp(x)).map((o) => o.name),
+      checkers: [help.stable, help.alpha, help.developer].flatMap((x) => parseCheckerHelp(x)).map((c) => c.name),
+    };
+    const theirs = {
+      analyzerConfig: { ipa: 'none', 'some-future-option': '7', 'ctu-dir': '/their/project/.csa-ctu', 'unix.DynamicMemoryModeling:Optimistic': 'true' },
+      cc1Args: ['-analyzer-max-loop', '8'],
+      checkers: ['core', 'unix.Malloc', 'future.NewChecker'],
+    };
+    const fit = fitSetup(theirs, { analyzerConfig: { 'ctu-dir': '.csa-ctu', 'prune-paths': 'false' } }, known);
+    // What this clang doesn't list is left out (clang stops on an unknown option or checker),
+    // their ctu-dir is not taken, ours is kept, and the rest replaces what was set.
+    assert.deepEqual(fit.unknownOptions, ['some-future-option']);
+    assert.deepEqual(fit.unknownCheckers, ['future.NewChecker']);
+    assert.deepEqual(fit.kept, ['ctu-dir']);
+    assert.deepEqual(fit.set, {
+      analyzerConfig: { ipa: 'none', 'unix.DynamicMemoryModeling:Optimistic': 'true', 'ctu-dir': '.csa-ctu' },
+      cc1Args: ['-analyzer-max-loop', '8'],
+      checkers: ['core', 'unix.Malloc'],
+    });
+    // Into a project with no ctu-dir of its own: none.
+    assert.deepEqual(fitSetup(theirs, undefined, known).set.analyzerConfig, { ipa: 'none', 'unix.DynamicMemoryModeling:Optimistic': 'true' });
+    // When clang's lists can't be read, nothing is judged unknown.
+    const blind = fitSetup(theirs, undefined, { options: [], checkers: [] });
+    assert.deepEqual([blind.unknownOptions, blind.unknownCheckers], [[], []]);
+    assert.equal(blind.set.analyzerConfig?.['some-future-option'], '7');
+    // Every checker unknown: the list goes, and the run falls back to the setting.
+    assert.equal(fitSetup({ checkers: ['future.NewChecker'], analyzerConfig: { ipa: 'none' } }, undefined, known).set.checkers, undefined);
+
+    // clang takes the fitted setup as it is, and stops on the one that wasn't fitted.
+    const file = path.join(fixtures, 'sample.c');
+    const mine = fitSetup(theirs, undefined, known).set;
+    const ok = await runner.runExplodedGraph(file, 'compute', false, mergeOptionSets(mine));
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.ok(ok.args.join(' ').includes('ipa=none') && ok.args.join(' ').includes('unix.Malloc'));
+    const dot = egraphOrSkip(t, ok);
+    if (dot) {
+      assert.ok(!parseExplodedGraphDot(dot).nodes.some((n) => n.points.some((p) => p.kind === 'CallEnter')), 'ipa=none from the setup: no call is entered');
+    }
+    const raw = await runner.runExplodedGraph(file, 'compute', false, mergeOptionSets({ analyzerConfig: { 'some-future-option': '7' } }));
+    assert.notEqual(raw.code, 0);
+    assert.match(raw.stderr, /some-future-option/);
   });
 });
 

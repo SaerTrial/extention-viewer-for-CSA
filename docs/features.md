@@ -31,6 +31,7 @@ Options tab says so.
 | **CSA Inspector: Inspect Function at Cursor** (`Cmd+Alt+I` / `Ctrl+Alt+I`, editor context menu) | all views of the function around the cursor |
 | **CSA Inspector: Inspect Function…** | pick from the functions the analyzer would analyze |
 | **CSA Inspector: Use an Existing compile_commands.json…** | pick one: a transformed one, CMake's, CI's, another machine's |
+| **CSA Inspector: Export Option Setup…** / **Import Option Setup…** | [share analyzer options](#sharing-a-setup) between projects and people |
 
 ### Making compile_commands.json
 
@@ -434,6 +435,49 @@ When analyzer options are set, clang runs with
 with an error above the tabs instead of being silently ignored. Errors that clang
 prints without a source location, such as a missing CTU index, show up there too,
 with a button for the fix.
+
+### Sharing a setup
+
+To let someone try your options on their project, or to carry them to another
+project of yours:
+
+* **Export setup…** (Options tab, or **CSA Inspector: Export Option Setup…**)
+  writes the options in the form to a file: in the file scope this file's
+  options on top of the project defaults, in the project scope the defaults.
+  Unsaved edits are included. `ctu-dir` is left out, since it names a directory
+  of this project. The run's checkers are included when you changed them, in the
+  Options tab or in `csaInspector.pathSensitiveCheckers`.
+* **Import setup…** (Options tab, or **CSA Inspector: Import Option Setup…**)
+  reads such a file, asks whether it is for the project defaults or for this
+  file, and puts it in the form in place of what was there. Nothing is saved
+  yet: the form shows it as unsaved, each section says how many of its options
+  are now set, and *Save & re-run* uses it. *Discard* drops it.
+
+![Options tab after Import setup…: the setup is in the form, not saved yet](images/option-setup.png)
+
+An import fits the setup to where it lands:
+
+* an option or checker your clang doesn't list is left out and named in the
+  line under the banner (clang would stop on it), so a setup made with a newer
+  clang still loads;
+* your project's own `ctu-dir` is kept. A setup that turns CTU on needs an index
+  here: *Build CTU index* makes one.
+
+The file is JSON, and can be written by hand. A project's
+`.vscode/csa-inspector.json` imports too (its `defaults`), and so does a bare
+option set.
+
+```json
+{
+  "csaInspectorSetup": 1,
+  "clang": "clang version 19.1.7",
+  "options": {
+    "analyzerConfig": { "ipa": "dynamic", "max-nodes": "500000", "prune-paths": "false" },
+    "cc1Args": ["-analyzer-inline-max-stack-depth=6"],
+    "checkers": ["core", "unix.Malloc", "debug.ExprInspection"]
+  }
+}
+```
 
 ## Cross translation unit (CTU) analysis
 

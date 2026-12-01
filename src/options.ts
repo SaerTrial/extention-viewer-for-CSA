@@ -80,6 +80,162 @@ export function effectiveOptions(opts: OptionsFile, workspaceRoot: string, file:
   return mergeOptionSets(opts.defaults, opts.files?.[fileKey(workspaceRoot, file)]);
 }
 
+/** A set without its empty values; undefined when nothing is left. */
+export function cleanOptionSet(s: OptionSet): OptionSet | undefined {
+  const out: OptionSet = {};
+  const cfg = Object.fromEntries(
+    Object.entries(s.analyzerConfig ?? {}).filter(([, v]) => v !== undefined && String(v).trim() !== ''),
+  );
+  if (Object.keys(cfg).length) {
+    out.analyzerConfig = cfg;
+  }
+  if (s.cc1Args?.length) {
+    out.cc1Args = s.cc1Args;
+  }
+  if (s.extraArgs?.length) {
+    out.extraArgs = s.extraArgs;
+  }
+  if (s.checkers?.length) {
+    out.checkers = s.checkers;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+// ---------- Option setups: a set to hand to someone else ----------
+//
+// { "csaInspectorSetup": 1, "clang": "clang version 19.1.7", "options": { "analyzerConfig": { "ipa": "dynamic" } } }
+//
+// Export writes one (Options tab: Export setup…), Import loads one into the
+// Options tab's form for a file or for the project defaults.
+
+/** Options that name a place in one project: a setup leaves them out, and an import keeps the project's own. */
+export const PROJECT_BOUND_OPTIONS = ['ctu-dir'];
+
+export interface SetupFile {
+  /** Format version. */
+  csaInspectorSetup: number;
+  /** The clang the setup was made with (its --version line), for the reader. */
+  clang?: string;
+  options: OptionSet;
+}
+
+/** "3 options, 2 flags, 1 checker": what a set sets, for messages. */
+export function describeOptionSet(s: OptionSet): string {
+  const n = (count: number, what: string) => (count ? `${count} ${what}${count === 1 ? '' : 's'}` : '');
+  const parts = [
+    n(Object.keys(s.analyzerConfig ?? {}).length, 'option'),
+    n((s.extraArgs?.length ?? 0) + (s.cc1Args?.length ?? 0), 'flag'),
+    n(s.checkers?.length ?? 0, 'checker'),
+  ].filter(Boolean);
+  return parts.join(', ') || 'no options';
+}
+
+/** The setup file for a set, and the project-bound options left out of it. */
+export function makeSetup(set: OptionSet, clang?: string): { setup: SetupFile; leftOut: string[] } {
+  const cfg = { ...(set.analyzerConfig ?? {}) };
+  const leftOut = PROJECT_BOUND_OPTIONS.filter((n) => String(cfg[n] ?? '').trim() !== '');
+  for (const n of PROJECT_BOUND_OPTIONS) {
+    delete cfg[n];
+  }
+  const options = cleanOptionSet({ ...set, analyzerConfig: cfg }) ?? {};
+  return { setup: { csaInspectorSetup: 1, ...(clang ? { clang } : {}), options }, leftOut };
+}
+
+/**
+ * Reads a setup: an exported one, a `.vscode/csa-inspector.json` (its project
+ * defaults), or a bare option set.
+ */
+export function parseSetup(text: string): { options: OptionSet; clang?: string } | { error: string } {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    return { error: `it is not JSON (${(e as Error).message})` };
+  }
+  const isObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
+  if (!isObject(json)) {
+    return { error: 'it is not a JSON object' };
+  }
+  const projectFile = !('options' in json) && ('defaults' in json || 'files' in json || 'compileCommands' in json);
+  if (projectFile && !isObject(json.defaults)) {
+    return { error: 'it is a csa-inspector.json with no project defaults' };
+  }
+  const raw = 'options' in json ? json.options : projectFile ? json.defaults : json;
+  if (!isObject(raw)) {
+    return { error: '"options" is not an object' };
+  }
+  const options: OptionSet = {};
+  if (raw.analyzerConfig !== undefined) {
+    if (!isObject(raw.analyzerConfig)) {
+      return { error: '"analyzerConfig" is not an object of option names and values' };
+    }
+    options.analyzerConfig = {};
+    for (const [k, v] of Object.entries(raw.analyzerConfig)) {
+      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+        return { error: `the value of "${k}" is not a string, number or boolean` };
+      }
+      options.analyzerConfig[k] = String(v);
+    }
+  }
+  for (const key of ['cc1Args', 'extraArgs', 'checkers'] as const) {
+    const v = raw[key];
+    if (v === undefined) {
+      continue;
+    }
+    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) {
+      return { error: `"${key}" is not a list of strings` };
+    }
+    options[key] = v.map((x) => String(x).trim()).filter(Boolean);
+  }
+  const cleaned = cleanOptionSet(options);
+  if (!cleaned) {
+    return { error: 'it sets no options' };
+  }
+  return { options: cleaned, ...(typeof json.clang === 'string' ? { clang: json.clang } : {}) };
+}
+
+export interface SetupFit {
+  /** What goes into the form. */
+  set: OptionSet;
+  /** Options and checkers of the setup this clang doesn't list: left out, since clang stops on them. */
+  unknownOptions: string[];
+  unknownCheckers: string[];
+  /** Project-bound options kept from the current set. */
+  kept: string[];
+}
+
+/**
+ * An imported setup made to fit here: without what this clang doesn't know
+ * (`known`, when given), and with the project-bound options of `current`.
+ */
+export function fitSetup(imported: OptionSet, current: OptionSet | undefined, known: { options?: string[]; checkers?: string[] } = {}): SetupFit {
+  const fit: SetupFit = { set: {}, unknownOptions: [], unknownCheckers: [], kept: [] };
+  const knownOptions = known.options?.length ? new Set(known.options) : undefined;
+  const cfg: Record<string, string> = {};
+  for (const [k, v] of Object.entries(imported.analyzerConfig ?? {})) {
+    if (PROJECT_BOUND_OPTIONS.includes(k)) {
+      continue;
+    }
+    if (knownOptions && !knownOptions.has(k)) {
+      fit.unknownOptions.push(k);
+    } else {
+      cfg[k] = v;
+    }
+  }
+  for (const n of PROJECT_BOUND_OPTIONS) {
+    const own = String(current?.analyzerConfig?.[n] ?? '').trim();
+    if (own) {
+      cfg[n] = own;
+      fit.kept.push(n);
+    }
+  }
+  // "core" names a package: known when a checker is in it.
+  const knownChecker = (c: string) => !known.checkers?.length || known.checkers.some((k) => k === c || k.startsWith(c + '.'));
+  const checkers = (imported.checkers ?? []).filter((c) => knownChecker(c) || (fit.unknownCheckers.push(c), false));
+  fit.set = cleanOptionSet({ analyzerConfig: cfg, cc1Args: imported.cc1Args, extraArgs: imported.extraArgs, checkers }) ?? {};
+  return fit;
+}
+
 /** Render analyzer-config as cc1 flags, dropping empty values (empty = "use clang's default"). */
 export function analyzerConfigFlags(cfg: Record<string, string>): string[] {
   const out: string[] = [];

@@ -60,6 +60,16 @@
         "category": "CSA Inspector"
       },
       {
+        "command": "csaInspector.exportSetup",
+        "title": "Export Option Setup…",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.importSetup",
+        "title": "Import Option Setup…",
+        "category": "CSA Inspector"
+      },
+      {
         "command": "csaInspector.buildCtuIndex",
         "title": "Build CTU Index",
         "category": "CSA Inspector"

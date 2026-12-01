@@ -32,11 +32,17 @@ import {
   FEATURED_GROUPS,
   FEATURED_OPTIONS,
   OptionSet,
+  cleanOptionSet,
+  describeOptionSet,
   effectiveOptions,
   fileKey,
+  fitSetup,
   loadOptions,
+  makeSetup,
+  mergeOptionSets,
   optionsPath,
   parseAnalyzerConfigHelp,
+  parseSetup,
   saveOptions,
 } from './options';
 import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
@@ -927,26 +933,6 @@ function publishDiagnostics(
   }
 }
 
-function cleanOptionSet(s: OptionSet): OptionSet | undefined {
-  const out: OptionSet = {};
-  const cfg = Object.fromEntries(
-    Object.entries(s.analyzerConfig ?? {}).filter(([, v]) => v !== undefined && String(v).trim() !== ''),
-  );
-  if (Object.keys(cfg).length) {
-    out.analyzerConfig = cfg;
-  }
-  if (s.cc1Args?.length) {
-    out.cc1Args = s.cc1Args;
-  }
-  if (s.extraArgs?.length) {
-    out.extraArgs = s.extraArgs;
-  }
-  if (s.checkers?.length) {
-    out.checkers = s.checkers;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
 async function saveOptionsFromPanel(scope: 'file' | 'defaults', set: OptionSet, rerun: boolean) {
   if (!last) {
     return;
@@ -979,6 +965,127 @@ async function saveOptionsFromPanel(scope: 'file' | 'defaults', set: OptionSet, 
   } else {
     InspectorPanel.current?.setOptions(await optionsModel(last.uri.fsPath));
   }
+}
+
+/**
+ * Export setup…: the options in effect for a scope, written to a file someone
+ * else can import. `set` is the Options tab's form for that scope (unsaved
+ * edits too); without it, the saved options. For a file, the project defaults
+ * are underneath.
+ */
+async function exportSetup(scope: 'file' | 'defaults' = 'file', set?: OptionSet) {
+  if (!last) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const root = rootFor(file);
+  const opts = root ? safeLoadOptions(root) : {};
+  const key = root ? fileKey(root, file) : undefined;
+  // The form sends every field, empty ones too: an empty checker list must not hide the defaults'.
+  const own = cleanOptionSet(set ?? (scope === 'defaults' ? opts.defaults : key ? opts.files?.[key] : undefined) ?? {});
+  const merged: OptionSet = scope === 'defaults' ? mergeOptionSets(own) : mergeOptionSets(opts.defaults, own);
+  if (!merged.checkers?.length) {
+    // The run's checkers come from the setting then: part of the setup when the user changed it.
+    const s = settings().inspect<string[]>('pathSensitiveCheckers');
+    const mine = s?.workspaceFolderValue ?? s?.workspaceValue ?? s?.globalValue;
+    if (mine?.length) {
+      merged.checkers = [...mine];
+    }
+  }
+  const { setup, leftOut } = makeSetup(merged, (await getToolchain(file)).clangVersion);
+  if (!Object.keys(setup.options).length) {
+    vscode.window.showInformationMessage(
+      `CSA Inspector: no options are set ${scope === 'defaults' ? 'in the project defaults' : 'for this file'}, so there is nothing to export.`,
+    );
+    return;
+  }
+  const target = await vscode.window.showSaveDialog({
+    title: 'Export option setup',
+    saveLabel: 'Export',
+    defaultUri: vscode.Uri.file(path.join(root ?? path.dirname(file), 'csa-setup.json')),
+    filters: { JSON: ['json'] },
+  });
+  if (!target) {
+    return;
+  }
+  try {
+    fs.writeFileSync(target.fsPath, JSON.stringify(setup, null, 2) + '\n');
+  } catch (e) {
+    vscode.window.showErrorMessage(`CSA Inspector: can't write ${target.fsPath}: ${(e as Error).message}`);
+    return;
+  }
+  vscode.window.showInformationMessage(
+    `CSA Inspector: exported ${describeOptionSet(setup.options)} to ${target.fsPath}.` +
+      (leftOut.length ? ` Left out: ${leftOut.join(', ')} (this project's own).` : ''),
+  );
+}
+
+/**
+ * Import setup…: load a setup file into the Options tab's form, for this file
+ * or the project defaults. Nothing is saved: the form shows it as unsaved.
+ */
+async function importSetup(scope?: 'file' | 'defaults') {
+  if (!last) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const root = rootFor(file);
+  if (!root) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to save analyzer options.');
+    return;
+  }
+  const picked = await vscode.window.showOpenDialog({
+    title: 'Import option setup',
+    openLabel: 'Import',
+    canSelectMany: false,
+    defaultUri: vscode.Uri.file(root),
+    filters: { JSON: ['json'] },
+  });
+  if (!picked?.length) {
+    return;
+  }
+  const from = picked[0].fsPath;
+  let parsed: ReturnType<typeof parseSetup>;
+  try {
+    parsed = parseSetup(fs.readFileSync(from, 'utf8'));
+  } catch (e) {
+    parsed = { error: (e as Error).message };
+  }
+  if ('error' in parsed) {
+    vscode.window.showErrorMessage(`CSA Inspector: ${path.basename(from)} is not an option setup: ${parsed.error}.`);
+    return;
+  }
+  const key = fileKey(root, file);
+  const what = describeOptionSet(parsed.options);
+  const choices: (vscode.QuickPickItem & { scope: 'file' | 'defaults' })[] = [
+    { label: 'Project defaults', description: 'every file of this project', scope: 'defaults' },
+    { label: 'This file', description: key, scope: 'file' },
+  ];
+  const to = await vscode.window.showQuickPick(scope === 'file' ? choices.reverse() : choices, {
+    title: `Import ${path.basename(from)} (${what})`,
+    placeHolder: 'Use the setup for',
+  });
+  if (!to) {
+    return;
+  }
+  const opts = safeLoadOptions(root);
+  const [available, catalog] = await Promise.all([getConfigHelp(), getCheckerCatalog()]);
+  const fit = fitSetup(parsed.options, to.scope === 'defaults' ? opts.defaults : opts.files?.[key], {
+    options: available.map((a) => a.name),
+    checkers: catalog.all.map((c) => c.name),
+  });
+  const panel = InspectorPanel.current;
+  panel?.showTab('options');
+  panel?.send({
+    type: 'setupImported',
+    scope: to.scope,
+    set: fit.set,
+    name: path.basename(from),
+    what: describeOptionSet(fit.set),
+    clang: parsed.clang,
+    unknown: [...fit.unknownOptions, ...fit.unknownCheckers],
+    kept: fit.kept,
+  });
 }
 
 /** Change some fields of this file's option set, keeping the rest. */
@@ -1577,6 +1684,12 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'buildCtu':
       await buildCtu();
       break;
+    case 'exportSetup':
+      await exportSetup(msg.scope === 'defaults' ? 'defaults' : 'file', (msg.set ?? {}) as OptionSet);
+      break;
+    case 'importSetup':
+      await importSetup(msg.scope === 'defaults' ? 'defaults' : 'file');
+      break;
     case 'openOptionsJson': {
       const root = rootFor(last?.uri.fsPath);
       if (root) {
@@ -1725,6 +1838,18 @@ export function activate(context: vscode.ExtensionContext) {
         await inspectCmd(false)();
       }
       InspectorPanel.current?.showTab('options');
+    }),
+    command('csaInspector.exportSetup', async () => {
+      if (!last) {
+        await inspectCmd(false)();
+      }
+      await exportSetup();
+    }),
+    command('csaInspector.importSetup', async () => {
+      if (!last) {
+        await inspectCmd(false)();
+      }
+      await importSetup();
     }),
     command('csaInspector.refresh', async () => {
       if (last) {
