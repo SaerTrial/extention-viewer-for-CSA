@@ -15,11 +15,15 @@ npm ci --no-audit --no-fund
 npm run package   # compiles, and gives each commit its own version (scripts/package.js)
 vsix="$PWD/csa-inspector.vsix"
 
-# Inside a VS Code integrated terminal, `code` talks to the server directly.
+# Inside a VS Code integrated terminal, `code` talks to the server directly. A
+# terminal kept across a window reload still names the old window's socket, and
+# `code` then fails: fall through to the server's own CLI.
 if [ -n "${VSCODE_IPC_HOOK_CLI:-}" ] && command -v code >/dev/null 2>&1; then
-  code --install-extension "$vsix" --force
-  echo "Installed $vsix. Reload the VS Code window (Developer: Reload Window)."
-  exit 0
+  if code --install-extension "$vsix" --force; then
+    echo "Installed $vsix. Reload the VS Code window (Developer: Reload Window)."
+    exit 0
+  fi
+  echo "This terminal's \`code\` can't reach VS Code (opened before a window reload?): using the server's own CLI." >&2
 fi
 
 # Otherwise use the newest installed server's own CLI.
