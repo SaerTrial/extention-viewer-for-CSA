@@ -372,6 +372,9 @@
 
   function render() {
     const m = S.model;
+    // The Options tab is redrawn on every save and compare step: keep its place.
+    const optionsPane = S.tab === 'options' ? app.querySelector('.pane.options') : null;
+    const optionsTop = optionsPane ? optionsPane.scrollTop : 0;
     app.innerHTML = '';
     S.notesRefresh = null;
     if (!m) {
@@ -437,6 +440,10 @@
       a.action === 'options' ? [' ', link('Open Options', () => { S.tab = 'options'; render(); }), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
     add(app, header, ...alerts, changesView(m), nav, main);
+    if (optionsTop) {
+      const pane = app.querySelector('.pane.options');
+      if (pane) pane.scrollTop = optionsTop;
+    }
   }
 
   // After a re-run of the same function: which options changed and what that did.
@@ -1406,6 +1413,47 @@
     }
   }
 
+  // ---------- Options: sections that fold ----------
+  // Open or folded is kept with the panel sizes (S.layout), so it survives
+  // re-renders and reloads.
+  const foldKey = (id) => 'options:fold:' + id;
+  /**
+   * A section under a bold header. opts.open: open until the user folds it;
+   * opts.forced (a filter is on): shown open, and a click saves nothing.
+   */
+  function fold(id, title, meta, body, opts) {
+    opts = opts || {};
+    const saved = S.layout[foldKey(id)];
+    return el('details', { class: 'fold', id: opts.id, open: opts.forced || (saved === undefined ? !!opts.open : !!saved) || undefined },
+      el('summary', { onclick: (e) => {
+        if (opts.forced) return;
+        S.layout[foldKey(id)] = !e.currentTarget.parentElement.open;
+        saveLayout();
+      } }, el('span', { class: 'fold-title' }, title), meta),
+      el('div', { class: 'fold-body' }, body));
+  }
+  /** `Value: "a", "b".` closing a description: the dropdown lists the same values. */
+  const VALUE_LIST = /\s*\bValues?:\s*(?:"[^"]*"\s*,?\s*)+\.?\s*$/;
+  /** An option's description: three lines at most (CSS); a click shows the rest. */
+  function optDesc(text) {
+    const mark = (t) => {
+      const cut = t.classList.contains('all') || t.scrollHeight > t.clientHeight + 1;
+      t.classList.toggle('cut', cut);
+      t.title = !cut ? '' : t.classList.contains('all') ? 'Click to shorten' : 'Click for the whole text';
+      return cut;
+    };
+    return el('div', {
+      class: 'opt-desc',
+      onmouseenter: (e) => mark(e.currentTarget),
+      onclick: (e) => {
+        const t = e.currentTarget;
+        if (!mark(t) || String(window.getSelection())) return;
+        t.classList.toggle('all');
+        mark(t);
+      },
+    }, text);
+  }
+
   function tabOptions(m) {
     const o = m.options;
     if (!S.optDraft || S.optDraft.scope !== S.optScope || S.optDraft.key !== o.fileKey) {
@@ -1428,25 +1476,35 @@
     const available = [
       ...o.available,
       ...Object.keys(dumped).filter((k) => k.includes(':') && !o.available.some((a) => a.name === k))
-        .map((k) => ({ name: k, type: 'checker option', description: 'Checker option (from debug.ConfigDumper).', defaultValue: dumped[k] })),
+        .map((k) => ({ name: k, type: 'checker option', description: 'From debug.ConfigDumper; not in this clang\'s option help.', defaultValue: dumped[k] })),
     ];
     const byName = new Map(available.map((a) => [a.name, a]));
+    const isSet = (a) => String(d.analyzerConfig[a.name] ?? '').trim() !== '';
+    // After an edit: the row's mark and the sections' counts, without re-rendering (keeps focus).
+    const edited = (a, e) => {
+      d.analyzerConfig[a.name] = e.target.value;
+      const tr = e.target.closest('tr');
+      if (tr) tr.classList.toggle('set', isSet(a));
+      for (const sec of sections) if (sec.refresh) sec.refresh();
+      refreshDirty();
+    };
     const input = (a) => {
       const val = d.analyzerConfig[a.name] ?? '';
       const ph = inherited[a.name] !== undefined ? `project: ${inherited[a.name]}` : a.defaultValue !== undefined && a.defaultValue !== '' ? `default: ${a.defaultValue}` : '';
       const choices = a.type === 'bool' ? ['true', 'false'] : a.values;
       if (choices && choices.length) {
         const known = val === '' || choices.includes(val);
-        return el('select', { onchange: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } },
+        return el('select', { onchange: (e) => edited(a, e) },
           el('option', { value: '' }, ph ? `(${ph})` : '(default)'),
           choices.map((c) => el('option', { value: c, selected: val === c || undefined }, c)),
           known ? null : el('option', { value: val, selected: true }, val));
       }
-      return el('input', { type: 'text', value: val, placeholder: ph, oninput: (e) => { d.analyzerConfig[a.name] = e.target.value; refreshDirty(); } });
+      return el('input', { type: 'text', value: val, placeholder: ph, oninput: (e) => edited(a, e) });
     };
     const cmpBtn = (a) => {
       const b = btn('⇄', () => {
         S.cmp = Object.assign(S.cmp, { option: a.name, values: null, text: null, error: null });
+        S.layout[foldKey('compare')] = true;
         render();
         const sec = document.getElementById('cmp');
         if (sec) sec.scrollIntoView({ block: 'start' });
@@ -1454,38 +1512,90 @@
       b.disabled = !m.functionName;
       return b;
     };
-    const row = (a) => el('tr', { class: 'opt-row' + (d.analyzerConfig[a.name] ? ' set' : '') },
-      el('td', { class: 'mono' }, a.name,
-        el('div', { class: 'opt-desc' }, `(${a.type}${a.developmentOnly ? ', development only' : ''}) ${a.description}`,
-          dumped[a.name] !== undefined ? el('span', { class: 'opt-eff', title: 'What clang used (debug.ConfigDumper)' }, ` clang: ${dumped[a.name] === '' ? '""' : dumped[a.name]}`) : null)),
-      el('td', { style: 'width:40%' }, el('div', { class: 'opt-ctl' }, input(a), cmpBtn(a))));
+    const row = (a) => {
+      const text = a.values ? a.description.replace(VALUE_LIST, '') : a.description;
+      return el('tr', { class: 'opt-row' + (isSet(a) ? ' set' : '') },
+        el('td', {},
+          el('div', { class: 'opt-name' }, el('span', { class: 'mono' }, a.name),
+            el('span', { class: 'opt-type' }, a.type + (a.developmentOnly ? ', development only' : '')),
+            dumped[a.name] !== undefined ? el('span', { class: 'opt-eff', title: 'What clang used (debug.ConfigDumper)' }, `clang: ${dumped[a.name] === '' ? '""' : dumped[a.name]}`) : null),
+          text ? optDesc(text) : null),
+        el('td', { class: 'opt-ctl-cell' }, el('div', { class: 'opt-ctl' }, input(a), cmpBtn(a))));
+    };
 
+    // The usual knobs by topic, then the rest of what this clang lists.
     const featuredNames = new Set(o.featured);
-    const groups = (o.groups && o.groups.length ? o.groups : [{ title: 'Common options', names: o.featured }])
-      .map((g) => ({ title: g.title, opts: g.names.map((n) => byName.get(n)).filter(Boolean) }))
-      .filter((g) => g.opts.length);
-    const allBox = el('tbody');
-    const checkerBox = el('tbody');
-    let checkerCount = 0;
-    const fillAll = () => {
-      allBox.innerHTML = '';
-      checkerBox.innerHTML = '';
-      checkerCount = 0;
-      const f = S.optFilter.toLowerCase();
-      for (const a of available) {
-        const isChecker = !!a.checker || a.name.includes(':');
-        if (isChecker) checkerCount++;
-        if (!isChecker && featuredNames.has(a.name)) continue;
-        if (f && !(a.name + ' ' + a.description).toLowerCase().includes(f)) continue;
-        (isChecker ? checkerBox : allBox).append(row(a));
+    const isCheckerOption = (a) => !!a.checker || a.name.includes(':');
+    const sections = [
+      ...(o.groups && o.groups.length ? o.groups : [{ title: 'Common options', names: o.featured }])
+        .map((g) => ({ id: g.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'), title: g.title, opts: g.names.map((n) => byName.get(n)).filter(Boolean) })),
+      { id: 'other-options', title: 'Other analyzer options', opts: available.filter((a) => !isCheckerOption(a) && !featuredNames.has(a.name)) },
+      { id: 'checker-options', title: 'Checker options', opts: available.filter(isCheckerOption) },
+    ].filter((sec) => sec.opts.length);
+    const texts = [
+      { id: 'checkers', title: 'Checkers for the path-sensitive run', key: 'checkers', note: `One per line. Empty = csaInspector.pathSensitiveCheckers (${o.pathCheckers.join(', ')}).` },
+      { id: 'driver-flags', title: 'Extra driver flags', key: 'extraArgs', note: 'One per line, e.g. -DDEBUG or -std=c++20. Added after the compile_commands.json flags.' },
+      { id: 'cc1-flags', title: 'Extra -cc1 flags', key: 'cc1Args', note: 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.' },
+    ];
+    const setBadge = (values) => (values.length ? el('span', { class: 'badge set', title: values.join('\n') }, `${values.length} set`) : null);
+    // In the file scope, values the file takes from the project defaults.
+    const fromProject = (opts) => {
+      const values = opts.filter((a) => inherited[a.name] !== undefined && !isSet(a)).map((a) => `${a.name}=${inherited[a.name]}`);
+      return values.length ? el('span', { class: 'badge', title: values.join('\n') }, `${values.length} from project`) : null;
+    };
+    const list = el('div', { class: 'opt-list' });
+    const foldLinks = el('span', { class: 'fold-links' });
+    const fillList = () => {
+      list.innerHTML = '';
+      const f = S.optFilter.trim().toLowerCase();
+      foldLinks.style.display = f ? 'none' : '';
+      for (const sec of sections) {
+        const shown = f ? sec.opts.filter((a) => (a.name + ' ' + a.description).toLowerCase().includes(f)) : sec.opts;
+        sec.refresh = null;
+        if (!shown.length) continue;
+        const meta = el('span', { class: 'fold-meta' });
+        sec.refresh = () => {
+          meta.innerHTML = '';
+          add(meta, setBadge(sec.opts.filter(isSet).map((a) => `${a.name}=${d.analyzerConfig[a.name]}`)), fromProject(sec.opts),
+            el('span', { class: 'fold-count' }, f ? `${shown.length} of ${sec.opts.length}` : sec.opts.length));
+        };
+        sec.refresh();
+        list.append(fold(sec.id, sec.title, meta, [
+          !f && sec.opts.some((a) => a.name === 'ctu-dir') ? el('div', { class: 'toolbar' },
+            btn('Build CTU index from compile_commands.json', () => post({ type: 'buildCtu' })),
+            el('span', { class: 'note' }, 'Dumps an AST per TU and runs clang-extdef-mapping, then turns on naive CTU with ctu-dir in the project defaults.')) : null,
+          el('table', { class: 'opts' }, shown.map(row)),
+        ], { forced: !!f }));
+      }
+      if (f) {
+        if (!list.firstChild) list.append(el('p', { class: 'note' }, 'No option matches.'));
+        return;
+      }
+      for (const t of texts) {
+        const meta = el('span', { class: 'fold-meta' });
+        const refresh = () => { meta.innerHTML = ''; add(meta, setBadge(optLines(d[t.key]))); };
+        refresh();
+        list.append(fold(t.id, t.title, meta, [
+          el('p', { class: 'note' }, t.note),
+          el('textarea', { oninput: (e) => { d[t.key] = e.target.value; refresh(); refreshDirty(); } }, d[t.key]),
+        ]));
       }
     };
-    fillAll();
-    const filter = el('input', { type: 'text', placeholder: 'Filter analyzer and checker options…', value: S.optFilter, oninput: (e) => { S.optFilter = e.target.value; fillAll(); } });
+    const foldAll = (open) => {
+      for (const sec of [...sections, ...texts]) S.layout[foldKey(sec.id)] = open;
+      saveLayout();
+      fillList();
+    };
+    add(foldLinks, link('Expand all', () => foldAll(true)), link('Collapse all', () => foldAll(false)));
+    fillList();
     const eff = o.effective;
-    const effFlags = Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => `-analyzer-config ${k}=${v}`);
+    const effFlags = [
+      ...Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => `-analyzer-config ${k}=${v}`),
+      ...eff.cc1Args.map((x) => '-Xclang ' + x),
+      ...eff.extraArgs,
+    ];
 
-    return el('div', { class: 'pane' },
+    return el('div', { class: 'pane options' },
       el('div', { class: 'toolbar' },
         el('b', {}, 'Scope:'),
         el('select', { onchange: (e) => {
@@ -1504,42 +1614,28 @@
         btn('Save & re-run', () => saveDraft(true), 'primary'),
         btn('Discard', () => { S.optDraft = null; render(); })),
       o.workspaceRoot ? null : el('p', { class: 'warn' }, 'Open a folder to save options (they are stored in .vscode/csa-inspector.json).'),
-      toolchainView(m.toolchain),
       el('p', { class: 'note' },
-        'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found'),
-        ' — this file ', o.fromCompileDb ? `uses its compile command${o.compiler ? ' (' + o.compiler + ')' : ''}.` : el('span', { class: 'warn' }, 'is not in it; analyzed with no extra flags.'),
-        ' ', link('Use another…', () => post({ type: 'importCompileDb' }))),
-      (o.droppedFlags || []).length ? el('p', { class: 'note', title: 'By a rule in tools/compile-db/rules/ (for the compiler\'s toolchain, or every compiler), or because your clang rejects them. tools/compile-db/compiler_cmd_transformer.sh writes a compile_commands.json without them.' },
+        'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found, so this file is analyzed with no flags.'),
+        ' ', el('span', { class: 'link', title: 'Use another compile_commands.json for this project', onclick: () => post({ type: 'importCompileDb' }) }, 'Import…'),
+        o.compileCommands && !o.fromCompileDb ? el('span', { class: 'warn' }, ' This file is not in it: analyzed with no flags.') : null),
+      (o.droppedFlags || []).length ? el('p', { class: 'note', title: (o.compiler ? `The command's compiler is ${o.compiler}. ` : '') + 'Left out by a rule in tools/compile-db/rules/ (for the compiler\'s toolchain, or every compiler), or because your clang rejects them. tools/compile-db/compiler_cmd_transformer.sh writes a compile_commands.json without them.' },
         'Left out: ', el('code', {}, o.droppedFlags.join(' '))) : null,
       (o.addedFlags || []).length ? el('p', { class: 'note', title: 'A rule\'s replacement, or the target of a cross compiler' }, 'Added: ', el('code', {}, o.addedFlags.join(' '))) : null,
-      el('h3', {}, 'Effective analyzer flags for this file'),
-      el('pre', {}, [...effFlags, ...eff.cc1Args.map((x) => '-Xclang ' + x), ...eff.extraArgs].join('\n') || '(none: clang defaults)'),
-      el('div', { class: 'toolbar', style: 'margin-top:6px' },
-        btn(S.configDump ? 'Reload config from clang' : 'Show the config clang actually uses (debug.ConfigDumper)', () => post({ type: 'configDump' })),
-        S.configDump ? el('span', { class: 'note' }, `${Object.keys(dumped).length} values; checker options are now in the list below.`) : null),
-      S.configDump ? el('details', {}, el('summary', {}, 'Effective -analyzer-config (bold = set by you)'),
-        el('table', { class: 'mono' }, Object.entries(dumped).map(([k, v]) =>
-          el('tr', { class: eff.analyzerConfig[k] !== undefined ? 'opt-row set' : '' }, el('td', {}, k), el('td', {}, v))))) : null,
+      toolchainView(m.toolchain),
+      fold('effective', 'Effective analyzer flags for this file', el('span', { class: 'fold-meta' }, el('span', { class: 'fold-count' }, effFlags.length)), [
+        el('pre', {}, effFlags.join('\n') || '(none: clang defaults)'),
+        el('div', { class: 'toolbar', style: 'margin-top:6px' },
+          btn(S.configDump ? 'Reload config from clang' : 'Show the config clang actually uses (debug.ConfigDumper)', () => post({ type: 'configDump' })),
+          S.configDump ? el('span', { class: 'note' }, `${Object.keys(dumped).length} values; checker options are now in the list below.`) : null),
+        S.configDump ? el('details', {}, el('summary', {}, 'Effective -analyzer-config (bold = set by you)'),
+          el('table', { class: 'mono' }, Object.entries(dumped).map(([k, v]) =>
+            el('tr', { class: eff.analyzerConfig[k] !== undefined ? 'cfg-set' : undefined }, el('td', {}, k), el('td', {}, v))))) : null,
+      ], { open: true }),
       compareSection(m, available, byName),
-      groups.map((g) => [el('h3', {}, g.title), el('table', {}, g.opts.map(row))]),
-      el('div', { class: 'toolbar', style: 'margin-top:8px' },
-        btn('Build CTU index from compile_commands.json', () => post({ type: 'buildCtu' })),
-        el('span', { class: 'note' }, 'Dumps an AST per TU and runs clang-extdef-mapping, then turns on naive CTU with ctu-dir in the project defaults.')),
-      el('h3', {}, 'Checkers for the path-sensitive run'),
-      el('p', { class: 'note' }, `One per line. Empty = csaInspector.pathSensitiveCheckers (${o.pathCheckers.join(', ')}).`),
-      el('textarea', { oninput: (e) => { d.checkers = e.target.value; refreshDirty(); } }, d.checkers),
-      el('h3', {}, 'Extra driver flags'),
-      el('p', { class: 'note' }, 'One per line, e.g. -DDEBUG or -std=c++20. Added after the compile_commands.json flags.'),
-      el('textarea', { oninput: (e) => { d.extraArgs = e.target.value; refreshDirty(); } }, d.extraArgs),
-      el('h3', {}, 'Extra -cc1 flags'),
-      el('p', { class: 'note' }, 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.'),
-      el('textarea', { oninput: (e) => { d.cc1Args = e.target.value; refreshDirty(); } }, d.cc1Args),
-      el('h3', {}, `All options (from this clang)`),
-      filter,
-      el('h4', {}, 'Analyzer options'),
-      el('table', {}, allBox),
-      el('h4', {}, `Checker options (${checkerCount})`),
-      el('table', {}, checkerBox),
+      el('div', { class: 'toolbar opt-find' },
+        el('input', { type: 'text', placeholder: 'Filter options…', title: 'Analyzer and checker options, as this clang lists them (-analyzer-config-help, -analyzer-checker-option-help)', value: S.optFilter, oninput: (e) => { S.optFilter = e.target.value; fillList(); } }),
+        foldLinks),
+      list,
     );
   }
 
@@ -1591,12 +1687,11 @@
       render();
     }, 'primary', 'One clang run per value, with this file\'s other saved options and the path-sensitive checkers');
     runBtn.disabled = !canRun();
-    return el('div', { id: 'cmp', class: 'cmp' },
-      el('h3', {}, 'Compare values'),
+    return fold('compare', 'Compare values', null, el('div', { class: 'cmp' },
       fnName ? null : el('p', { class: 'note' }, 'Open a function to compare: each value is one run of that function.'),
       el('div', { class: 'toolbar' }, pick, values, runBtn),
       c.error ? el('p', { class: 'warn' }, c.error) : null,
-      c.result ? compareTable(m, c.result) : null);
+      c.result ? compareTable(m, c.result) : null), { open: true, id: 'cmp' });
   }
   function compareTable(m, r) {
     const base = r.rows.find((x) => x.current);
@@ -1644,19 +1739,20 @@
   function toolchainView(tc) {
     if (!tc) return null;
     const mark = (ok, text) => el('tr', {}, el('td', { class: ok ? 'ok' : 'no' }, ok ? '✓' : '✗'), el('td', {}, text));
-    return el('details', { class: 'toolchain', open: tc.problems.length ? true : undefined },
-      el('summary', {}, el('b', {}, `Toolchain on ${tc.host}`), ' ',
-        tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'note' }, 'everything the views need')),
-      el('p', { class: 'note mono' }, tc.clangPath, tc.clangVersion ? ` — ${tc.clangVersion}` : ''),
-      tc.clangVersion ? el('table', {},
-        mark(tc.canAnalyze, 'Runs the analyzer'),
-        mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),
-        mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
-        mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
-        mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
-      tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
-      el('div', { class: 'toolbar' }, btn('Check again', () => post({ type: 'checkToolchain' })),
-        el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.')));
+    return el('details', { class: 'fold toolchain', open: tc.problems.length ? true : undefined },
+      el('summary', {}, el('span', { class: 'fold-title' }, `Toolchain on ${tc.host}`),
+        tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'fold-count' }, 'everything the views need')),
+      el('div', { class: 'fold-body' },
+        el('p', { class: 'note mono' }, tc.clangPath, tc.clangVersion ? ` — ${tc.clangVersion}` : ''),
+        tc.clangVersion ? el('table', {},
+          mark(tc.canAnalyze, 'Runs the analyzer'),
+          mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),
+          mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
+          mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
+          mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
+        tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
+        el('div', { class: 'toolbar' }, btn('Check again', () => post({ type: 'checkToolchain' })),
+          el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.'))));
   }
 
   // ---------- Notes ----------

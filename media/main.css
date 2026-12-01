@@ -92,8 +92,6 @@ input, select, textarea {
 }
 input[type=text], textarea { width: 100%; }
 textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
-.opt-row.set td:first-child { font-weight: 600; }
-.opt-desc { color: var(--muted); font-size: 90%; }
 .badge { display: inline-block; padding: 0 5px; border-radius: 8px; font-size: 85%; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
 .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
 .subtabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
@@ -169,8 +167,6 @@ nav.tabs .dot { color: var(--vscode-editorWarning-foreground, #cca700); margin-l
 .alert.warning { background: var(--vscode-inputValidation-warningBackground, #5c4a00); border-left: 3px solid var(--vscode-inputValidation-warningBorder, #b89500); }
 .badge.warn { background: #b2770066; color: inherit; }
 .badge.clickable { cursor: pointer; }
-details.toolchain { border: 1px solid var(--border); padding: 6px 8px; margin: 0 0 10px; }
-details.toolchain summary { cursor: pointer; }
 details.toolchain table { width: auto; margin: 4px 0; }
 details.toolchain td.ok { color: #4caf50; }
 details.toolchain td.no { color: #ef5350; }
@@ -195,13 +191,61 @@ details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }
 .lv-def { color: #ef5350; white-space: nowrap; }
 .eg-list td:first-child { white-space: nowrap; }
 
-/* ---- Options: typed controls and "Compare values" ---- */
+/* ---- Options: sections that fold ---- */
+/* No top padding: a sticky header sticks below the padding, and rows would show above it. */
+.pane.options { padding-top: 0; }
+.pane.options > * { max-width: 1200px; }
+.pane.options > :first-child { margin-top: 8px; }
+.pane.options tr[class] { cursor: default; }
+details.fold { --tint: rgba(128, 128, 128, .12); border: 1px solid var(--border); border-radius: 4px; margin: 6px 0; }
+details.fold > summary {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 3px;
+  cursor: pointer; list-style: none; user-select: none;
+  /* Stays in view while its options scroll, so it needs a solid background. */
+  position: sticky; top: 0; z-index: 1;
+  background: linear-gradient(var(--tint), var(--tint)), var(--vscode-editor-background, #1e1e1e);
+}
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary::before {
+  content: ''; flex: none; width: 6px; height: 6px; margin: 0 4px 0 2px; opacity: .75;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .12s;
+}
+details.fold[open] > summary::before { transform: translateY(-2px) rotate(45deg); }
+details.fold[open] > summary { border-radius: 3px 3px 0 0; border-bottom: 1px solid var(--border); }
+details.fold > summary:hover { --tint: rgba(128, 128, 128, .22); }
+.fold-title { font-weight: 700; font-size: 1.1em; }
+.fold-meta { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.fold-count { opacity: .65; font-size: 90%; }
+.fold-body { padding: 8px 10px 8px 19px; }
+.fold-body > .note:first-child { margin-top: 0; }
+.fold-body .toolbar:last-child { margin-bottom: 0; }
+.fold-body > table.opts tr:last-child td { border-bottom: none; }
+.fold-links { display: flex; gap: 12px; margin-left: auto; }
+.badge.set { background: var(--vscode-button-background, #0078d4); color: var(--vscode-button-foreground, #fff); }
+.opt-find input { flex: 1; max-width: 360px; }
+
+/* ---- Options: one option per row, typed controls, "Compare values" ---- */
+/* Fixed layout: a long <select> must not widen its column over the names. */
+table.opts { table-layout: fixed; }
+table.opts td { padding: 6px; }
+table.opts td:first-child { border-left: 3px solid transparent; padding-left: 8px; }
+table.opts tr.set td:first-child { border-left-color: var(--accent); }
+table.opts tr.set { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.opt-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.opt-name .mono { font-weight: 600; overflow-wrap: anywhere; }
+.opt-type { opacity: .6; font-size: 85%; }
+.opt-eff { color: var(--vscode-textLink-foreground); font-size: 85%; }
+.opt-desc {
+  margin-top: 2px; max-width: 100ch; font-size: 92%; line-height: 1.4; opacity: .78;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.opt-desc.all { display: block; }
+.opt-desc.cut { cursor: pointer; }
+.opt-ctl-cell { width: 40%; }
 .opt-ctl { display: flex; gap: 4px; align-items: center; }
 .opt-ctl select, .opt-ctl input { flex: 1; min-width: 0; }
-.opt-eff { color: var(--vscode-textLink-foreground); }
+tr.cfg-set td { font-weight: 600; }
 button.icon { padding: 2px 6px; }
-.cmp { border: 1px solid var(--border); border-radius: 3px; padding: 4px 10px 8px; margin: 10px 0; }
-.cmp h3 { margin: 6px 0; }
 .cmp select { max-width: 320px; }
 .cmp-values label { margin-right: 10px; white-space: nowrap; }
 .cmp input.cmp-text { width: 260px; }

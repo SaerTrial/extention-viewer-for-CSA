@@ -49,7 +49,7 @@ For a gcc or cross gcc build, transform it for your clang with
 [tools/compile-db/compiler_cmd_transformer.sh](../tools/compile-db/README.md), then
 run *Use an Existing compile_commands.json…* and pick the result. When none is
 found, the error offers the same command, and the Options tab has it as a link
-next to the path in use.
+(*Import…*) next to the path in use.
 
 *Use an Existing compile_commands.json…* checks the file. If it was made under
 another path (a CI runner, a container, another machine) and the same sources
@@ -83,7 +83,7 @@ from the compiler's name, e.g. `arm-none-eabi-gcc`):
 * `clang --analyze -###` with what is left (about 25 ms, cached) names the flags
   this clang rejects, and they are left out.
 
-The Options tab shows the compiler and what was left out or added.
+The Options tab shows what was left out or added.
 
 ## Views
 
@@ -357,7 +357,14 @@ checker options such as `unix.DynamicMemoryModeling:Optimistic`, so it matches t
 version you run. Options with a fixed set of values (booleans, `ipa`,
 `exploration_strategy`, `ctu-phase1-inlining`, `mode`, `c++-inlining`,
 `cplusplus.Move:WarnOn`, …) are dropdowns; the empty choice leaves clang's
-default. The usual knobs come first, by topic:
+default.
+
+The tab is a list of sections that fold. Click a header to show its options;
+what you leave open stays open the next time. A folded header still says how
+many of its options are set (hover for the values), and in the file scope how
+many come from the project defaults. *Filter options…* searches names and
+descriptions across all sections. A long description is cut at three lines;
+click it for the rest. The usual knobs come first, by topic:
 
 * inlining: `mode`, `ipa`, `max-inlinable-size`, `ipa-always-inline-size`,
   `max-times-inline-large`, `c++-inlining`, `c++-stdlib-inlining`, …
@@ -371,14 +378,19 @@ default. The usual knobs come first, by topic:
   `ctu-import-cpp-threshold`, `ctu-max-nodes-pct`, `ctu-max-nodes-min`,
   `ctu-phase1-inlining`
 
-You can also set the checkers for the path-sensitive run, extra driver flags and
-extra `-cc1` flags (for example `-analyzer-inline-max-stack-depth=3`).
-*Show the config clang actually uses* runs `debug.ConfigDumper`; each option then
-shows the value clang used.
+Then come the rest of the analyzer options, the checker options, the checkers
+for the path-sensitive run, extra driver flags and extra `-cc1` flags (for
+example `-analyzer-inline-max-stack-depth=3`).
+
+Above the list, *Effective analyzer flags for this file* is what the saved
+options add to the clang command. *Show the config clang actually uses* runs
+`debug.ConfigDumper`; each option then shows the value clang used. The line
+under the scope shows the `compile_commands.json` in use, with *Import…* to use
+another one.
 
 ### Compare values
 
-**Compare values** (top of the Options tab, or ⇄ on any option) runs the current
+**Compare values** (a section of the Options tab, or ⇄ on any option) runs the current
 function once per value of one option, with the file's other saved options and
 the path-sensitive checkers, and shows the runs side by side: exploded graph
 nodes, sinks, calls stepped into, reports (new or gone against the current

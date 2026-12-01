@@ -329,7 +329,7 @@ The dot file is deleted as soon as it is parsed or counted.
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed) and throwaway plists, removed on deactivate |
-| VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab |
+| VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab, and which sections of the Options tab are open |
 
 ## Messages
 
@@ -356,8 +356,8 @@ tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,
-`saveLayout` (panel sizes, kept in the extension's global state and sent back in
-every model as `layout`).
+`saveLayout` (panel sizes and the open sections of the Options tab, kept in the
+extension's global state and sent back in every model as `layout`).
 
 `InspectorPanel` queues messages until the webview posts `ready`, and the panel
 is created with `retainContextWhenHidden`, so switching editor tabs keeps the
