@@ -353,7 +353,9 @@ emitted*:
 * *Probably dropped by clang's NoStoreFuncVisitor*: the path ran through an
   inlined system-header function that has a branch and did not write the
   tracked variable. A null dereference after `std::make_shared` goes this way.
-  For `std::` callees there is *Set c++-stdlib-inlining=false*.
+  For `std::` callees there is *Set c++-stdlib-inlining=false*, unless the
+  report is in code the library calls back (the lambda in a `std::function`):
+  that option would take the call away, so the node says no option keeps it.
 * Otherwise another report visitor dropped it. Two can be turned off, and the
   node offers both: *Set suppress-null-return-paths=false* (a null an inlined
   function returned) and *Set suppress-inlined-defensive-checks=false* (a null

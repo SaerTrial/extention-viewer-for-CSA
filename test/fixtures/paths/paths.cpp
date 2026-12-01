@@ -66,6 +66,13 @@ int kept_after_call() {
 // Found inside std::, then dropped (suppress-c++-stdlib).
 int dropped_in_std() { return std::quiet_deref(nullptr); }
 
+// Found inside a callback the library calls, then dropped like
+// dropped_after_call. c++-stdlib-inlining=false does not keep it: the callback
+// is then not called.
+int dropped_in_callback() {
+  return std::quiet_apply([](int d) { return 100 / d; }, 0);
+}
+
 // Sinks that are not gaps: a call that does not return, and the null half of
 // a pointer nothing is known about.
 int stops_normally(int *p, int x) {

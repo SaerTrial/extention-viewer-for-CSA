@@ -16,6 +16,17 @@ inline int linear(int x) { return x + 1; }
 namespace std {
 // An error inside std:: is not reported (suppress-c++-stdlib).
 inline int quiet_deref(int *p) { return *p; }
+// Calls f after a function with a branch has returned: a report inside f is
+// dropped as well, and without the inlining of std:: f is not called at all.
+inline int quiet_branchy(int x) {
+  if (x)
+    return 1;
+  return 2;
+}
+template <class F> int quiet_apply(F f, int x) {
+  quiet_branchy(1);
+  return f(x);
+}
 } // namespace std
 
 #endif

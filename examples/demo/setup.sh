@@ -113,7 +113,13 @@ wanted="$(cat <<JSON
     "src/taint.c": { "checkers": ["core", "$taint", "debug.TaintTest"] },
     "src/inspect.c": { "checkers": ["core", "debug.ExprInspection"] },
     "src/shapes.cpp": { "checkers": ["core", "cplusplus"] },
-    "src/gaps.cpp": { "checkers": ["core", "cplusplus"] }
+    "src/gaps.cpp": { "checkers": ["core", "cplusplus"] },
+    "src/containers.cpp": {
+      "checkers": ["core", "cplusplus", "alpha.cplusplus.IteratorRange", "alpha.cplusplus.InvalidatedIterator", "alpha.cplusplus.MismatchedIterator", "alpha.cplusplus.STLAlgorithmModeling"],
+      "analyzerConfig": { "aggressive-binary-operation-simplification": "true" }
+    },
+    "src/stl.cpp": { "checkers": ["core", "cplusplus", "unix"] },
+    "src/inheritance.cpp": { "checkers": ["core", "cplusplus", "optin.cplusplus.VirtualCall", "optin.cplusplus.UninitializedObject", "alpha.cplusplus.DeleteWithNonVirtualDtor"] }
   }
 }
 JSON

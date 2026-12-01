@@ -1780,6 +1780,23 @@ describe('where the analysis stops', () => {
     assert.ok(!kept.calls.frames.find((f) => f.callee === 'quiet::linear')?.branches);
   });
 
+  it('offers no option for a report dropped inside a callback of std::', async (t) => {
+    const x = await stops(t, 'dropped_in_callback()');
+    if (!x) return;
+    assert.equal(x.reports.length, 0);
+    assert.equal(x.dropped.length, 1);
+    assert.equal(x.dropped[0].kind, 'system-call');
+    assert.equal(x.dropped[0].checker, 'core.DivideZero');
+    assert.match(x.dropped[0].text, /a system-header function with branches \(std::quiet_branchy\).*No option keeps it: the report is in code called from std::quiet_apply,/);
+    assert.equal(x.dropped[0].fixes, undefined);
+    // Without the inlining the callback is not entered: no report, and none dropped.
+    const y = await stops(t, 'dropped_in_callback()', { 'c++-stdlib-inlining': 'false' });
+    if (!y) return;
+    assert.equal(y.reports.length, 0);
+    assert.equal(y.dropped.length, 0);
+    assert.ok(!y.g.nodes.some((n) => n.hasReport));
+  });
+
   it('finds a report dropped inside std::, and the option that keeps it', async (t) => {
     const x = await stops(t, 'dropped_in_std()');
     if (!x) return;

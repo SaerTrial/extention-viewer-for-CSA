@@ -5,7 +5,9 @@ shows it, and what there is to try. Every row was checked with clang 18. The
 functions named are in `test/fixtures/` (`paths/paths.cpp`, `gaps/`,
 `src/cxx.cpp`), and the tests keep the rows true for the clang they run with.
 To try them in VS Code, the demo project has one function per gap in
-[`examples/demo/src/gaps.cpp`](../examples/demo/src/gaps.cpp).
+[`examples/demo/src/gaps.cpp`](../examples/demo/src/gaps.cpp); `containers.cpp`,
+`stl.cpp` and `inheritance.cpp` beside it have more cases for containers, the
+standard library and class hierarchies, each with the result in its comment.
 
 Three things go wrong, in this order of how visible they are:
 
@@ -49,6 +51,7 @@ under *Report not emitted*, and the Reports tab lists them.
 | --- | --- | --- |
 | The error is inside `std::`: `*p` on an empty `std::unique_ptr` is found in `unique_ptr::operator*` | Dropped (`suppress-c++-stdlib`, `dropped_in_std`). With libstdc++ a second visitor drops it too: the null comes back from an inlined `get()` (`suppress-null-return-paths`). | `suppress-c++-stdlib=false`, then `suppress-null-return-paths=false`; the report is *Returning null reference* in `unique_ptr.h`. For smart pointers, the checker `alpha.cplusplus.SmartPtr` with `cplusplus.SmartPtrModeling:ModelSmartPtrDereference=true` reports at the use instead. |
 | The path went through a library function that has a branch: `auto p = std::make_shared<int>(1); int *n = nullptr; return *n;` | Dropped: every report that tracks a variable (null dereference, division by zero, undefined value) is discarded when an inlined system-header function with a branch returned without writing that variable (`NoStoreFuncVisitor`, `dropped_after_call`). The same happens after a call of a `std::function`. | `c++-stdlib-inlining=false`, which gives up the inlining itself |
+| The error is in your code, called back by the library: the lambda in `std::function<int(int)> div = [](int d) { return 100 / d; }; div(0);` | Dropped the same way: the constructor of the `std::function` has a branch (`dropped_in_callback`). | nothing: with `c++-stdlib-inlining=false` the lambda is not called |
 
 ## Not modeled, and nothing to show
 
@@ -56,3 +59,6 @@ under *Report not emitted*, and the Reports tab lists them.
 | --- | --- |
 | `*o` on an empty `std::optional` | No report and no sink: the read is not known to be wrong. |
 | `dynamic_cast<D *>(b)->v` | The path where the cast fails is dropped without a report, like any pointer that may be null. The node is a sink, *a dropped null path*. |
+| `dynamic_cast<D *>(b)` on a `new Base`, `static_cast<D *>(b)` to a type the object does not have | The failed cast is not seen: the pointer stays non-null and a call through it runs the base's method. On a local object the `dynamic_cast` gives null, and the call through it is reported. |
+| What a container holds: `v.push_back(nullptr); *v[0]`, `v[5]` on a vector or `std::array` of three, `m.find(k)->second` on an empty map | No report: the elements and the size are not modeled. `alpha.cplusplus.IteratorRange` finds `*v.end()`, and `*std::find(…)` with `AggressiveStdFindModeling=true`. |
+| An iterator used after `push_back` | No report, with `alpha.cplusplus.InvalidatedIterator` on. |

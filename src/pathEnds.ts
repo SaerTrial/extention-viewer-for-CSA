@@ -435,13 +435,17 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
       .filter((f) => f.branches && f.body && ctx.system?.(f.body.file));
     if (sys.length && (!checker || /^core\./.test(checker))) {
       const shown = [...new Set(sys.map((f) => short(frameName(f))))];
-      const fix = sys.every(inStd) && config['c++-stdlib-inlining'] !== 'false';
+      // The report sits in a call std:: itself makes (a callback of std::function, of an
+      // algorithm): without the inlining of std:: that call is gone, and the report with it.
+      const via = [...own].map((id) => frames[id]).filter(inStd).pop();
+      const fix = sys.every(inStd) && !via && config['c++-stdlib-inlining'] !== 'false';
       out.push({
         ...base,
         kind: 'system-call',
         text:
           `Probably dropped by clang's NoStoreFuncVisitor: the path runs through ${shown.length === 1 ? 'a system-header function' : `${shown.length} system-header functions`} with branches ` +
-          `(${shown.slice(0, 2).join(', ')}${shown.length > 2 ? ', …' : ''}) that did not write the tracked value.`,
+          `(${shown.slice(0, 2).join(', ')}${shown.length > 2 ? ', …' : ''}) that did not write the tracked value.` +
+          (via && sys.every(inStd) ? ` No option keeps it: the report is in code called from ${short(frameName(via))}, and c++-stdlib-inlining=false would stop inlining that.` : ''),
         fixes: fix ? [[{ option: 'c++-stdlib-inlining', value: 'false' }]] : undefined,
       });
       continue;
