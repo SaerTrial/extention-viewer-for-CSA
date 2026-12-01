@@ -305,7 +305,14 @@ terminal. The same goes to the *CSA Inspector* output channel.
 ## Understanding what a checker does
 
 * **Checkers tab.** Choose the checkers that run with the exploded graph for this
-  file (search covers every stable, alpha and developer checker of your clang).
+  file. Click the field (or *Browse*) for the list of every stable, alpha and
+  developer checker of your clang, grouped by package, each with clang's
+  description. Tick the ones to run, or a package's own box for all of it
+  (`unix`), then *Save for this file & re-run*. Typing in the field filters the
+  list by name and description.
+
+  ![Checkers tab with the list of checkers open on the unix package](images/checker-list.png)
+
   Each checker that left a trace in the exploded graph gets a timeline of the
   transitions it tagged (●) and every change of its own state (◆, a diff of its
   `checker_messages`, e.g. MallocChecker's `Allocated → Released`). Click an event

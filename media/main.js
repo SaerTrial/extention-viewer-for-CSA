@@ -38,6 +38,9 @@
     configDump: null,
     checkerDraft: null,
     checkerSearch: '',
+    checkerOpen: false, // the list of checkers under the field
+    checkerFold: {}, // its packages: open or folded
+    checkerScroll: 0,
     // Panel sizes in px per tab ("egraph:side", "egraph:list"; 0 = hidden) and
     // "<tab>:graphOnly". Saved by the extension, so they survive reloads.
     layout: {},
@@ -1233,30 +1236,175 @@
   }
 
   // ---------- Checkers ----------
+  /** The package a checker is listed under: core, unix, alpha.core, debug. */
+  function checkerPackage(name) {
+    const p = name.split('.');
+    return p[0] === 'alpha' && p.length > 2 ? 'alpha.' + p[1] : p[0];
+  }
+  /** The entry of the run that turns a checker (or a package) on: itself, or a package it is in. */
+  const checkerVia = (draft, name) => draft.find((e) => e === name || name.startsWith(e + '.'));
+
+  /**
+   * Every checker this clang has, to browse and tick: a list that opens under the
+   * field, one folding group per package, each checker with clang's one-line
+   * description. A tick changes `draft` in place and calls `changed`. `noWhole`
+   * are the packages that can't be added as a whole (debug: some of its checkers
+   * must never run).
+   */
+  function checkerPicker(all, draft, noWhole, changed) {
+    const groups = new Map();
+    for (const c of all) {
+      const pkg = checkerPackage(c.name);
+      if (!groups.has(pkg)) groups.set(pkg, []);
+      groups.get(pkg).push(c);
+    }
+    // Stable packages, then alpha, then the packages of developer checkers only (debug, apiModeling).
+    const rank = ([pkg, cs]) => (cs.every((c) => c.group === 'developer') ? 2 : pkg.startsWith('alpha') ? 1 : 0);
+    const ordered = [...groups].sort((x, y) => rank(x) - rank(y) || x[0].localeCompare(y[0]));
+
+    const heads = [];
+    const sync = () => {
+      for (const h of heads) {
+        let on = 0;
+        for (const r of h.rows) {
+          const via = checkerVia(draft, r.c.name);
+          const fixed = !!via && (via !== r.c.name || via === 'debug.Stats');
+          if (via) on++;
+          r.box.checked = !!via;
+          r.box.disabled = fixed;
+          r.row.classList.toggle('fixed', fixed);
+          r.row.title = !fixed ? r.c.description
+            : via === 'debug.Stats' ? 'Added automatically; turn off with csaInspector.collectStats'
+              : `On with the package ${via}. Remove ${via} to pick its checkers one by one.`;
+        }
+        h.count.textContent = on ? `${on} of ${h.rows.length} on` : String(h.rows.length);
+        h.count.classList.toggle('on', on > 0);
+        if (h.box) {
+          const via = checkerVia(draft, h.pkg);
+          h.box.checked = !!via;
+          h.box.indeterminate = !via && on > 0;
+          h.box.disabled = !!via && via !== h.pkg;
+        }
+      }
+    };
+    const set = (name, on) => {
+      const i = draft.indexOf(name);
+      if (on && i < 0) draft.push(name);
+      if (!on && i >= 0) draft.splice(i, 1);
+    };
+    const tick = (name, on) => { set(name, on); sync(); changed(); };
+    const tickPackage = (pkg, on) => {
+      // The package turns all of its checkers on: the ones ticked one by one go.
+      for (let i = draft.length - 1; i >= 0; i--) {
+        if (draft[i] === pkg || draft[i].startsWith(pkg + '.')) draft.splice(i, 1);
+      }
+      tick(pkg, on);
+    };
+
+    const none = el('div', { class: 'note ck-none', hidden: true }, 'No checker matches. Enter adds it as typed.');
+    const list = el('div', { class: 'ck-list', hidden: !S.checkerOpen, onscroll: (e) => { S.checkerScroll = e.currentTarget.scrollTop; } },
+      ordered.map(([pkg, cs]) => {
+        const developerOnly = cs.every((c) => c.group === 'developer');
+        const h = { pkg, rows: [], count: el('span', { class: 'ck-count' }) };
+        h.box = noWhole.has(pkg) ? null : el('input', {
+          type: 'checkbox', title: `The whole package: -analyzer-checker=${pkg}`,
+          onchange: (e) => tickPackage(pkg, e.currentTarget.checked),
+        });
+        h.details = el('details', {
+          ontoggle: (e) => { if (!S.checkerSearch.trim()) S.checkerFold[pkg] = e.currentTarget.open; },
+        }, el('summary', {}, h.box, el('span', { class: 'mono' }, pkg), h.count),
+          cs.map((c) => {
+            const box = el('input', { type: 'checkbox', onchange: (e) => tick(c.name, e.currentTarget.checked) });
+            const row = el('label', { class: 'ck-row' }, box, el('span', { class: 'mono' }, c.name),
+              c.group === 'developer' && !developerOnly ? el('span', { class: 'badge' }, 'developer') : null,
+              el('span', { class: 'ck-desc' }, c.description));
+            h.rows.push({ c, box, row });
+            return row;
+          }));
+        // Open at first: the packages with a checker ticked one by one.
+        if (S.checkerFold[pkg] === undefined) S.checkerFold[pkg] = cs.some((c) => c.name !== 'debug.Stats' && draft.includes(c.name));
+        heads.push(h);
+        return h.details;
+      }), none);
+
+    const filter = () => {
+      const q = S.checkerSearch.toLowerCase().trim();
+      let shown = 0;
+      for (const h of heads) {
+        let n = 0;
+        for (const r of h.rows) {
+          const hit = !q || (r.c.name + ' ' + r.c.description).toLowerCase().includes(q);
+          r.row.hidden = !hit;
+          if (hit) n++;
+        }
+        shown += n;
+        h.details.hidden = !n;
+        // While filtering, every package with a match is open; otherwise as it was left.
+        h.details.open = q ? n > 0 : !!S.checkerFold[h.pkg];
+      }
+      none.hidden = shown > 0;
+      return shown;
+    };
+
+    const caret = btn('', () => open(!S.checkerOpen), 'ck-caret', 'Show or hide the list of checkers');
+    function open(on) {
+      S.checkerOpen = on;
+      list.hidden = !on;
+      caret.textContent = on ? 'Hide list ▴' : 'Browse ▾';
+    }
+    const search = el('input', {
+      type: 'text', spellcheck: false, value: S.checkerSearch,
+      placeholder: `Add checkers: browse the list, or type to filter (${all.length} in this clang)…`,
+      onfocus: () => open(true),
+      onclick: () => open(true),
+      oninput: (e) => { S.checkerSearch = e.currentTarget.value; open(true); filter(); },
+      onkeydown: (e) => {
+        if (e.key === 'Escape') { open(false); return; }
+        const q = e.currentTarget.value.trim();
+        if (e.key !== 'Enter' || !q) return;
+        const hits = heads.flatMap((h) => h.rows).filter((r) => !r.row.hidden);
+        const exact = all.some((c) => c.name === q);
+        const isPackage = !exact && all.some((c) => c.name.startsWith(q + '.'));
+        if (isPackage && [...noWhole].some((p) => p === q || p.startsWith(q + '.'))) return;
+        // A full name or a package as typed, the only match, or a name this clang's list doesn't have (a plugin's).
+        const name = exact || isPackage || !hits.length ? q : hits.length === 1 ? hits[0].c.name : undefined;
+        if (!name) return;
+        if (isPackage) tickPackage(name, true); else tick(name, true);
+        S.checkerSearch = e.currentTarget.value = '';
+        filter();
+      },
+    });
+    open(!!S.checkerOpen);
+    filter();
+    sync();
+    // After a re-render the list is where it was.
+    setTimeout(() => { list.scrollTop = S.checkerScroll || 0; }, 0);
+    return { node: el('div', { class: 'ck-pick' }, el('div', { class: 'ck-field' }, search, caret), list), sync };
+  }
+
   function tabCheckers(m) {
     const neverRun = new Set(((m.catalog && m.catalog.debug) || []).filter((d) => d.coverage === 'replaced' || d.coverage === 'none').map((d) => d.name));
     const all = ((m.catalog && m.catalog.all) || []).filter((c) => !neverRun.has(c.name));
     if (!S.checkerDraft) S.checkerDraft = [...m.pathCheckers];
     const draft = S.checkerDraft;
-    const changed = JSON.stringify(draft) !== JSON.stringify(m.pathCheckers);
-    const chips = el('div', { class: 'chips' }, draft.map((c) =>
-      el('span', { class: 'chip mono' }, c, c === 'debug.Stats'
-        ? el('span', { class: 'note', title: 'Added automatically; turn off with csaInspector.collectStats' }, ' auto')
-        : el('span', { class: 'x', title: 'Remove', onclick: () => { S.checkerDraft = draft.filter((x) => x !== c); render(); } }, '×'))));
-    const search = el('input', { type: 'text', placeholder: `Add a checker or package (${all.length} known to this clang)…`, value: S.checkerSearch });
-    const results = el('div', { class: 'checker-results' });
-    const fill = () => {
-      results.innerHTML = '';
-      const q = S.checkerSearch.toLowerCase().trim();
-      if (!q) return;
-      const hits = all.filter((c) => (c.name + ' ' + c.description).toLowerCase().includes(q)).slice(0, 30);
-      add(results, hits.map((c) => el('div', { class: 'hit', onclick: () => { if (!draft.includes(c.name)) draft.push(c.name); S.checkerSearch = ''; render(); } },
-        el('b', { class: 'mono' }, c.name), ' ', c.group !== 'stable' ? el('span', { class: 'badge' }, c.group) : null, el('div', { class: 'note' }, c.description))));
-      if (!hits.length) add(results, el('div', { class: 'note' }, 'No match. Press Enter to add it as typed (e.g. a package such as "unix").'));
-    };
-    search.addEventListener('input', () => { S.checkerSearch = search.value; fill(); });
-    search.addEventListener('keydown', (e) => { if (e.key === 'Enter' && search.value.trim()) { draft.push(search.value.trim()); S.checkerSearch = ''; render(); } });
-    fill();
+    // Chips and buttons are repainted in place when a tick changes the draft:
+    // the list under the field is not rebuilt, so it keeps its scroll position.
+    const chips = el('div', { class: 'chips' });
+    const actions = el('div', { class: 'toolbar', style: 'margin-top:6px' });
+    const picker = checkerPicker(all, draft, new Set([...neverRun].map(checkerPackage)), () => paint());
+    function paint() {
+      const changed = JSON.stringify(draft) !== JSON.stringify(m.pathCheckers);
+      chips.innerHTML = '';
+      add(chips, draft.map((c) =>
+        el('span', { class: 'chip mono' }, c, c === 'debug.Stats'
+          ? el('span', { class: 'note', title: 'Added automatically; turn off with csaInspector.collectStats' }, ' auto')
+          : el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(draft.indexOf(c), 1); picker.sync(); paint(); } }, '×'))));
+      actions.innerHTML = '';
+      add(actions,
+        btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: draft.filter((c) => c !== 'debug.Stats'), tab: 'checkers' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
+        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Use csaInspector.pathSensitiveCheckers again'));
+    }
+    paint();
 
     const actors = m.egraph ? m.egraph.actors : [];
     if (!S.actorSel && actors.length) S.actorSel = actors[0].name;
@@ -1287,10 +1435,8 @@
     const left = el('div', { class: 'pane narrow' },
       el('h3', {}, 'Checkers in the path-sensitive run'),
       chips,
-      search, results,
-      el('div', { class: 'toolbar', style: 'margin-top:6px' },
-        btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: S.checkerDraft.filter((c) => c !== 'debug.Stats'), tab: 'checkers' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
-        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Use csaInspector.pathSensitiveCheckers again')),
+      picker.node,
+      actions,
       el('h3', {}, 'What each checker did'),
       el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages'),
       actors.length ? el('table', {},
