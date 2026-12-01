@@ -21,6 +21,7 @@
     depsControl: true, // Data dependencies: draw control dependencies, and follow them in a slice
     depsFilter: '',
     selected: {}, // per-tab selection
+    opening: null, // call graph: the function a click is opening { name, tab? }
     egFilter: '',
     optScope: 'file',
     optFilter: '',
@@ -169,10 +170,13 @@
       apply();
     };
     view.focus = (g) => {
-      if (!g || !view.svg || view.keepPlace) return;
+      if (!g || !view.svg || view.keepPlace === true) return;
       // Graphviz wraps everything in a translated <g>; use screen coords instead.
       const w = wrap.clientWidth, h = wrap.clientHeight;
       const r = g.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+      // The same graph, another function: stay put when its node is in view.
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (view.keepPlace === 'soft' && cx > wr.left && cx < wr.right && cy > wr.top && cy < wr.bottom) return;
       view.x += w / 2 - (r.left - wr.left + r.width / 2);
       view.y += h / 2 - (r.top - wr.top + r.height / 2);
       apply();
@@ -229,7 +233,7 @@
             // The same graph drawn again with new facts: where the user left it, not re-centered.
             view.scale = keep.scale; view.x = keep.x; view.y = keep.y;
             apply();
-            view.keepPlace = true;
+            view.keepPlace = keep.soft ? 'soft' : true;
           } else {
             view.fit();
           }
@@ -427,7 +431,8 @@
     const old = app.querySelector(':scope > .busy');
     const b = S.busy;
     if (!b) { if (old) old.remove(); return; }
-    if (!old) { app.prepend(busyBar()); return; }
+    // Below everything: nothing above moves when a run starts or ends.
+    if (!old) { app.append(busyBar()); return; }
     const fixed = typeof b.percent === 'number';
     old.querySelector('.busy-what').textContent = b.text;
     old.querySelector('.busy-step').textContent = b.step + (fixed ? ` ${b.percent}%` : '');
@@ -557,7 +562,7 @@
     const stale = STALE_HOST ? el('div', { class: 'alert warning' },
       el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
       link('Reload window', () => post({ type: 'reloadWindow' })), ' (or run "Developer: Reload Window")') : null;
-    add(app, busyBar(), stale, header, ...alerts, changesView(m), nav, main);
+    add(app, stale, header, ...alerts, changesView(m), nav, main, busyBar());
     if (optionsTop) {
       const pane = app.querySelector('.pane.options');
       if (pane) pane.scrollTop = optionsTop;
@@ -600,7 +605,7 @@
       if (!name) {
         add(side, 
           el('h3', {}, 'Call graph'),
-          el('p', { class: 'note' }, 'Click a function to see its callers and callees. Double-click to open its CFG. Dashed nodes have no body in this TU.'),
+          el('p', { class: 'note' }, 'Click a function to open it: the tabs show its views. Double-click goes to its CFG. Dashed nodes have no body in this TU.'),
           el('h4', {}, 'Functions with a body in this TU'),
           functionList(m),
         );
@@ -611,7 +616,7 @@
       const bodies = m.functions.filter((f) => f.replace(/\(.*$/, '') === name);
       const isRoot = name === '< root >';
       add(side, 
-        // The name goes to the source. Its views open with a double-click on the node, then the tabs.
+        // The name goes to the source.
         el('h3', { class: 'mono' }, isRoot ? name : el('span', { class: 'link', title: 'Go to source', onclick: () => post({ type: 'gotoFunction', name }) }, name)),
         bodies.length || isRoot ? null : el('p', { class: 'note' }, 'No body in this translation unit (declared only), so it has no CFG here.'),
         notesSection('callgraph', name),
@@ -626,17 +631,46 @@
     const all = !!(S.cgAll && m.callGraph.dotAll);
     const view = graphView(all ? m.callGraph.dotAll : m.callGraph.dot, {
       layoutKey: 'callgraph',
-      onClick: (id) => select(id.replace(/^cg-/, '')),
+      onClick: (id) => {
+        const name = id.replace(/^cg-/, '');
+        select(name);
+        open(name);
+      },
       onDblClick: (id) => {
         const name = id.replace(/^cg-/, '');
-        if (name !== '< root >') post({ type: 'drill', name, functions: m.functions, tab: 'cfg' });
+        const body = onlyBody(name);
+        if (body && body === m.functionName) {
+          S.tab = 'cfg';
+          render();
+        } else if (body && S.opening && S.opening.name === body) {
+          // Its first click is opening it: show the CFG when it arrives.
+          S.opening.tab = 'cfg';
+        } else if (name !== '< root >') {
+          post({ type: 'drill', name, functions: m.functions, tab: 'cfg' });
+        }
       },
       onReady: () => {
         markNotes(view, 'callgraph');
-        const sel = S.selected.callgraph || (m.functionName ? m.functionName.replace(/\(.*$/, '') : null);
+        const current = m.functionName ? m.functionName.replace(/\(.*$/, '') : null;
+        const g = current && view.node('cg-' + current);
+        if (g) g.classList.add('current');
+        const sel = S.selected.callgraph || current;
         if (sel) select(sel, true);
       },
     });
+    /** The function's body in this TU, when it has exactly one (overloads are picked in the side panel). */
+    const onlyBody = (name) => {
+      const bodies = m.functions.filter((f) => f.replace(/\(.*$/, '') === name);
+      return bodies.length === 1 ? bodies[0] : null;
+    };
+    // A click opens the function: the header and the tabs become its own, the call graph stays.
+    function open(name) {
+      const body = onlyBody(name);
+      // (the second click of a double-click finds it opening already)
+      if (!body || body === m.functionName || (S.busy && S.opening && S.opening.name === body)) return;
+      S.opening = { name: body };
+      post({ type: 'drill', name: body, functions: m.functions, tab: 'callgraph' });
+    }
     function select(name, focus) {
       S.selected.callgraph = name;
       highlight(view, 'cg-' + name, true);
@@ -652,6 +686,7 @@
       } else {
         select(name, true);
       }
+      open(name);
     }
     S.notesRefresh = () => { markNotes(view, 'callgraph'); showInfo(S.selected.callgraph || null); };
     showInfo(null);
@@ -2404,7 +2439,11 @@
       S.checkerDraft = null;
       S.model = msg.model;
       // A completing model leaves the tab alone: the user may have moved on to another one.
-      if (msg.model.initialTab && !completes) S.tab = msg.model.initialTab;
+      // A function opened from the call graph shows on the tab the user is on by now (a double-click: its CFG).
+      const opened = !completes && S.opening && S.opening.name === msg.model.functionName ? S.opening : null;
+      if (msg.model.initialTab && !completes && !opened) S.tab = msg.model.initialTab;
+      if (opened && opened.tab) S.tab = opened.tab;
+      if (!completes) S.opening = null;
       if (msg.model.focus && !completes) applyNoteFocus(msg.model.focus.tab, msg.model.focus.key);
       if (!S.layoutLoaded) {
         S.layout = Object.assign({}, msg.model.layout || {}, S.layout);
@@ -2419,6 +2458,10 @@
         const now = [...app.querySelectorAll('main .pane, main .side, main .eg-list')];
         if (now.length === scrolled.length) now.forEach((e, i) => { e.scrollTop = scrolled[i]; });
       } else {
+        // Another function of the file: its call graph is the same drawing, so it stays where it is
+        // (opened from somewhere else than the graph, it moves when the function's node is out of view).
+        const v = S.liveView;
+        S.restoreView = v && v.svg && v.wrap.isConnected ? { dot: v.dot, scale: v.scale, x: v.x, y: v.y, soft: !opened } : null;
         render();
       }
     } else if (msg.type === 'options') {

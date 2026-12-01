@@ -192,6 +192,8 @@ export function callGraphScope(nodes: string[], edges: CallGraphEdge[], analyzab
  * Call graph of a TU. `analyzable` are the analyzer's function names; call graph
  * nodes with no matching body in this TU (declared elsewhere) are drawn dashed.
  * With `scope` (callGraphScope), only those functions and the calls between them.
+ * The function on screen is not marked here but by the webview (`.current`), so
+ * every function of a TU gets the same dot, laid out once.
  */
 export function callGraphToDot(nodes: string[], edges: CallGraphEdge[], focus?: string, analyzable?: string[], scope?: Set<string>): string {
   const bases = new Set((analyzable ?? []).map((f) => f.replace(/\(.*$/, '')));
@@ -210,9 +212,6 @@ export function callGraphToDot(nodes: string[], edges: CallGraphEdge[], focus?: 
       attrs.push('style="dashed"');
     } else if (analyzable && !bases.has(n)) {
       attrs.push('style="rounded,dashed"', 'fontcolor="#777777"');
-    }
-    if (focus && n === focus) {
-      attrs.push('fillcolor="#ffe08a"');
     }
     out.push(`  ${q(n)} [${attrs.join(',')}];`);
   }

@@ -53,6 +53,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .graph-wrap g.node.selected polygon, .graph-wrap g.node.selected path, .graph-wrap g.node.selected ellipse {
   stroke: var(--hl) !important; stroke-width: 3px;
 }
+/* Call graph: the function the tabs show. */
+.graph-wrap g.node.current polygon, .graph-wrap g.node.current path { fill: #ffe08a; }
 .graph-wrap g.node.dim, .graph-wrap g.edge.dim { opacity: .25; }
 .graph-wrap g.edge.hl path { stroke: var(--hl); stroke-width: 2.5px; }
 .graph-wrap g.edge.hl polygon { stroke: var(--hl); fill: var(--hl); }
@@ -321,7 +323,7 @@ button.small { padding: 0 6px; font-size: 90%; margin: 0 0 0 4px; }
 details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin: 4px 0; }
 
 /* Progress of a run: above everything, while clang runs for the panel */
-.busy { flex: none; border-bottom: 1px solid var(--border); background: var(--vscode-inputValidation-infoBackground, rgba(0, 122, 204, .15)); }
+.busy { flex: none; border-top: 1px solid var(--border); background: var(--vscode-inputValidation-infoBackground, rgba(0, 122, 204, .15)); }
 .busy-track { height: 3px; overflow: hidden; background: rgba(128, 128, 128, .25); }
 .busy-fill { height: 100%; width: 28%; background: var(--vscode-progressBar-background, #0e70c0); animation: busy-slide 1.3s ease-in-out infinite; }
 .busy-track.fixed .busy-fill { animation: none; transition: width .25s linear; }

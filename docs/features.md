@@ -115,8 +115,8 @@ A file's call graph shows at once too. With CTU on, clang then analyzes the
 whole file to say what it could not import; the header reads *CTU imports:
 checking…* meanwhile.
 
-A bar above the header names the step that is running and how long it has
-taken, with *Cancel*. A run of more than 1.5 s also shows as a notification at
+A bar at the bottom of the panel names the step that is running and how long
+it has taken, with *Cancel*. A run of more than 1.5 s also shows as a notification at
 the bottom right, with the same step and *Cancel*. Reading a very large
 exploded graph shows how far it is. Cancel stops clang, and so does opening
 another function or closing the panel.
@@ -125,11 +125,12 @@ another function or closing the panel.
 
 ### Call graph
 
-`debug.DumpCallGraph` for the whole TU. Click a function to list its callers and
-callees. Double-click it to open its CFG; the tabs then show its other views.
-Its name, in the side panel and in the header, jumps to its definition. Dashed
-nodes have no body in this TU. The tab shows the whole TU whichever function is
-open, with that function highlighted, so it is also the way to another function.
+`debug.DumpCallGraph` for the whole TU. Click a function to open it: the header
+and the tabs become its own, the side panel lists its callers and callees, and
+the graph stays where it is, with the open function filled yellow. Double-click
+goes straight to its CFG. Its name, in the side panel and in the header, jumps
+to its definition. Dashed nodes have no body in this TU: a click only selects
+them. An overloaded name is opened from the *Overloads* list in the side panel.
 
 The graph shows the functions of your code (the file and its own headers) and
 what they call directly. What library code calls inside itself is left out: a

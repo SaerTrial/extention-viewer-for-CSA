@@ -182,8 +182,11 @@ describe('C function views', () => {
   it('call graph of the TU', async () => {
     const cg = parseCallGraphDump(text(await runner.runDebugChecker(file(), 'debug.DumpCallGraph')));
     assert.ok(cg.edges.some((e) => e.caller === 'compute' && e.callee === 'helper'));
-    const svg = layout(callGraphToDot(cg.nodes, cg.edges, 'compute', ['compute', 'helper', 'deref']));
+    const fns = ['compute', 'helper', 'deref'];
+    const svg = layout(callGraphToDot(cg.nodes, cg.edges, 'compute', fns));
     assert.match(svg, /id="cg(-|&#45;)compute"/);
+    // One drawing whichever function is open: the webview marks the open one and keeps the graph's place.
+    assert.equal(callGraphToDot(cg.nodes, cg.edges, 'helper', fns), callGraphToDot(cg.nodes, cg.edges, 'compute', fns));
   });
 });
 
