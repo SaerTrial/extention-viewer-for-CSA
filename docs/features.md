@@ -126,10 +126,10 @@ another function or closing the panel.
 ### Call graph
 
 `debug.DumpCallGraph` for the whole TU. Click a function to list its callers and
-callees. Double-click it, or press *CFG*, *Exploded graph*, …, to open that
-function's views. *Go to source* jumps to its definition. Dashed nodes have no
-body in this TU. The tab shows the whole TU whichever function is open, with
-that function highlighted, so it is also the way to another function.
+callees. Double-click it to open its CFG; the tabs then show its other views.
+Its name, in the side panel and in the header, jumps to its definition. Dashed
+nodes have no body in this TU. The tab shows the whole TU whichever function is
+open, with that function highlighted, so it is also the way to another function.
 
 The graph shows the functions of your code (the file and its own headers) and
 what they call directly. What library code calls inside itself is left out: a

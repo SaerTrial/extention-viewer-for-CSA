@@ -20,7 +20,8 @@ header {
   padding: 6px 8px; border-bottom: 1px solid var(--border);
 }
 header .title { font-weight: 600; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-header .title .fn { font-family: var(--vscode-editor-font-family); color: var(--accent); }
+header .title .fn { font-family: var(--vscode-editor-font-family); color: var(--accent); cursor: pointer; }
+header .title .fn:hover { text-decoration: underline; }
 button {
   background: var(--vscode-button-secondaryBackground, #444);
   color: var(--vscode-button-secondaryForeground, #fff);

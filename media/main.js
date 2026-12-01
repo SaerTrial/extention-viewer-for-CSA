@@ -484,7 +484,7 @@
       return;
     }
     const header = el('header', {},
-      el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn' }, m.functionName)] : ' (translation unit)',
+      el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn', title: 'Go to source', onclick: () => post({ type: 'gotoFunction', name: m.functionName }) }, m.functionName)] : ' (translation unit)',
         m.functionIn ? el('span', { class: 'note', title: `Defined in ${m.functionIn}, analyzed as part of ${m.fileName} (-analyzer-opt-analyze-headers)` }, ' in ', link(shortLoc(m.functionIn), () => reveal({ file: m.functionIn, line: 1, column: 1 }))) : null),
     );
     const st = (m.stats || []).find((x) => m.functionName && (x.function === m.functionName || x.function === m.functionName.replace(/\(.*$/, ''))) || (m.stats || [])[0];
@@ -607,21 +607,11 @@
       const callers = [...new Set(m.callGraph.edges.filter((e) => e.callee === name).map((e) => e.caller))];
       const callees = [...new Set(m.callGraph.edges.filter((e) => e.caller === name).map((e) => e.callee))];
       const bodies = m.functions.filter((f) => f.replace(/\(.*$/, '') === name);
-      const drill = (tab) => post({ type: 'drill', name, functions: m.functions, tab });
+      const isRoot = name === '< root >';
       add(side, 
-        el('h3', { class: 'mono' }, name),
-        bodies.length
-          ? el('div', { class: 'actions' },
-              btn('CFG', () => drill('cfg'), 'primary'),
-              btn('Exploded graph', () => drill('egraph')),
-              btn('Liveness', () => drill('liveness')),
-              btn('Dominators', () => drill('dominators')),
-              btn('Go to source', () => post({ type: 'gotoFunction', name })),
-            )
-          : el('div', {},
-              el('p', { class: 'note' }, 'No body in this translation unit (declared only), so it has no CFG here.'),
-              el('div', { class: 'actions' }, btn('Go to source', () => post({ type: 'gotoFunction', name }))),
-            ),
+        // The name goes to the source. Its views open with a double-click on the node, then the tabs.
+        el('h3', { class: 'mono' }, isRoot ? name : el('span', { class: 'link', title: 'Go to source', onclick: () => post({ type: 'gotoFunction', name }) }, name)),
+        bodies.length || isRoot ? null : el('p', { class: 'note' }, 'No body in this translation unit (declared only), so it has no CFG here.'),
         notesSection('callgraph', name),
         bodies.length > 1 ? [el('h4', {}, 'Overloads'), el('ul', { class: 'plain mono' }, bodies.map((b) => el('li', {}, link(b, () => post({ type: 'drill', name: b, functions: m.functions, tab: 'cfg' })))))] : null,
         el('h4', {}, `Callers (${callers.length})`),
