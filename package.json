@@ -113,7 +113,7 @@
         "csaInspector.clangPath": {
           "type": "string",
           "default": "",
-          "description": "clang used for analysis (on the remote host when using Remote-SSH). Empty: the extension looks on PATH and in the usual install places and takes the clang that can do the most (the Options tab shows which). Set it to use another one, such as your own build: ~/llvm-project/build/bin/clang."
+          "description": "clang used for analysis (on the remote host when using Remote-SSH). Empty: the extension looks on PATH, in the usual install places and for an LLVM unpacked in your home directory or /opt, and takes the clang that can do the most (the Options tab shows which). Set it to use another one, such as your own build: ~/llvm-project/build/bin/clang."
         },
         "csaInspector.compileCommandsPath": {
           "type": "string",

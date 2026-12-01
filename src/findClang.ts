@@ -1,6 +1,6 @@
-// Finds the clang to analyze with when none is named: the clangs on PATH and in
-// the usual install places are checked with checkToolchain, and the one that can
-// do the most wins. The extension and compiler_cmd_transformer both use it, so
+// Finds the clang to analyze with when none is named: the clangs on PATH, in
+// the usual install places and in LLVM folders unpacked by hand are checked with
+// checkToolchain, and the one that can do the most wins. The extension and compiler_cmd_transformer both use it, so
 // a database is fitted to the clang the extension then runs.
 //
 // Named ones come first and are not second-guessed: csaInspector.clangPath (or
@@ -49,6 +49,14 @@ export function machineEnv(): FindEnv {
 }
 
 const CLANG_NAME = /^clang(?:-(\d+)(?:\.\d+)*)?(?:\.exe)?$/;
+/**
+ * A folder an LLVM release archive unpacks to (LLVM-19.1.7-Linux-X64,
+ * clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04), or one named llvm,
+ * llvm-19, llvm-project.
+ */
+const LLVM_DIR = /^(?:clang\+)?llvm(?![a-z])[-_+]?v?(\d+)?/i;
+/** Under the home directory, where people unpack tools. */
+const HOME_TOOL_DIRS = ['', 'Tools', 'tools', 'opt', 'local', '.local', 'sw'];
 const numbered = (names: string[], re: RegExp) =>
   names
     .map((n) => ({ n, v: Number(re.exec(n)?.[1]) }))
@@ -58,8 +66,9 @@ const numbered = (names: string[], re: RegExp) =>
 
 /**
  * The clangs worth trying, in order: `clang` on PATH, the versioned ones on PATH
- * (newest first), then the usual places a package manager puts one without
- * adding it to PATH. Two names for one binary count once.
+ * (newest first), the usual places a package manager puts one without adding it
+ * to PATH, then LLVM folders unpacked or built by hand in the home directory,
+ * /opt and /usr/local (newest first). Two names for one binary count once.
  */
 export function clangCandidates(m: FindEnv = machineEnv()): ClangCandidate[] {
   const sep = m.platform === 'win32' ? ';' : ':';
@@ -101,6 +110,25 @@ export function clangCandidates(m: FindEnv = machineEnv()): ClangCandidate[] {
     // Debian and Ubuntu (apt.llvm.org too): /usr/lib/llvm-18/bin/clang.
     for (const d of numbered(m.list('/usr/lib'), /^llvm-(\d+)$/)) {
       add(`/usr/lib/${d}/bin/clang`, `/usr/lib/${d}`);
+    }
+  }
+  if (m.platform !== 'win32') {
+    // A release archive from llvm.org unpacked by hand, or a build of one's own:
+    // ~/Tools/LLVM-19.1.7-Linux-X64/bin/clang, /opt/llvm-18/bin/clang,
+    // ~/llvm-project/build/bin/clang.
+    const home = m.env.HOME?.replace(/\/+$/, '');
+    const bases = [...(home ? HOME_TOOL_DIRS.map((d) => (d ? `${home}/${d}` : home)) : []), '/opt', '/usr/local'];
+    const dirs = bases.flatMap((base) =>
+      m
+        .list(base)
+        .map((n) => ({ dir: `${base}/${n}`, match: LLVM_DIR.exec(n) }))
+        .filter((x) => x.match)
+        .map((x) => ({ dir: x.dir, v: Number(x.match![1] ?? -1) })),
+    );
+    const short = (dir: string) => (home && dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir);
+    for (const x of dirs.sort((a, b) => b.v - a.v)) {
+      add(`${x.dir}/bin/clang`, short(x.dir));
+      add(`${x.dir}/build/bin/clang`, short(`${x.dir}/build`));
     }
   }
   return out;
@@ -188,7 +216,7 @@ export async function findClang(opts: FindOptions = {}): Promise<ClangChoice | u
   }
   let best: { choice: ClangChoice; score: number } | undefined;
   const tried: { clang: string; report: ToolchainReport }[] = [];
-  for (const c of clangCandidates(m).slice(0, opts.limit ?? 6)) {
+  for (const c of clangCandidates(m).slice(0, opts.limit ?? 8)) {
     const extdef = opts.extdef || extdefFor(c.path, m);
     const report = await check(c.path, extdef);
     const score = toolchainScore(report);

@@ -26,7 +26,7 @@ import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } fr
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
-import { checkToolchain, llvmMajor, type ToolchainReport } from '../src/toolchain';
+import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { describeOptionSet, enumValues, effectiveOptions, fitSetup, makeSetup, mergeOptionSets, numericDefault, parseAnalyzerConfigHelp, parseSetup } from '../src/options';
@@ -1712,6 +1712,49 @@ describe('finding clang', () => {
       '/opt/homebrew/opt/llvm@17/bin/clang Homebrew',
     ]);
     assert.deepEqual(clangCandidates(machine({}, { PATH: '/usr/bin' })), []);
+  });
+
+  it('finds an LLVM unpacked or built by hand, in the home directory and /opt', async () => {
+    // Ubuntu 22.04 with its clang 13 on PATH, and the llvm.org release in ~/Tools.
+    const host = {
+      '/usr/bin/clang': '/usr/lib/llvm-13/bin/clang',
+      '/usr/bin/clang-13': '/usr/lib/llvm-13/bin/clang',
+      '/usr/lib/llvm-13': true,
+      '/usr/lib/llvm-13/bin/clang': true,
+      '/home/me/Tools/LLVM-19.1.7-Linux-X64': true,
+      '/home/me/Tools/LLVM-19.1.7-Linux-X64/bin/clang': true,
+      '/home/me/Tools/LLVM-19.1.7-Linux-X64/bin/clang-extdef-mapping': true,
+      '/home/me/Tools/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04': true,
+      '/home/me/Tools/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04/bin/clang': true,
+      '/home/me/Tools/llvm-notes.txt': true, // no bin/clang in it
+      '/home/me/Tools/ghidra': true,
+      '/home/me/Tools/ghidra/bin/clang': true, // not an LLVM folder
+      '/home/me/llvm-project': true,
+      '/home/me/llvm-project/build/bin/clang': true,
+      '/opt/llvm-18': true,
+      '/opt/llvm-18/bin/clang': true,
+      '/opt/llvmfoo': true,
+      '/opt/llvmfoo/bin/clang': true,
+    } as const;
+    const m = machine(host, { PATH: '/usr/bin', HOME: '/home/me' });
+    assert.deepEqual(clangCandidates(m).map((c) => `${c.path} ${c.from}`), [
+      '/usr/bin/clang PATH',
+      '/home/me/Tools/LLVM-19.1.7-Linux-X64/bin/clang ~/Tools/LLVM-19.1.7-Linux-X64',
+      '/opt/llvm-18/bin/clang /opt/llvm-18',
+      '/home/me/Tools/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04/bin/clang ~/Tools/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04',
+      '/home/me/llvm-project/build/bin/clang ~/llvm-project/build',
+    ]);
+    // Without HOME only the system places are looked at.
+    assert.deepEqual(clangCandidates(machine(host, { PATH: '/usr/bin' })).map((c) => c.path), ['/usr/bin/clang', '/opt/llvm-18/bin/clang']);
+
+    // clang 13 is a release build: no exploded graph, no clang-extdef-mapping. The one in ~/Tools wins.
+    const check = async (clang: string) => report(clang, clang === '/usr/bin/clang' ? { egraph: false, ctu: false, clangVersion: 'Ubuntu clang version 13.0.1' } : {});
+    const found = await findClang({ machine: m, check });
+    assert.equal(found?.clang, '/home/me/Tools/LLVM-19.1.7-Linux-X64/bin/clang');
+    assert.equal(found?.extdef, '/home/me/Tools/LLVM-19.1.7-Linux-X64/bin/clang-extdef-mapping');
+    assert.deepEqual([found?.from, found?.found], ['~/Tools/LLVM-19.1.7-Linux-X64', true]);
+    assert.deepEqual(found?.passedOver, [{ clang: '/usr/bin/clang', why: 'no exploded graph dump, no clang-extdef-mapping' }]);
+    assert.match(toolchainSummary({ ...found!.report, from: found!.from, found: true, passedOver: found!.passedOver }), /found in ~\/Tools\/LLVM-19\.1\.7-Linux-X64\n {2}not picked: \/usr\/bin\/clang \(no exploded graph dump, no clang-extdef-mapping\)/);
   });
 
   it('pairs a clang with the clang-extdef-mapping next to it', () => {

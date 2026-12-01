@@ -539,11 +539,21 @@ takes:
 
 1. `$CSA_CLANG`, if the environment VS Code (or the VS Code Server) started with
    sets it (`$CSA_EXTDEF` then names its `clang-extdef-mapping`);
-2. else the clangs on PATH (`clang`, then `clang-<version>`, newest first) and
-   in the usual install places: `/usr/lib/llvm-<version>/bin` on Debian and
-   Ubuntu, Homebrew's `llvm` and `llvm@<version>` on macOS, `Program Files\LLVM`
-   on Windows. Each is checked, and the first that can do everything the views
-   need is taken, else the one that can do the most.
+2. else, in this order:
+   * the clangs on PATH: `clang`, then `clang-<version>`, newest first;
+   * the package manager's places: `/usr/lib/llvm-<version>/bin` on Debian and
+     Ubuntu, Homebrew's `llvm` and `llvm@<version>` on macOS,
+     `Program Files\LLVM` on Windows;
+   * an LLVM unpacked or built by hand: a folder named like
+     `LLVM-19.1.7-Linux-X64`, `clang+llvm-18.1.8-x86_64-linux-gnu`, `llvm-19` or
+     `llvm-project` (its `bin/clang`, or `build/bin/clang`) in your home
+     directory, in `~/Tools`, `~/tools`, `~/opt`, `~/local`, `~/.local` or
+     `~/sw`, in `/opt` or in `/usr/local`, newest first.
+
+   Each is checked, and the first that can do everything the views need is
+   taken, else the one that can do the most. So on a host whose packaged clang
+   is too old for the exploded graph, a newer release unpacked in `~/Tools` is
+   the one that runs.
 
 The *Toolchain* section at the top of the Options tab says which clang is in
 use, where it was found, and what kept the others from being picked. To use

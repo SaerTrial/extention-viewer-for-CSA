@@ -36,7 +36,7 @@ work.
 What clang rejects depends on its version, so the transformer asks the clang
 that will analyze the project. Without `--clang` that is `$CSA_CLANG` if set,
 else the clang the extension would pick on this machine: the most capable one
-on PATH or in the usual install places (see
+on PATH, in the usual install places or unpacked in your home directory (see
 [Which clang](../../docs/features.md#which-clang)). The first line of the
 report names it:
 
