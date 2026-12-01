@@ -26,7 +26,8 @@ import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } fr
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
-import { checkToolchain, llvmMajor } from '../src/toolchain';
+import { checkToolchain, llvmMajor, type ToolchainReport } from '../src/toolchain';
+import { clangCandidates, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { enumValues, effectiveOptions, numericDefault, parseAnalyzerConfigHelp } from '../src/options';
 import {
@@ -1578,6 +1579,127 @@ describe('checker behavior', () => {
   });
 });
 
+describe('finding clang', () => {
+  /** A machine made of paths: true for a file or directory, a string for a link to that path. */
+  const machine = (files: Record<string, string | true>, env: Record<string, string>, platform = 'linux'): FindEnv => ({
+    env,
+    platform,
+    list: (dir) => Object.keys(files).filter((f) => path.posix.dirname(f) === dir).map((f) => path.posix.basename(f)),
+    exists: (f) => f in files,
+    real: (f) => (typeof files[f] === 'string' ? (files[f] as string) : f),
+  });
+  const ubuntu = {
+    '/opt/bin/clang': true,
+    '/usr/bin/clang': '/usr/lib/llvm-18/bin/clang',
+    '/usr/bin/clang-18': '/usr/lib/llvm-18/bin/clang',
+    '/usr/bin/clang-17': '/usr/lib/llvm-17/bin/clang',
+    '/usr/bin/clang-format-18': true,
+    '/usr/bin/clang-extdef-mapping-17': true,
+    '/usr/lib/llvm-18': true,
+    '/usr/lib/llvm-17': true,
+    '/usr/lib/llvm-16': true,
+    '/usr/lib/llvm-18/bin/clang': true,
+    '/usr/lib/llvm-18/bin/clang-extdef-mapping': true,
+    '/usr/lib/llvm-17/bin/clang': true,
+    '/usr/lib/llvm-16/bin/clang': true,
+  } as const;
+  const mac = {
+    '/usr/bin/clang': true,
+    '/opt/homebrew/opt/llvm/bin/clang': true,
+    '/opt/homebrew/opt/llvm/bin/clang-extdef-mapping': true,
+    '/opt/homebrew/opt/llvm@17': true,
+    '/opt/homebrew/opt/llvm@17/bin/clang': true,
+  } as const;
+  /** A toolchain report as checkToolchain would give it for a clang that can do `can`. */
+  const report = (clang: string, can: Partial<ToolchainReport>): ToolchainReport => ({
+    host: 'h', clangPath: clang, extdefMappingPath: 'x', clangVersion: 'clang version 18.1.3',
+    canAnalyze: true, egraph: true, headers: true, debugCheckers: 23, ctu: true, problems: [], ...can,
+  });
+
+  it('lists the clangs on PATH, then the usual places, each binary once', () => {
+    assert.deepEqual(clangCandidates(machine(ubuntu, { PATH: '/opt/bin:/usr/bin' })), [
+      { path: '/opt/bin/clang', from: 'PATH' },
+      { path: '/usr/bin/clang', from: 'PATH' },
+      // clang-18 is the binary /usr/bin/clang links to
+      { path: '/usr/bin/clang-17', from: 'PATH' },
+      { path: '/usr/lib/llvm-16/bin/clang', from: '/usr/lib/llvm-16' },
+    ]);
+    // Homebrew's llvm is not on PATH
+    assert.deepEqual(clangCandidates(machine(mac, { PATH: '/usr/bin:/bin' }, 'darwin')).map((c) => `${c.path} ${c.from}`), [
+      '/usr/bin/clang PATH',
+      '/opt/homebrew/opt/llvm/bin/clang Homebrew',
+      '/opt/homebrew/opt/llvm@17/bin/clang Homebrew',
+    ]);
+    assert.deepEqual(clangCandidates(machine({}, { PATH: '/usr/bin' })), []);
+  });
+
+  it('pairs a clang with the clang-extdef-mapping next to it', () => {
+    const m = machine(ubuntu, { PATH: '/usr/bin' });
+    assert.equal(extdefFor('/usr/bin/clang-17', m), '/usr/bin/clang-extdef-mapping-17');
+    assert.equal(extdefFor('/usr/bin/clang', m), '/usr/lib/llvm-18/bin/clang-extdef-mapping'); // next to what the link points to
+    assert.equal(extdefFor('/opt/bin/clang', m), 'clang-extdef-mapping'); // none there: PATH decides
+    assert.equal(extdefFor('clang-18', m), 'clang-extdef-mapping-18'); // a bare name: PATH decides, same suffix
+  });
+
+  it('scores what a clang can do', () => {
+    assert.equal(toolchainScore(report('c', {})), 15);
+    assert.equal(toolchainScore(report('c', { ctu: false })), 13);
+    assert.ok(toolchainScore(report('c', { egraph: false })) < toolchainScore(report('c', { ctu: false, headers: false })));
+    assert.equal(toolchainScore(report('c', { canAnalyze: false })), -1);
+    assert.equal(toolchainScore(report('c', { problems: [{ level: 'error', text: 'no builtin headers' }] })), -1);
+  });
+
+  it('takes the most capable clang, and a named one as it is', async () => {
+    const checked: string[] = [];
+    const can: Record<string, Partial<ToolchainReport>> = {
+      '/usr/bin/clang': { ctu: false }, // Apple's: no clang-extdef-mapping
+      '/opt/homebrew/opt/llvm/bin/clang': {},
+      '/opt/homebrew/opt/llvm@17/bin/clang': {},
+      '/broken/clang': { clangVersion: undefined, canAnalyze: false, problems: [{ level: 'error', text: 'clang not found' }] },
+    };
+    const check = async (clang: string, extdef: string) => {
+      checked.push(`${clang} + ${extdef}`);
+      return report(clang, can[clang] ?? {});
+    };
+    const m = machine(mac, { PATH: '/usr/bin' }, 'darwin');
+    const found = await findClang({ machine: m, check });
+    assert.equal(found?.clang, '/opt/homebrew/opt/llvm/bin/clang');
+    assert.equal(found?.extdef, '/opt/homebrew/opt/llvm/bin/clang-extdef-mapping');
+    assert.deepEqual([found?.from, found?.found], ['Homebrew', true]);
+    assert.deepEqual(found?.passedOver, [{ clang: '/usr/bin/clang', why: 'no clang-extdef-mapping' }]);
+    // it can do everything: llvm@17 is not looked at
+    assert.deepEqual(checked, ['/usr/bin/clang + clang-extdef-mapping', '/opt/homebrew/opt/llvm/bin/clang + /opt/homebrew/opt/llvm/bin/clang-extdef-mapping']);
+
+    // the first of two equals wins; one that can't run loses to any that can
+    const tie = await findClang({ machine: machine({ '/a/clang': true, '/b/clang': true }, { PATH: '/a:/b' }), check: async (c) => report(c, { ctu: false }) });
+    assert.equal(tie?.clang, '/a/clang');
+    const second = await findClang({ machine: machine({ '/broken/clang': true, '/b/clang': true }, { PATH: '/broken:/b' }), check });
+    assert.equal(second?.clang, '/b/clang');
+    assert.deepEqual(second?.passedOver, [{ clang: '/broken/clang', why: 'clang not found' }]);
+
+    // a named clang is not second-guessed, even a broken one
+    const named = await findClang({ named: { clang: '/broken/clang', from: 'csaInspector.clangPath' }, machine: m, check });
+    assert.deepEqual([named?.clang, named?.from, named?.found, named?.report.canAnalyze], ['/broken/clang', 'csaInspector.clangPath', false, false]);
+    // $CSA_CLANG names one too, with $CSA_EXTDEF; a setting comes before both
+    const env = await findClang({ machine: machine(mac, { PATH: '/usr/bin', CSA_CLANG: '/my/clang', CSA_EXTDEF: '/my/extdef' }, 'darwin'), check });
+    assert.deepEqual([env?.clang, env?.extdef, env?.from, env?.found], ['/my/clang', '/my/extdef', '$CSA_CLANG', false]);
+    const both = await findClang({ named: { clang: '/usr/bin/clang', from: '--clang' }, machine: machine(mac, { CSA_CLANG: '/my/clang', CSA_EXTDEF: '/my/extdef' }, 'darwin'), check });
+    assert.deepEqual([both?.clang, both?.extdef], ['/usr/bin/clang', 'clang-extdef-mapping']);
+
+    assert.equal(await findClang({ machine: machine({}, { PATH: '/usr/bin' }), check }), undefined);
+  });
+
+  it('finds a clang on this machine that can analyze', async (t) => {
+    const found = await findClang({ machine: { ...(await import('../src/findClang')).machineEnv(), env: { ...process.env, CSA_CLANG: '' } } });
+    if (!found) {
+      t.skip('no clang on PATH or in the usual places (the tests run with CSA_CLANG)');
+      return;
+    }
+    assert.ok(found.found && path.isAbsolute(found.clang), found.clang);
+    assert.ok(found.report.canAnalyze, JSON.stringify(found.report.problems));
+  });
+});
+
 describe('toolchain check', () => {
   it('reads LLVM versions, but not Apple ones', () => {
     assert.equal(llvmMajor('Ubuntu clang version 18.1.3 (1ubuntu1)'), 18);
@@ -2031,6 +2153,30 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     });
     // not gcc: copied as it is (paths moved, file made absolute)
     assert.deepEqual(got[1], { directory: dir, file: path.join(dir, 'src', 'b.c'), arguments: ['clang', '-DKEEP_ME=1', '-c', 'src/b.c'] });
+
+    // The short form: --compiler names the rules, and clang is found ($CSA_CLANG first).
+    const out2 = path.join(dir, 'out', 'short.json');
+    const short = spawnSync(transformer, ['--compiler', 'gcc', '--map', `/builds/proj=${dir}`, 'compile_commands.json', '--out', out2, '--check'], { cwd: dir, encoding: 'utf8', env: { ...process.env, CSA_CLANG: CLANG } });
+    assert.equal(short.status, 0, short.stderr);
+    assert.match(short.stderr, /^clang: \S+ \(.*version.*\), from \$CSA_CLANG\n/);
+    assert.match(short.stderr, /Copied as it is: 1 command of clang, not gcc\.\n/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(out2, 'utf8')), got);
+    // With nothing named it looks on PATH and in the usual places, and says which one it took.
+    const auto = spawnSync(transformer, ['--map', `/builds/proj=${dir}`, 'compile_commands.json', '--out', path.join(dir, 'out', 'auto.json')], { cwd: dir, encoding: 'utf8', env: { ...process.env, CSA_CLANG: '' } });
+    if (auto.status === 0) {
+      assert.match(auto.stderr, /^clang: \/\S+ \(.*version.*\), found (on PATH|in \S+)\n/);
+      assert.ok(fs.existsSync((JSON.parse(fs.readFileSync(path.join(dir, 'out', 'auto.json'), 'utf8')) as CompileEntry[])[0].arguments![0]));
+    } else {
+      assert.match(auto.stderr, /no clang on PATH or in the usual install places; name one with --clang/);
+      assert.doesNotMatch(auto.stderr, /usage:/);
+    }
+    // No toolchain is called that: nothing is transformed, and it says what to do.
+    const iar = transform(['--compiler', 'iar', '--clang', CLANG, '--map', `/builds/proj=${dir}`, 'compile_commands.json'], dir);
+    assert.equal(iar.code, 0, iar.err);
+    assert.match(iar.err, /0 transformed[\s\S]*Copied as they are: 2 commands of gcc, clang, not iar\. --compiler any transforms every command/);
+    const gone = transform(['--clang', path.join(dir, 'no-clang-here'), 'compile_commands.json'], dir);
+    assert.equal(gone.code, 2);
+    assert.match(gone.err, /^compiler_cmd_transformer: clang not found \("[^"]*no-clang-here"\)\.\n$/);
 
     // to standard output, and a usage error
     const so = transform(['--dst', CLANG, out], dir);

@@ -27,6 +27,12 @@ export interface ToolchainReport {
   /** clang-extdef-mapping runs (CTU index). */
   ctu: boolean;
   problems: ToolchainProblem[];
+  /** How this clang was chosen: "csaInspector.clangPath", "$CSA_CLANG", or where it was found ("PATH"). */
+  from?: string;
+  /** True when nobody named it: the extension found it (findClang.ts). */
+  found?: boolean;
+  /** Other clangs found on the machine, and what kept each from being picked. */
+  passedOver?: { clang: string; why: string }[];
 }
 
 interface Run {
@@ -163,7 +169,11 @@ export async function checkToolchain(clangPath: string, extdefMappingPath: strin
 
 /** One line per finding, for the output channel and notifications. */
 export function toolchainSummary(r: ToolchainReport): string {
-  const lines = [`clang on ${r.host}: ${r.clangPath}${r.clangVersion ? ` (${r.clangVersion})` : ''}`];
+  const how = !r.from ? '' : r.found ? `, found ${r.from === 'PATH' ? 'on PATH' : 'in ' + r.from}` : `, from ${r.from}`;
+  const lines = [`clang on ${r.host}: ${r.clangPath}${r.clangVersion ? ` (${r.clangVersion})` : ''}${how}`];
+  for (const o of r.passedOver ?? []) {
+    lines.push(`  not picked: ${o.clang} (${o.why})`);
+  }
   if (r.clangVersion) {
     const yes = (b: boolean) => (b ? 'yes' : 'no');
     lines.push(

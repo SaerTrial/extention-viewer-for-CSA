@@ -1744,6 +1744,11 @@
         tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'fold-count' }, 'everything the views need')),
       el('div', { class: 'fold-body' },
         el('p', { class: 'note mono' }, tc.clangPath, tc.clangVersion ? ` — ${tc.clangVersion}` : ''),
+        !tc.from || !tc.clangVersion ? null : el('p', { class: 'note' }, tc.found
+          ? `Found ${tc.from === 'PATH' ? 'on PATH' : 'in ' + tc.from}. Set csaInspector.clangPath to use another clang.`
+          : `Named by ${tc.from}.`),
+        (tc.passedOver || []).length ? el('p', { class: 'note' }, 'Not picked: ',
+          tc.passedOver.map((o, i) => [i ? '; ' : '', el('code', {}, o.clang), ` (${o.why})`])) : null,
         tc.clangVersion ? el('table', {},
           mark(tc.canAnalyze, 'Runs the analyzer'),
           mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),

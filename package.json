@@ -1,6 +1,6 @@
 {
   "name": "csa-inspector",
-  "displayName": "CSA Inspector",
+  "displayName": "Clang Static Analyzer (CSA) Inspector",
   "description": "Inspect Clang Static Analyzer internals (call graph, CFG, liveness, dominators, exploded graph, program states) next to your code.",
   "version": "0.1.0",
   "publisher": "saertrial",
@@ -102,8 +102,8 @@
       "properties": {
         "csaInspector.clangPath": {
           "type": "string",
-          "default": "clang",
-          "description": "clang used for analysis (on the remote host when using Remote-SSH). Use your own build, e.g. ~/llvm-project/build/bin/clang."
+          "default": "",
+          "description": "clang used for analysis (on the remote host when using Remote-SSH). Empty: the extension looks on PATH and in the usual install places and takes the clang that can do the most (the Options tab shows which). Set it to use another one, such as your own build: ~/llvm-project/build/bin/clang."
         },
         "csaInspector.compileCommandsPath": {
           "type": "string",
@@ -161,8 +161,8 @@
         },
         "csaInspector.extdefMappingPath": {
           "type": "string",
-          "default": "clang-extdef-mapping",
-          "description": "clang-extdef-mapping binary (must match clangPath version)."
+          "default": "",
+          "description": "clang-extdef-mapping binary, for CTU (same LLVM version as the clang). Empty: the one next to the clang, else the one on PATH."
         },
         "csaInspector.ctuJobs": {
           "type": "number",

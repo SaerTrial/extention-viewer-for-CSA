@@ -4,37 +4,49 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { parseCompileDb } from '../compileDb';
+import { findClang } from '../findClang';
 import { loadFlagRules } from '../flagRules';
 import { checkCompileDb, formatReport, transformCompileDb } from '../transform';
 
-const USAGE = `usage: compiler_cmd_transformer.sh [options] compile_commands.json
+const USAGE = `usage: compiler_cmd_transformer.sh --compiler NAME compile_commands.json --out FILE [--check]
 
-Writes a copy of a compile_commands.json that the given clang takes as it is.
-Each command gets the rules of its compiler's toolchain (tools/compile-db/rules/).
+Writes a copy of a compile_commands.json that clang takes as it is.
 
-  --dst CLANG      the clang that will analyze the project (default: clang)
-  --src NAME       which commands to transform: a toolchain's (gcc, the default:
-                   gcc, g++, cc, c++ and cross gccs; or one a --rules file
-                   names), any, or part of a compiler name such as
-                   arm-none-eabi. Other commands are copied as they are.
+  --compiler NAME  the compiler the build used. Its commands get the rules in
+                   tools/compile-db/rules/NAME.json. Default: gcc (gcc, g++,
+                   cc, c++ and cross gccs). "any": every command, each with
+                   the rules of its own compiler. Part of a compiler's name
+                   (arm-none-eabi): only those commands.
   --out FILE       where to write it (default: standard output)
+  --check          then compile every entry with clang -fsyntax-only and list
+                   what still fails (exit status 1 if anything does)
+  --clang PATH     the clang that will analyze the project. Default:
+                   $CSA_CLANG, else the most capable clang on PATH or in the
+                   usual install places, which is the one the extension picks
   --map FROM=TO    replace the path prefix FROM with TO first, for a database
                    made on another machine or in a container (repeatable)
   --rules FILE     your own rules to delete, replace or add flags, for every
                    compiler or one toolchain's, applied before the ones in
                    tools/compile-db/rules/ (repeatable)
-  --check          then compile every entry with clang -fsyntax-only and list
-                   what still fails (exit status 1 if anything does)
   -j N             parallel clang runs (default: number of CPUs)
+
+--src and --dst are the old names of --compiler and --clang.
 `;
 
+/** A mistake in the command line: say so, with the options. */
 function fail(msg: string): never {
   process.stderr.write(`compiler_cmd_transformer: ${msg}\n\n${USAGE}`);
   process.exit(2);
 }
 
+/** Something the machine lacks: the options would not help. */
+function stop(msg: string): never {
+  process.stderr.write(`compiler_cmd_transformer: ${msg}\n`);
+  process.exit(2);
+}
+
 async function main(argv: string[]) {
-  let dst = 'clang';
+  let named: string | undefined;
   let src = 'gcc';
   let out: string | undefined;
   let input: string | undefined;
@@ -48,9 +60,9 @@ async function main(argv: string[]) {
     if (a === '-h' || a === '--help') {
       process.stdout.write(USAGE);
       return 0;
-    } else if (a === '--dst') {
-      dst = value();
-    } else if (a === '--src') {
+    } else if (a === '--clang' || a === '--dst') {
+      named = value();
+    } else if (a === '--compiler' || a === '--src') {
       src = value();
     } else if (a === '--out' || a === '-o') {
       out = value();
@@ -93,6 +105,15 @@ async function main(argv: string[]) {
   } catch (e) {
     fail((e as Error).message);
   }
+  const choice = await findClang({ named: named ? { clang: named, from: '--clang' } : undefined });
+  if (!choice) {
+    stop('no clang on PATH or in the usual install places; name one with --clang /path/to/clang');
+  }
+  if (!choice.report.clangVersion) {
+    stop(choice.report.problems[0]?.text.replace(/ Set csaInspector\.clangPath.*$/, '') ?? `can't run ${choice.clang}`);
+  }
+  const dst = choice.clang;
+  process.stderr.write(`clang: ${dst} (${choice.report.clangVersion})${choice.found ? `, found ${choice.from === 'PATH' ? 'on PATH' : 'in ' + choice.from}` : choice.from === '$CSA_CLANG' ? ', from $CSA_CLANG' : ''}\n`);
   const { entries, report } = await transformCompileDb(db.entries, { clang: dst, src, maps, rules, jobs });
   const json = JSON.stringify(entries, null, 2) + '\n';
   if (out) {
@@ -101,7 +122,7 @@ async function main(argv: string[]) {
   } else {
     process.stdout.write(json);
   }
-  process.stderr.write(formatReport(report, dst) + (out ? `\nWrote ${out}.` : '') + '\n');
+  process.stderr.write(formatReport(report, dst, src) + (out ? `\nWrote ${out}.` : '') + '\n');
   if (check) {
     const failed = await checkCompileDb(entries, dst, jobs);
     if (!failed.length) {

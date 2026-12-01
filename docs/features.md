@@ -39,15 +39,17 @@ Make it where the project builds, the way it builds:
 * **make, autotools, scripts:** run the build under
   [Bear](https://github.com/rizsotto/Bear): `bear -- make -B` (Bear 3 and 4;
   Bear 2: `bear make -B`). Bear records only the compiler calls that run, so
-  rebuild everything.
+  rebuild everything. `--output FILE` (Bear 2: `--cdb FILE`) names the file.
 * **CMake:** configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`; `build/` is
   searched on its own.
 * **Any other recorder** (compiledb, a build wrapper, CI): its file works the
   same way.
 
 For a gcc or cross gcc build, transform it for your clang with
-[tools/compile-db/compiler_cmd_transformer.sh](../tools/compile-db/README.md), then
-run *Use an Existing compile_commands.json…* and pick the result. When none is
+[tools/compile-db/compiler_cmd_transformer.sh](../tools/compile-db/README.md)
+(`compiler_cmd_transformer.sh --compiler gcc raw_compile_commands.json --out
+new_compile_commands.json --check`), then run *Use an Existing
+compile_commands.json…* and pick the result. When none is
 found, the error offers the same command, and the Options tab has it as a link
 (*Import…*) next to the path in use.
 
@@ -167,6 +169,8 @@ textbook: `{…}` lines are the live sets, and each statement shows what it uses
 comma operator) are shown as parts (⋯) of the whole statement, and a branch
 condition is shown in italics. Live expressions (`debug.DumpLiveExprs`) are
 listed below the table.
+
+![Liveness table of zlib's updatewindow: IN, use, def and OUT per block](images/liveness.png)
 
 ### Dominators
 
@@ -443,8 +447,10 @@ with a button for the fix.
 3. turns on `experimental-enable-naive-ctu-analysis` and `ctu-dir` in the project
    defaults.
 
-`csaInspector.extdefMappingPath` must point to the `clang-extdef-mapping` that
-matches `csaInspector.clangPath`.
+The index is built with the `clang-extdef-mapping` that goes with the clang in
+use: the one next to it (with the same version suffix, `clang-18` and
+`clang-extdef-mapping-18`), else the one on PATH. `csaInspector.extdefMappingPath`
+names another.
 
 With CTU on, the exploded graph run adds `display-ctu-progress=true`, and the
 calls whose body came from an AST clang loaded are marked **CTU** (see
@@ -467,11 +473,13 @@ Only the rendered views are sent to your local VS Code, and graph layout runs
 locally, so the remote host needs no Graphviz.
 
 1. Connect to the host with Remote-SSH and open the project folder there.
-2. Install CSA Inspector **on the SSH host**: run `scripts/install-vscode-server.sh`
-   in a checkout on the host, or run *Extensions: Install from VSIX...* in the
-   Remote-SSH window (the Extensions view shows it under "SSH: <host>").
-3. Set `csaInspector.clangPath` in the *Remote* settings tab to the clang you want
-   to debug, for example `~/llvm-project/build/bin/clang`.
+2. Install CSA Inspector **on the SSH host**: build the `.vsix` in a checkout on
+   the host (README, step 1) and run `code --install-extension csa-inspector.vsix`
+   in a terminal of the Remote-SSH window, or run *Extensions: Install from
+   VSIX...* there. The Extensions view shows it under "SSH: <host>".
+3. The extension finds the host's clang on its own (see [Which clang](#which-clang)).
+   To debug another one, for example `~/llvm-project/build/bin/clang`, set
+   `csaInspector.clangPath` in the *Remote* settings tab.
 
 ## Which clang
 
@@ -481,6 +489,22 @@ command, so analyze a project on the machine where it builds. When it can't, the
 panel says why above every tab: the file doesn't compile (with a link to the
 first error), its compile command's directory doesn't exist on this machine, or
 clang itself can't run.
+
+You don't have to name it. With `csaInspector.clangPath` empty, the extension
+takes:
+
+1. `$CSA_CLANG`, if the environment VS Code (or the VS Code Server) started with
+   sets it (`$CSA_EXTDEF` then names its `clang-extdef-mapping`);
+2. else the clangs on PATH (`clang`, then `clang-<version>`, newest first) and
+   in the usual install places: `/usr/lib/llvm-<version>/bin` on Debian and
+   Ubuntu, Homebrew's `llvm` and `llvm@<version>` on macOS, `Program Files\LLVM`
+   on Windows. Each is checked, and the first that can do everything the views
+   need is taken, else the one that can do the most.
+
+The *Toolchain* section at the top of the Options tab says which clang is in
+use, where it was found, and what kept the others from being picked. To use
+another one, set `csaInspector.clangPath` (`~` is your home directory); a clang
+you name is used as it is.
 
 **CSA Inspector: Check Toolchain** (also at the top of the Options tab, and in a
 header badge when something is missing) checks that clang starts and analyzes,
@@ -498,7 +522,7 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 
 | Setting | Default | |
 | --- | --- | --- |
-| `csaInspector.clangPath` | `clang` | clang to run (on the remote host under Remote-SSH) |
+| `csaInspector.clangPath` | *(found)* | clang to run (on the remote host under Remote-SSH); empty: [found on the machine](#which-clang) |
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
 | `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |
@@ -508,5 +532,5 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
 | `csaInspector.timeoutSeconds` | `120` | per clang run |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
-| `csaInspector.extdefMappingPath` | `clang-extdef-mapping` | for the CTU index |
+| `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel AST dumps |

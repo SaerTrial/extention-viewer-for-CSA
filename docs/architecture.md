@@ -52,7 +52,8 @@ binary.
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
-| `src/toolchain.ts` | Checks what the configured clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
+| `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
+| `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH and in the usual install places, each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
 | `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
 | `media/main.css` | Webview styles, using VS Code theme variables |
@@ -184,7 +185,7 @@ database itself.
 
 `tools/compile-db/compiler_cmd_transformer.sh` runs `out/src/cli/compilerCmdTransformer.js`.
 `transformCompileDb()` expands `@file` arguments, leaves out entries clang can't
-analyze (`skipReason()`), and for each command `--src` selects runs
+analyze (`skipReason()`), and for each command `--compiler` selects runs
 `adaptCompileFlags()` with the `--rules` files, then the checked-in rules, and without the
 name-based target. Instead, for a cross compiler whose target differs from
 clang's (`clang -dumpmachine`), it runs that compiler for `-dumpmachine`,
@@ -367,11 +368,11 @@ webview state.
 
 | What | Key | Cleared |
 | --- | --- | --- |
-| analyzer and checker options (`-analyzer-config-help`, `-analyzer-checker-option-help*`) | — | when `csaInspector.clangPath` changes |
-| checker catalog (stable, alpha, developer) | — | when `csaInspector.clangPath` changes |
+| analyzer and checker options (`-analyzer-config-help`, `-analyzer-checker-option-help*`) | — | when the clang in use changes |
+| checker catalog (stable, alpha, developer) | — | when the clang in use changes |
 | toolchain report | clang path + mtime, extdef-mapping path + mtime | when either setting changes, or *Check Toolchain* |
 | parsed `compile_commands.json` | file path + mtime | automatically |
-| compile command adapted to this clang | clang path, rules files and mtimes, file, directory, flags, extra args | when `csaInspector.clangPath` changes, or a database is picked |
+| compile command adapted to this clang | clang path, rules files and mtimes, file, directory, flags, extra args | when the clang in use changes, or a database is picked |
 
 ## Liveness derivation
 

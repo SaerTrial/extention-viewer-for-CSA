@@ -44,6 +44,10 @@ drifts from what clang prints fails here, not in the panel.
 | `CSA_EXTDEF` | `clang-extdef-mapping` | for the CTU tests |
 | `CSA_BEAR` | `bear` | for the test that records a build under Bear, transforms it and analyzes it |
 
+`CSA_CLANG` and `CSA_EXTDEF` are not only for the tests: the extension and the
+transformer use them when no clang is named (`src/findClang.ts`), before looking
+on PATH.
+
 Tests that need something the clang under test can't do are skipped with the
 reason: the exploded graph on a release clang 14 or older, CTU without
 `clang-extdef-mapping`, a cross target without its LLVM backend, no Bear, a
@@ -104,7 +108,7 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `scripts/install-vscode-server.sh` | build a `.vsix` and install it into the VS Code Server or the local VS Code |
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
-| `docs/images/` | the README's screenshots (zlib's `updatewindow`, clang 18) |
+| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`, clang 18) |
 | `docs/` | these documents |
 
 ## Adding a view or a debug checker

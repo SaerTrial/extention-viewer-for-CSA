@@ -8,24 +8,45 @@ builds (Bear, CMake, compiledb, a build wrapper), transform it on the machine
 that builds the project, and open the result in CSA Inspector.
 
 ```sh
-# in the project, after building it under Bear: bear -- make -B
-<this repo>/tools/compile-db/compiler_cmd_transformer.sh \
-    --src gcc --dst ~/llvm/bin/clang \
-    compile_commands.json --out compile_commands.clang.json --check
+# in the project, after recording its build: bear --output raw_compile_commands.json -- make -B
+compiler_cmd_transformer.sh --compiler gcc raw_compile_commands.json --out new_compile_commands.json --check
 ```
 
-It needs Node.js 20+ and a built checkout of this repository (`npm install &&
-npm run compile`).
+`--compiler` names the compiler the build used, and its commands get that
+compiler's rules (`rules/gcc.json` for `gcc`). The script is in this directory:
+put it on your PATH (`export PATH=<this repo>/tools/compile-db:$PATH`) or call
+it by its path. It needs Node.js 20+ and a built checkout of this repository
+(`npm install && npm run compile`).
 
 | Option | |
 | --- | --- |
-| `--dst CLANG` | the clang that will analyze the project (default `clang`). What it rejects depends on its version, so it is asked |
-| `--src NAME` | which commands to transform: a toolchain's (`gcc`, the default: gcc, g++, cc, c++ and cross gccs; or one your `--rules` file names), `any`, or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are |
+| `--compiler NAME` | the compiler the build used: a toolchain with a rules file (`gcc`, the default: gcc, g++, cc, c++ and cross gccs; or one your `--rules` file names), `any` (every command, each with the rules of its own compiler), or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are, and the report counts them |
 | `--out FILE` | where to write (default: standard output; the report goes to standard error) |
+| `--check` | then run `clang -fsyntax-only` on every entry and list what still fails (exit status 1 if anything does) |
+| `--clang PATH` | the clang that will analyze the project, when it is not the one found (see below) |
 | `--map FROM=TO` | replace a path prefix first, for a database made in a container or on another machine (repeatable) |
 | `--rules FILE` | your own rules to delete, replace or add flags (see below), before the checked-in ones (repeatable) |
-| `--check` | then run `clang -fsyntax-only` on every entry and list what still fails (exit status 1 if anything does) |
 | `-j N` | parallel clang runs (default: CPUs) |
+
+`--src` and `--dst` are the old names of `--compiler` and `--clang`, and still
+work.
+
+### Which clang
+
+What clang rejects depends on its version, so the transformer asks the clang
+that will analyze the project. Without `--clang` that is `$CSA_CLANG` if set,
+else the clang the extension would pick on this machine: the most capable one
+on PATH or in the usual install places (see
+[Which clang](../../docs/features.md#which-clang)). The first line of the
+report names it:
+
+```
+clang: /usr/bin/clang (Ubuntu clang version 18.1.3 (1ubuntu1)), found on PATH
+15 entries in, 15 out; 15 transformed for /usr/bin/clang.
+Rules by toolchain: gcc for 15 (gcc)
+Wrote new_compile_commands.json.
+--check: all 15 entries compile with /usr/bin/clang.
+```
 
 ## Rules by toolchain
 
@@ -49,8 +70,8 @@ Rules by toolchain: gcc for 2 (gcc, x86_64-linux-gnu-gcc-13); none (common.json 
 Write the rules in a JSON file and pass it with `--rules`:
 
 ```sh
-compiler_cmd_transformer.sh --src gcc --dst ~/llvm/bin/clang --rules my-rules.json \
-    compile_commands.json --out compile_commands.clang.json
+compiler_cmd_transformer.sh --compiler gcc --rules my-rules.json \
+    raw_compile_commands.json --out new_compile_commands.json
 ```
 
 ```json
@@ -109,7 +130,7 @@ Changed by the rules:
   -Werror (1): turns clang's own warnings into errors and stops the AST
 ```
 
-After the rules, the `--dst` clang is asked about what is left (step 5 below);
+After the rules, clang is asked about what is left (step 5 below);
 whatever it still rejects is left out and listed under "no rule yet". The
 extension itself applies only the checked-in `rules/` at each run, so for your
 own rules, transform first and open the result.
@@ -124,7 +145,7 @@ This one applies only to the commands `rules/gcc.json` is for:
 ```
 
 For a toolchain without a file in `rules/`, also say which compilers it is
-(`*` is any text, `?` one character, `[0-9]` one of them). `--src iar` then
+(`*` is any text, `?` one character, `[0-9]` one of them). `--compiler iar` then
 transforms its commands:
 
 ```json
@@ -160,7 +181,7 @@ transforms its commands:
    has its own builtin headers. The cross compiler has to run where the
    transformer runs.
 
-The entry is written as `[<--dst>, <flags>..., -c, <file>]`, with `directory`,
+The entry is written as `[<clang>, <flags>..., -c, <file>]`, with `directory`,
 `file` and `output` kept.
 
 CSA Inspector applies steps 3 to 5 by itself to a database that wasn't

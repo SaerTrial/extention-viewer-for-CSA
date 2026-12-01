@@ -27,9 +27,9 @@ export interface TransformOptions {
   /** The clang that will analyze the project. */
   clang: string;
   /**
-   * Which entries to transform, by compiler: a toolchain's ("gcc": gcc, g++, cc, c++ and
-   * cross gccs, or one a --rules file names), "any", or a part of the name ("arm-none-eabi").
-   * Others are kept as they are.
+   * The compiler the build used (--compiler): a toolchain's name ("gcc": gcc, g++, cc, c++
+   * and cross gccs, or one a --rules file names), "any", or a part of the compiler's name
+   * ("arm-none-eabi"). Its commands are transformed; others are kept as they are.
    */
   src?: string;
   /** Path prefixes to replace first, for a database made on another machine. */
@@ -43,6 +43,8 @@ export interface TransformReport {
   input: number;
   output: number;
   transformed: number;
+  /** Commands of other compilers than the one asked for, copied as they are: compiler name → entries. */
+  others: Map<string, number>;
   /** Left out, by reason, with an example file each. */
   skipped: Map<string, { count: number; example: string }>;
   /** The toolchain whose rules each transformed entry got ("" for none), with its compilers. */
@@ -61,7 +63,7 @@ const SOURCE_EXT = /\.(c|cc|cp|cpp|cxx|c\+\+|m|mm|cu|i|ii)$/i;
 const ASM_EXT = /\.(s|sx|asm)$/i;
 const CXX_EXT = /\.(cc|cp|cpp|cxx|c\+\+|mm|ii)$/i;
 
-/** Whether `--src` selects this compiler: by a toolchain's compilers, "any", or part of its name. */
+/** Whether `--compiler` selects this compiler: by a toolchain's compilers, "any", or part of its name. */
 export function matchesSrc(compiler: string, src = 'gcc', rules: FlagRules = loadFlagRules()): boolean {
   if (src === 'any') {
     return true;
@@ -177,7 +179,7 @@ async function pool<T>(items: T[], jobs: number, fn: (x: T, i: number) => Promis
 }
 
 export async function transformCompileDb(entries: CompileEntry[], o: TransformOptions): Promise<{ entries: CompileEntry[]; report: TransformReport }> {
-  const report: TransformReport = { input: entries.length, output: 0, transformed: 0, skipped: new Map(), toolchains: new Map(), ruled: new Map(), probed: new Map(), added: new Map(), missingDirs: new Set() };
+  const report: TransformReport = { input: entries.length, output: 0, transformed: 0, others: new Map(), skipped: new Map(), toolchains: new Map(), ruled: new Map(), probed: new Map(), added: new Map(), missingDirs: new Set() };
   const rules = o.rules ?? loadFlagRules();
   const count = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   const skip = (why: string, file: string) => {
@@ -209,6 +211,7 @@ export async function transformCompileDb(entries: CompileEntry[], o: TransformOp
     }
     const { compiler, flags: parsed } = compileEntryCommand({ directory: dir, file, arguments: argv });
     if (!matchesSrc(compiler, o.src, rules)) {
+      count(report.others, compilerName(compiler));
       out[i] = { directory: dir, file, arguments: argv, ...(e.output ? { output: e.output } : {}) };
       return;
     }
@@ -271,7 +274,7 @@ export async function checkCompileDb(entries: CompileEntry[], clang: string, job
   return failed.sort((a, b) => a.file.localeCompare(b.file));
 }
 
-export function formatReport(r: TransformReport, clang: string): string {
+export function formatReport(r: TransformReport, clang: string, src = 'gcc'): string {
   const top = (m: Map<string, number>, n = 12) =>
     [...m]
       .sort((a, b) => b[1] - a[1])
@@ -281,6 +284,14 @@ export function formatReport(r: TransformReport, clang: string): string {
   const lines = [`${r.input} entries in, ${r.output} out; ${r.transformed} transformed for ${clang}.`];
   for (const [why, s] of r.skipped) {
     lines.push(`Left out ${s.count} (${why}), e.g. ${s.example}`);
+  }
+  if (r.others.size) {
+    const names = [...r.others].sort((a, b) => b[1] - a[1]).map(([n]) => n);
+    const n = [...r.others.values()].reduce((a, b) => a + b, 0);
+    lines.push(
+      `Copied as ${n === 1 ? 'it is' : 'they are'}: ${n} command${n === 1 ? '' : 's'} of ${names.slice(0, 4).join(', ')}${names.length > 4 ? ', …' : ''}, not ${src}.` +
+        (r.transformed ? '' : ' --compiler any transforms every command; a toolchain of its own needs a rules file (tools/compile-db/README.md).'),
+    );
   }
   if (r.toolchains.size) {
     const names = (c: Set<string>) => [...c].slice(0, 4).join(', ') + (c.size > 4 ? ', …' : '');

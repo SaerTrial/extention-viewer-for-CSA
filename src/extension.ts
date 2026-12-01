@@ -20,6 +20,7 @@ import { compareOptionValues } from './compare';
 import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps';
 import { CtuIndex, buildCtuIndex, readCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
+import { findClang } from './findClang';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
@@ -80,6 +81,9 @@ let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
+/** The clang in use: the one the settings or $CSA_CLANG name, else the one found on this machine. */
+let clangChoice: { key: string; clang: string; extdef: string } | undefined;
+let clangSettling: { key: string; done: Promise<void> } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
 /** Larger exploded graph dumps are counted, not loaded. */
@@ -116,12 +120,71 @@ function safeLoadOptions(root: string | undefined) {
   }
 }
 
+/** A path setting, with a leading ~ as the home directory; '' when it is not set. */
+function pathSetting(name: string): string {
+  const v = (settings().get<string>(name) ?? '').trim();
+  return v === '~' || v.startsWith('~/') ? path.join(os.homedir(), v.slice(1)) : v;
+}
+
+/**
+ * Settle which clang runs: csaInspector.clangPath when set, else $CSA_CLANG, else
+ * the most capable one found on this machine (findClang.ts). Everything that
+ * runs clang awaits this first; readConfig() then reads the result.
+ */
+async function ensureClang(force = false): Promise<void> {
+  const named = pathSetting('clangPath');
+  const extdef = pathSetting('extdefMappingPath');
+  const key = [named, extdef, process.env.CSA_CLANG ?? '', process.env.CSA_EXTDEF ?? '', process.env.PATH ?? ''].join('|');
+  if (!force && clangChoice?.key === key) {
+    return;
+  }
+  if (!force && clangSettling?.key === key) {
+    return clangSettling.done; // two commands at once: one lookup
+  }
+  const done = settleClang(key, named, extdef);
+  clangSettling = { key, done };
+  try {
+    await done;
+  } finally {
+    if (clangSettling?.done === done) {
+      clangSettling = undefined;
+    }
+  }
+}
+
+async function settleClang(key: string, named: string, extdef: string): Promise<void> {
+  const choice = await findClang({ named: named ? { clang: named, from: 'csaInspector.clangPath' } : undefined, extdef: extdef || undefined });
+  const before = clangChoice?.clang;
+  let report: ToolchainReport;
+  if (choice) {
+    clangChoice = { key, clang: choice.clang, extdef: choice.extdef };
+    report = { ...choice.report, from: choice.from, found: choice.found, passedOver: choice.passedOver };
+  } else {
+    clangChoice = { key, clang: 'clang', extdef: extdef || 'clang-extdef-mapping' };
+    report = await checkToolchain(clangChoice.clang, clangChoice.extdef);
+    if (!report.clangVersion) {
+      report.problems = [{ level: 'error', text: 'No clang on PATH or in the usual install places. Install clang 15 or newer, or set csaInspector.clangPath to the one to use.' }];
+    }
+  }
+  if (before !== undefined && before !== clangChoice.clang) {
+    configHelpCache = undefined;
+    catalogCache = undefined;
+    clearAdaptCache();
+  }
+  toolchainCache = { key: toolchainKey(clangChoice.clang, clangChoice.extdef), report };
+  output.appendLine('[toolchain] ' + toolchainSummary(report));
+}
+
+function extdefPath(): string {
+  return pathSetting('extdefMappingPath') || clangChoice?.extdef || 'clang-extdef-mapping';
+}
+
 function readConfig(file?: string): RunnerConfig {
   const c = settings();
   const root = rootFor(file);
   const fromOptions = safeLoadOptions(root).compileCommands;
   return {
-    clangPath: c.get<string>('clangPath', 'clang'),
+    clangPath: pathSetting('clangPath') || clangChoice?.clang || 'clang',
     extraArgs: c.get<string[]>('extraArgs', []),
     pathCheckers: c.get<string[]>('pathSensitiveCheckers', ['core', 'debug.ExprInspection']),
     compileCommands: c.get<string>('compileCommandsPath') || fromOptions || undefined,
@@ -153,18 +216,26 @@ function mtimeOf(cmd: string): number {
   }
 }
 
+function toolchainKey(clang: string, extdef: string): string {
+  return [clang, extdef, mtimeOf(clang), mtimeOf(extdef)].join('|');
+}
+
 /**
  * Does the clang on this machine (the SSH host under Remote-SSH) meet what the
- * views need? Cached until the settings or the binaries change.
+ * views need? Cached until the settings or the binaries change. `force` also
+ * looks for a clang again when none is named.
  */
 async function getToolchain(file?: string, force = false): Promise<ToolchainReport> {
+  await ensureClang(force); // checks the clang it settles on
   const clang = readConfig(file).clangPath;
-  const extdef = settings().get<string>('extdefMappingPath') || 'clang-extdef-mapping';
-  const key = [clang, extdef, mtimeOf(clang), mtimeOf(extdef)].join('|');
-  if (!force && toolchainCache?.key === key) {
+  const extdef = extdefPath();
+  const key = toolchainKey(clang, extdef);
+  if (toolchainCache?.key === key) {
     return toolchainCache.report;
   }
-  const report = await checkToolchain(clang, extdef);
+  // The binary changed since: check it again, and keep how it was chosen.
+  const { from, found, passedOver } = toolchainCache?.report ?? {};
+  const report = { ...(await checkToolchain(clang, extdef)), from, found, passedOver };
   toolchainCache = { key, report };
   output.appendLine('[toolchain] ' + toolchainSummary(report));
   return report;
@@ -1110,7 +1181,7 @@ async function buildCtu(): Promise<void> {
   }
   const root = rootFor(file) ?? path.dirname(cc);
   const ctuDir = path.resolve(root, settings().get<string>('ctuDir') || '.csa-ctu');
-  const extdef = settings().get<string>('extdefMappingPath') || 'clang-extdef-mapping';
+  const extdef = extdefPath();
   const result = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: 'CSA Inspector: building CTU index', cancellable: true },
     (progress, token) => {
@@ -1426,6 +1497,7 @@ async function gotoFunction(name: string) {
 }
 
 async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
+  await ensureClang();
   switch (msg.type) {
     case 'reveal': {
       const file = String(msg.file ?? '');
@@ -1622,32 +1694,39 @@ export function activate(context: vscode.ExtensionContext) {
     }
   };
 
+  // Every command may run clang: settle which one first.
+  const command = (name: string, run: () => unknown) =>
+    vscode.commands.registerCommand(name, async () => {
+      await ensureClang();
+      return run();
+    });
+
   context.subscriptions.push(
-    vscode.commands.registerCommand('csaInspector.inspectFunction', inspectCmd(false)),
-    vscode.commands.registerCommand('csaInspector.pickFunction', inspectCmd(true)),
-    vscode.commands.registerCommand('csaInspector.openFromCompileDb', openFromCompileDb),
-    vscode.commands.registerCommand('csaInspector.importCompileDb', importCompileDb),
-    vscode.commands.registerCommand('csaInspector.showCallGraph', async () => {
+    command('csaInspector.inspectFunction', inspectCmd(false)),
+    command('csaInspector.pickFunction', inspectCmd(true)),
+    command('csaInspector.openFromCompileDb', openFromCompileDb),
+    command('csaInspector.importCompileDb', importCompileDb),
+    command('csaInspector.showCallGraph', async () => {
       const ed = activeSource();
       if (ed) {
         await inspect(ed.document.uri, undefined, { tab: 'callgraph' });
       }
     }),
-    vscode.commands.registerCommand('csaInspector.buildCtuIndex', buildCtu),
-    vscode.commands.registerCommand('csaInspector.checkToolchain', checkToolchainCmd),
-    vscode.commands.registerCommand('csaInspector.showDebugCheckers', async () => {
+    command('csaInspector.buildCtuIndex', buildCtu),
+    command('csaInspector.checkToolchain', checkToolchainCmd),
+    command('csaInspector.showDebugCheckers', async () => {
       if (!last) {
         await inspectCmd(false)();
       }
       InspectorPanel.current?.showTab('debug');
     }),
-    vscode.commands.registerCommand('csaInspector.editFileOptions', async () => {
+    command('csaInspector.editFileOptions', async () => {
       if (!last) {
         await inspectCmd(false)();
       }
       InspectorPanel.current?.showTab('options');
     }),
-    vscode.commands.registerCommand('csaInspector.refresh', async () => {
+    command('csaInspector.refresh', async () => {
       if (last) {
         await inspect(last.uri, last.fn);
       } else {
@@ -1665,6 +1744,7 @@ export function activate(context: vscode.ExtensionContext) {
       const root = rootFor(last.uri.fsPath);
       const isOptions = root && doc.uri.fsPath === optionsPath(root);
       if (doc.uri.fsPath === last.uri.fsPath || isOptions) {
+        await ensureClang();
         await inspect(last.uri, last.fn);
       }
     }),
