@@ -277,8 +277,9 @@ async function getToolchain(file?: string, force = false): Promise<ToolchainRepo
 
 /**
  * The Toolchain section's clang field: check the clang a path names (the binary
- * or an LLVM folder) and, when it starts, save it in csaInspector.clangPath. An
- * empty path clears the setting, and the clang is looked for again.
+ * or an LLVM folder) and, when it starts, save it in csaInspector.clangPath. The
+ * clang already in use is only checked again. An empty path clears the setting,
+ * and the clang is looked for again.
  */
 async function useClang(input: string) {
   const panel = InspectorPanel.current;
@@ -289,6 +290,12 @@ async function useClang(input: string) {
   let value: string | undefined;
   if (raw) {
     const clang = clangIn(raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw);
+    if (clang === before) {
+      // The clang in use: nothing to save. Check it again (it was rebuilt, clang-tools was installed).
+      const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'CSA Inspector: checking clang' }, () => getToolchain(file, true));
+      panel?.send({ type: 'toolchain', toolchain: panelToolchain(r) });
+      return;
+    }
     let isDir = false;
     try {
       isDir = fs.statSync(clang).isDirectory();
@@ -1934,9 +1941,6 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       }
       break;
     }
-    case 'checkToolchain':
-      await checkToolchainCmd();
-      break;
     case 'setClang':
       await useClang(String(msg.path ?? ''));
       break;

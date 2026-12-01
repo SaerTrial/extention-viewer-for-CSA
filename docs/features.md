@@ -597,8 +597,9 @@ the SSH host in a Remote-SSH window, your *User* settings in a local one. If
 the workspace's or the folder's settings already name a clang, the field
 changes it there.
 
-**CSA Inspector: Check Toolchain** (also at the top of the Options tab, and in a
-header badge when something is missing) checks that clang starts and analyzes,
+**CSA Inspector: Check Toolchain** (*Use & check* in the Toolchain section does
+the same for the clang in the field, and a header badge shows when something is
+missing) checks that clang starts and analyzes,
 dumps the exploded graph, finds its builtin and C library headers, lists the
 `debug.*` checkers, and that `clang-extdef-mapping` runs and matches its version.
 

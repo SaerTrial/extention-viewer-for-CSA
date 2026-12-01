@@ -1785,7 +1785,7 @@
         el('div', { class: 'toolbar clang-pick' },
           el('b', {}, 'clang'), input,
           c.busy ? el('span', { class: 'note' }, 'Checking…') : [
-            btn('Use & check', () => use(input.value), 'primary', 'Check this clang (the binary, or the LLVM folder it is in) and use it from now on'),
+            btn('Use & check', () => use(input.value), 'primary', 'Check this clang (the binary, or the LLVM folder it is in) and use it from now on. The clang already in use is checked again.'),
             btn('Browse…', () => { keepOpen(); S.clang = Object.assign(S.clang || {}, { busy: true }); post({ type: 'browseClang' }); render(); }),
             tc.setting ? btn('Find automatically', () => use(''), '', 'Clear csaInspector.clangPath: take the most capable clang found on this machine') : null,
           ]),
@@ -1801,8 +1801,6 @@
           mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
           mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
         tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
-        el('div', { class: 'toolbar' }, btn('Check again', () => post({ type: 'checkToolchain' })),
-          el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.')),
       ], { open: tc.problems.length > 0, cls: 'toolchain' });
   }
 

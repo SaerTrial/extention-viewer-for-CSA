@@ -355,8 +355,8 @@ Host → webview:
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
-`exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
-`setClang` (a clang or LLVM folder to check and save; empty: find one again), `browseClang`, `reloadWindow`,
+`exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
+`setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty
