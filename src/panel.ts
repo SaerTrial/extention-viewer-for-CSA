@@ -17,6 +17,7 @@ import type {
   TraceLine,
 } from './parsers';
 import type { RunChanges } from './runDiff';
+import type { DataDeps } from './dataDeps';
 import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
@@ -86,7 +87,9 @@ export interface InspectorModel {
   cfg?: { signature: string; blocks: CfgBlock[]; dot: string; dotWithLiveness: string };
   /** vars/exprs: clang's live sets at block exit. facts: IN/use/def/OUT per block and statement. */
   liveness: { vars: LivenessEntry[]; exprs: LivenessEntry[]; facts?: LivenessFacts };
-  trees: { title: string; pairs: [number, number][]; dot: string }[];
+  trees: { title: string; pairs: [number, number][]; dot: string; incomplete?: boolean }[];
+  /** Data dependencies of the function, and `control`: block -> the blocks it is control dependent on. */
+  dataDeps?: DataDeps & { control: Record<number, number[]> };
   callGraph: {
     /** The functions of this code and what they call directly. */
     dot: string;
@@ -219,6 +222,7 @@ export class InspectorPanel {
   window.__graphvizPromise = Graphviz.load();
 </script>
 <script nonce="${nonce}">window.__csaHost = ${JSON.stringify(InspectorPanel.build?.() ?? null)};</script>
+<script nonce="${nonce}" src="${uri('deps.js')}"></script>
 <script nonce="${nonce}" src="${uri('main.js')}"></script>
 </body>
 </html>`;

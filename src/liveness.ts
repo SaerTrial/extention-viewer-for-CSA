@@ -30,6 +30,46 @@ export interface StmtFacts {
   def: string[];
   in: string[];
   out: string[];
+  /**
+   * Every variable the statement writes, for data dependencies. More than
+   * `def`, which follows clang's liveness: also `++x`, a write to one element,
+   * field or pointee, and a call that is handed the variable to write to.
+   */
+  writes?: Write[];
+  /**
+   * The variables whose earlier definitions the statement reads, when not `use`:
+   * `s.f = 1` and `a[i] = 1` read no value of s or a, and a read through
+   * `T &r = x` reads x.
+   */
+  reads?: string[];
+  /** Variable -> the fields read, when the statement reads only fields of it: `p->f + p->g`. */
+  parts?: Record<string, string[]>;
+  /** Variables in `reads` whose pointer is followed here: `*p`, `p[i]`, `p->f`, `f(p)`. */
+  through?: string[];
+  /** Variables in `reads` that are only handed to a call here (`f(&x)`): it may read them or fill them. */
+  handed?: string[];
+  /** Variables the statement makes an alias of (`&x` stored, `p = arr`, `[&x]`): later writes through it go unseen. */
+  addr?: string[];
+  /** The statement's value is an operand of an element in another block (`?:`, `&&`, `||`). */
+  feeds?: { block: number; elem: number }[];
+}
+
+export interface Write {
+  name: string;
+  /**
+   * Unset: the variable as a whole. Otherwise only part of it, or maybe: one
+   * element, a field, what it points to, a call that gets the variable as a
+   * non-const pointer, reference or object, or a lambda that captures it by
+   * reference. A write through a reference bound in the function (`T &r = x`)
+   * is a write to the variable it stands for.
+   */
+  via?: 'element' | 'field' | 'pointee' | 'call' | 'capture';
+  /** The field written: `f` for `s.f`, `p->f`, `a[i].f`, `p->f.g`. Unset: any part. */
+  part?: string;
+  /** Into what the variable points to (`*p = 1`, `p[i] = 1`, `f(p)`): the pointer itself keeps its value. */
+  deref?: boolean;
+  /** Declared without a value. */
+  uninit?: boolean;
 }
 
 export interface BlockFacts {
@@ -59,6 +99,8 @@ interface Decl {
   /** static, extern or thread-local: always live, not tracked. */
   global: boolean;
   hasInit: boolean;
+  /** `const T v`, `const T &r`, `T *const p`: the object itself can't be written. */
+  isConst: boolean;
 }
 
 interface Elem {
@@ -183,15 +225,18 @@ export function parseDecl(text: string): Decl | undefined {
   const global = STORAGE.test(s);
   const fp = /\(\s*([*&^]+)\s*(?:(?:const|volatile|restrict|__restrict)\s+)*([A-Za-z_$][\w$]*)\s*\)/.exec(s);
   if (fp) {
-    return { name: fp[2], isRef: fp[1].startsWith('&'), global, hasInit };
+    return { name: fp[2], isRef: fp[1].startsWith('&'), global, hasInit, isConst: false };
   }
   const flat = dropTemplateArgs(s).replace(/\[[^\]]*\]/g, ' ').replace(/[()]/g, ' ').trimEnd();
   const m = /([A-Za-z_$][\w$]*)$/.exec(flat);
   if (!m || TYPE_WORDS.has(m[1])) {
     return undefined;
   }
-  const before = flat.slice(0, m.index).replace(/(?:\b(?:const|volatile|restrict|__restrict)\b|\s)+$/, '');
-  return { name: m[1], isRef: /&$/.test(before), global, hasInit };
+  const type = flat.slice(0, m.index);
+  const before = type.replace(/(?:\b(?:const|volatile|restrict|__restrict)\b|\s)+$/, '');
+  // const applies to the object when no `*` follows it
+  const isConst = /\bconst\b[^*]*$/.test(type);
+  return { name: m[1], isRef: /&$/.test(before), global, hasInit, isConst };
 }
 
 /** Parameters of the function, from the CFG dump's signature line. */
@@ -509,6 +554,303 @@ export function deriveLiveness(fn: CfgFunction, liveVars: LivenessEntry[] | unde
     return resolve(cur);
   };
 
+  // ---- Writes, for data dependencies (dataDeps.ts) ----
+  const constVars = new Set<string>();
+  for (const p of params) {
+    if (p.isConst) constVars.add(p.name);
+  }
+  // Declarations a constructor element builds: they have a value without an `=`.
+  const constructed = new Set<string>();
+  for (const e of elems.values()) {
+    if (e.decl?.isConst) constVars.add(e.decl.name);
+    for (const k of e.consumers) constructed.add(k);
+  }
+  // The loop variable of a range-for is dumped as `int x;`: its value comes from the iterator.
+  const rangeVars = new Set<string>();
+  for (const b of fn.blocks) {
+    const m = /^for \((.*?) : /s.exec(b.terminator ?? '');
+    const d = m ? parseDecl(m[1]) : undefined;
+    if (d) rangeVars.add(d.name);
+  }
+  interface Origin {
+    name: string;
+    via?: Write['via'];
+    /** A pointer into the variable: its address, its elements, or what it points to. */
+    handle?: boolean;
+    /** The variable's value, loaded: nothing can be written through it. */
+    rvalue?: boolean;
+    /** Seen through a cast to const. */
+    constView?: boolean;
+    /** The variable's own value (a pointer) was loaded on the way. */
+    loaded?: boolean;
+    /** How many pointers were loaded on the way: 2 for `p->next->f`. */
+    loads?: number;
+    /** The element that names the variable. */
+    key?: string;
+    /** The first field taken from the variable: `f` in `p->f.g[i]`. */
+    part?: string;
+  }
+  const INCDEC = /^(?:\+\+|--)\s*\(*\[B(\d+)\.(\d+)\]\)*$|^\(*\[B(\d+)\.(\d+)\]\)*\s*(?:\+\+|--)$/;
+  const selfIn = (key: string) => `\\[B${key.replace('.', '\\.')}\\]`;
+  const derefOf = (key: string) => new RegExp(`^\\(*${selfIn(key)}\\)*(?:\\[|->)|^\\*\\s*\\(*${selfIn(key)}\\)*$`);
+  const POINTER = /\*\s*(?:const|volatile|restrict|__restrict|\s)*$|\(\*\)/;
+  // A typedef that hides a pointer (`z_streamp`): known once a value of that type is dereferenced.
+  const pointerTypes = new Set<string>();
+  for (const e of elems.values()) {
+    const type = /\(\w*CastExpr, LValueToRValue, (.*)\)$/.exec(e.annotation)?.[1];
+    if (!type || POINTER.test(type) || pointerTypes.has(type)) continue;
+    const deref = derefOf(e.key);
+    if ((consumers.get(e.key) ?? []).some((c) => deref.test(elems.get(c)?.body ?? ''))) pointerTypes.add(type);
+  }
+  /** A reference is bound once: `T &r = x.f;` makes r another name for (part of) x. */
+  const refTarget = new Map<string, Origin>();
+  const one = (m: RegExpExecArray) => elems.get(keyOf(Number(m[1]), Number(m[2])));
+  /** The tracked variable an lvalue or pointer expression is rooted at: `a[i]`, `s.f`, `*p`, `p->f`, `&x`. */
+  const origin = (key: string): Origin | undefined => {
+    const o: Origin = { name: '' };
+    let cur = elems.get(key);
+    for (let guard = 0; cur && guard < 40; guard++) {
+      if (cur.varRef) {
+        if (!tracked.has(cur.varRef)) return undefined;
+        const t = refTarget.get(cur.varRef);
+        o.name = t?.name ?? cur.varRef;
+        o.key = cur.key;
+        if (t) {
+          // the step next to the variable names the write: `v[]` for `e.f = 1` with `T &e = v[i]`
+          o.via = t.via ?? o.via;
+          o.part = t.part ?? o.part;
+          o.loaded = o.loaded || t.loaded;
+          o.loads = (o.loads ?? 0) + (t.loads ?? 0);
+          o.constView = o.constView || t.constView;
+        }
+        if (constVars.has(o.name) && !o.handle && !o.loaded) o.constView = true;
+        return o;
+      }
+      if (cur.marker || cur.declStmt) return undefined;
+      const b = cur.body;
+      const cast = /\((\w*CastExpr), (\w+), (.*)\)$/.exec(cur.annotation);
+      let m: RegExpExecArray | null;
+      if (cast && refsIn(b).length === 1) {
+        m = /\[B(\d+)\.(\d+)\]/.exec(b)!;
+        const type = cast[3];
+        const pointer = POINTER.test(type) || pointerTypes.has(type);
+        if (cast[2] === 'LValueToRValue') {
+          o.loaded = true;
+          o.loads = (o.loads ?? 0) + 1;
+          if (pointer) o.handle = true;
+          else o.rvalue = true;
+        } else if (cast[2] === 'ArrayToPointerDecay') {
+          o.handle = true;
+        }
+        // `const T` (an object), or `const T *` (what the pointer points to)
+        if (pointer ? /\bconst\b[^*]*\*[^*]*$/.test(type) : /\bconst\b/.test(type)) o.constView = true;
+      } else if ((m = /^&\s*\(*\[B(\d+)\.(\d+)\]\)*$/.exec(b))) {
+        o.handle = true;
+      } else if ((m = /^\*\s*\(*\[B(\d+)\.(\d+)\]\)*$/.exec(b))) {
+        o.via = 'pointee';
+      } else if ((m = /^\(*\[B(\d+)\.(\d+)\]\)*\[/.exec(b))) {
+        o.via = 'element';
+      } else if ((m = /^\(*\[B(\d+)\.(\d+)\]\)*(\.|->)([A-Za-z_~$][\w$]*)/.exec(b))) {
+        o.via = m[3] === '->' ? 'pointee' : 'field';
+        o.part = m[4];
+      } else if ((m = /^\(+\[B(\d+)\.(\d+)\]\)+$/.exec(b))) {
+        // parentheses
+      } else if ((m = /^\[B(\d+)\.(\d+)\] [+-] \[B\d+\.\d+\]$/.exec(b))) {
+        // p + i: still a pointer into what p points to
+      } else if ((m = INCDEC.exec(b))) {
+        // *p++: the pointer p had
+        o.loaded = true;
+        o.loads = (o.loads ?? 0) + 1;
+        o.handle = true;
+        cur = elems.get(keyOf(Number(m[1] ?? m[3]), Number(m[2] ?? m[4])));
+        continue;
+      } else {
+        return undefined;
+      }
+      cur = one(m);
+    }
+    return undefined;
+  };
+  /** Elements that name a variable only to write into it or to bind a reference: no value is read. */
+  const writeBases = new Set<string>();
+  /** Elements that name a pointer only to write to what it points to: `p` in `*p = 1`, `p->f = 1`. */
+  const derefBases = new Set<string>();
+  /** Elements that write through a reference to part of a variable: which part comes from the binding. */
+  const bindingReads = new Set<string>();
+  // Array loops whose variable is a non-const reference: the body can write the array.
+  const writtenRanges = new Set<string>();
+  for (const b of cfgOrder) {
+    for (const e of byBlock.get(b.id) ?? []) {
+      if (!e.decl?.isRef || !tracked.has(e.decl.name)) continue;
+      const init = elems.get(keyOf(e.block, e.idx - 1));
+      const o = init && !(consumers.get(init.key) ?? []).length ? origin(init.key) : undefined;
+      if (!o || o.rvalue || o.name === e.decl.name) continue;
+      refTarget.set(e.decl.name, { ...o, constView: o.constView || e.decl.isConst });
+      if (init!.varRef) writeBases.add(init!.key);
+      const range = /^__begin(\d*)$/.exec(o.name);
+      if (range && !e.decl.isConst) writtenRanges.add(range[1]);
+    }
+  }
+  const CALL = /^\(*\[B(\d+)\.(\d+)\]\)*\((.*)\)$/s;
+  /** `[&](int a) {…}`: the capture list of a lambda element. */
+  const LAMBDA = /^\[((?!B\d+\.\d+\])[^\]]*)\]\s*(?:\(|\{|<|mutable\b|noexcept\b|constexpr\b|->)/;
+  const byReference = (captures: string, v: string) => {
+    const items = captures.split(',').map((c) => c.trim());
+    if (items.some((c) => c === `&${v}`)) return true;
+    if (items.some((c) => c === v || new RegExp(`^${v.replace(/\$/g, '\\$')}\\s*[={(]`).test(c))) return false;
+    return items.includes('&');
+  };
+  const aliases = new Map<string, string>();
+  /** Elements that name a variable a call gets without its value being loaded: `f(&x)`, `f(arr)`, `x.m()`. */
+  const handedKeys = new Set<string>();
+  const sameWrite = (a: Write, b: Write) => a.name === b.name && a.via === b.via && a.part === b.part && !a.deref === !b.deref;
+  const writesOf = (e: Elem): Write[] => {
+    const out: Write[] = [];
+    const push = (w: Write) => {
+      if (!out.some((x) => sameWrite(x, w))) out.push(w);
+    };
+    const where = (o: Origin) => ({ ...(o.part ? { part: o.part } : {}), ...(o.loaded ? { deref: true } : {}) });
+    /** The left side of an assignment, `++` or `--`. */
+    const target = (key: string, plain: boolean) => {
+      const o = origin(key);
+      if (!o || o.constView) return;
+      if (elems.get(key)?.varRef) {
+        // the variable itself, or what a reference stands for
+        push(o.via ? { name: o.name, via: o.via, ...where(o) } : { name: o.name });
+        if (o.via) bindingReads.add(key);
+        return;
+      }
+      push({ name: o.name, via: o.via ?? 'pointee', ...where(o) });
+      if (!plain || !o.key) return;
+      // `s.f = 1` reads no value of s, `p->f = 1` only the pointer p. Through a
+      // reference, its binding says which object is written.
+      if (!o.loaded) writeBases.add(o.key);
+      if (o.loads === 1) derefBases.add(o.key);
+      if (refTarget.has(elems.get(o.key)!.varRef!)) bindingReads.add(o.key);
+    };
+    /** Something a call gets: the object of a method call, or an argument. */
+    const handed = (key: string) => {
+      const o = origin(key);
+      if (o && !o.loaded && o.key) handedKeys.add(o.key);
+      // By value (loaded) or as const: the callee can't write it.
+      if (o && !o.rvalue && !o.constView) push({ name: o.name, via: 'call', ...where(o) });
+    };
+    if (e.marker) return out;
+    if (e.decl && !e.decl.global && tracked.has(e.decl.name)) {
+      const valued = e.decl.hasInit || e.decl.isRef || constructed.has(e.key) || rangeVars.has(e.decl.name);
+      push({ name: e.decl.name, ...(valued ? {} : { uninit: true }) });
+    }
+    const asg = ASSIGN.exec(e.body);
+    const inc = INCDEC.exec(e.body);
+    const lambda = LAMBDA.exec(e.body);
+    if (asg) {
+      target(keyOf(Number(asg[1]), Number(asg[2])), asg[3] === '=' && !/OperatorCall/.test(e.annotation));
+    } else if (inc) {
+      target(keyOf(Number(inc[1] ?? inc[3]), Number(inc[2] ?? inc[4])), false);
+    } else if (lambda) {
+      // The captured variables are the bare names right before the lambda.
+      for (let k = e.idx - 1; k >= 1; k--) {
+        const c = elems.get(keyOf(e.block, k));
+        if (!c?.varRef || c.annotation || (consumers.get(c.key) ?? []).length) break;
+        const o = origin(c.key);
+        if (o && !o.constView && byReference(lambda[1], c.varRef)) {
+          push({ name: o.name, via: 'capture' });
+          aliases.set(c.key, o.name);
+        }
+      }
+    } else if (!e.declStmt) {
+      // The begin() and end() of a range-for don't change the range.
+      const next = elems.get(keyOf(e.block, e.idx + 1));
+      const call = /^__(?:begin|end)\d*$/.test(next?.decl?.name ?? '') ? null : CALL.exec(e.body);
+      if (call) {
+        // obj.method(…): the callee, behind its function-to-pointer cast, is a member of obj.
+        let callee = one(call);
+        for (let guard = 0; callee && guard < 5 && /^\(*\[B\d+\.\d+\]\)*$/.test(callee.body); guard++) {
+          callee = one(/\[B(\d+)\.(\d+)\]/.exec(callee.body)!);
+        }
+        const member = callee ? /^\(*\[B(\d+)\.(\d+)\]\)*(?:\.|->)[A-Za-z_~$]/.exec(callee.body) : null;
+        if (member) handed(keyOf(Number(member[1]), Number(member[2])));
+        for (const k of refsIn(call[3])) handed(k);
+      }
+    }
+    return out;
+  };
+  const passesOn = (user: Elem) =>
+    /CastExpr, /.test(user.annotation) || /^\(+\[B\d+\.\d+\]\)+$/.test(user.body) || /^\[B\d+\.\d+\] [+-] \[B\d+\.\d+\]$/.test(user.body);
+  /** A pointer into a variable that outlives the expression: stored, returned, compared. */
+  const kept = (key: string, guard = 0): boolean => {
+    const by = (consumers.get(key) ?? []).filter((c) => !c.startsWith('T'));
+    if (!by.length) return true; // the value of a declaration or of the statement
+    return by.some((c) => {
+      const user = elems.get(c)!;
+      const self = selfIn(key);
+      // an argument or the object of a call: the call's own write stands for it
+      if (CALL.test(user.body) && !new RegExp(`^\\(*${self}\\)*\\(`).test(user.body)) return false;
+      // a[i], p->f, *p: used on the spot
+      if (new RegExp(`^\\(*${self}\\)*(?:\\[|->)|^\\*\\s*\\(*${self}\\)*$`).test(user.body)) return false;
+      return passesOn(user) ? guard < 12 && kept(c, guard + 1) : true;
+    });
+  };
+  /** The pointer this element loads is followed: `*p`, `p[i]`, `p->f`, `*p++`, or a call gets it. */
+  const followed = (key: string, guard = 0): boolean =>
+    (consumers.get(key) ?? []).some((c) => {
+      const user = elems.get(c);
+      if (!user) return false;
+      const self = selfIn(key);
+      if (new RegExp(`^\\(*${self}\\)*(?:\\[|->)|^\\*\\s*\\(*${self}\\)*$`).test(user.body)) return true;
+      if (CALL.test(user.body)) return true;
+      // s.ptr->f: the pointer is a field of the variable
+      const field = new RegExp(`^\\(*${self}\\)*\\.[A-Za-z_$]`).test(user.body);
+      return (field || passesOn(user) || INCDEC.test(user.body)) && guard < 12 && followed(c, guard + 1);
+    });
+  /** The field a read of this element selects first: `f` for `p->f`, `(*p).f`, `a[i].f`, `s.f.g`. */
+  const firstField = (key: string, guard = 0): string | undefined => {
+    const by = consumers.get(key) ?? [];
+    const user = by.length === 1 ? elems.get(by[0]) : undefined;
+    if (!user) return undefined;
+    const self = selfIn(key);
+    const f = new RegExp(`^\\(*${self}\\)*(?:\\.|->)([A-Za-z_$][\\w$]*)$`).exec(user.body);
+    if (f) {
+      // a method: the call gets the whole object
+      const called = (consumers.get(user.key) ?? []).some((c) => new RegExp(`^\\(*${selfIn(user.key)}\\)*\\(`).test(elems.get(c)?.body ?? ''));
+      return called ? undefined : f[1];
+    }
+    const step = passesOn(user) || new RegExp(`^\\(*${self}\\)*\\[|^\\*\\s*\\(*${self}\\)*$`).test(user.body);
+    return step && guard < 12 ? firstField(user.key, guard + 1) : undefined;
+  };
+  const writes = new Map<string, Write[]>();
+  for (const e of elems.values()) {
+    const w = writesOf(e);
+    if (w.length) writes.set(e.key, w);
+    // `&x`, or an array's name as a pointer
+    if (/^&\s*\(*\[B\d+\.\d+\]\)*$/.test(e.body) || /CastExpr, ArrayToPointerDecay, /.test(e.annotation)) {
+      const o = origin(e.key);
+      if (!o || o.loaded || !kept(e.key)) continue;
+      writeBases.add(o.key!); // the address, not the value
+      const range = /^__range(\d*)$/.exec(elems.get(o.key!)!.varRef!);
+      if (!o.constView && (!range || writtenRanges.has(range[1]))) aliases.set(e.key, o.name);
+    }
+  }
+  /** The variables whose earlier definitions an element reads. */
+  const readsOf = (e: Elem): { name: string; part?: string; through?: boolean; handed?: boolean }[] => {
+    if (e.dtor) {
+      const v = e.dtor.name ?? declName(e.dtor.key);
+      return v && tracked.has(v) ? [{ name: v }] : [];
+    }
+    if (!e.varRef || !tracked.has(e.varRef)) return [];
+    const t = refTarget.get(e.varRef);
+    const value = !assigned.has(e.key) && !writeBases.has(e.key);
+    const part = t?.part ?? firstField(e.key);
+    const how = {
+      ...(part ? { part } : {}),
+      ...((followed(e.key) && !derefBases.has(e.key)) || t?.loaded ? { through: true } : {}),
+      ...(handedKeys.has(e.key) ? { handed: true } : {}),
+    };
+    if (!t) return value ? [{ name: e.varRef, ...how }] : [];
+    // through a reference: its binding (which object), and the object's value
+    return [...(value || bindingReads.has(e.key) ? [{ name: e.varRef }] : []), ...(value ? [{ name: t.name, ...how }] : [])];
+  };
+
   const facts: BlockFacts[] = [];
   for (const b of cfgOrder.filter((x) => !x.isExit).concat(cfgOrder.filter((x) => x.isExit))) {
     const list = byBlock.get(b.id) ?? [];
@@ -549,6 +891,37 @@ export function deriveLiveness(fn: CfgFunction, liveVars: LivenessEntry[] | unde
       }
       const run = eff.slice(start, k + 1);
       const { use, def } = compose(run);
+      const written: Write[] = [];
+      const addr: string[] = [];
+      const reads: string[] = [];
+      const through: string[] = [];
+      const fields = new Map<string, string[] | null>();
+      const notHanded = new Set<string>();
+      const set = new Set<string>();
+      for (const x of list.slice(start, k + 1)) {
+        for (const r of readsOf(x)) {
+          if (set.has(r.name)) continue;
+          if (!reads.includes(r.name)) reads.push(r.name);
+          if (r.through && !through.includes(r.name)) through.push(r.name);
+          if (!r.handed) notHanded.add(r.name);
+          const f = fields.get(r.name);
+          if (!r.part) fields.set(r.name, null);
+          else if (f === undefined) fields.set(r.name, [r.part]);
+          else if (f && !f.includes(r.part)) f.push(r.part);
+        }
+        for (const w of writes.get(x.key) ?? []) {
+          if (!w.via) set.add(w.name);
+          if (!written.some((y) => sameWrite(y, w))) written.push(w);
+        }
+        const a = aliases.get(x.key);
+        if (a && !addr.includes(a)) addr.push(a);
+      }
+      const handed = reads.filter((v) => !notHanded.has(v));
+      const parts = Object.fromEntries([...fields].filter((f): f is [string, string[]] => f[1] !== null));
+      const sameReads = reads.length === use.length && reads.every((v) => use.includes(v));
+      const feeds = by
+        .filter((c) => !c.startsWith('T') && elems.get(c)!.block !== b.id)
+        .map((c) => ({ block: elems.get(c)!.block, elem: elems.get(c)!.idx }));
       const text =
         kind === 'condition' && refsIn(b.terminator ?? '').includes(e.key)
           ? terminatorText(b.terminator!)
@@ -563,6 +936,13 @@ export function deriveLiveness(fn: CfgFunction, liveVars: LivenessEntry[] | unde
         def: sorted(def),
         in: sorted(liveBefore(start)),
         out: sorted(liveAfter[k]),
+        ...(written.length ? { writes: written } : {}),
+        ...(sameReads ? {} : { reads: sorted(reads) }),
+        ...(Object.keys(parts).length ? { parts } : {}),
+        ...(through.length ? { through: sorted(through) } : {}),
+        ...(handed.length ? { handed: sorted(handed) } : {}),
+        ...(addr.length ? { addr } : {}),
+        ...(feeds.length ? { feeds } : {}),
       });
       start = k + 1;
     }

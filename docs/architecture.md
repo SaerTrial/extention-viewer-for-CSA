@@ -42,7 +42,8 @@ binary.
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
-| `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT |
+| `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT; per statement also what it writes and reads for data dependencies (whole variable, element, field, pointee, call, capture) |
+| `src/dataDeps.ts` | Data dependencies of a function: reaching definitions over the CFG, an edge from each definition to the statements that read it, and the statements that make an alias |
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
 | `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
@@ -57,6 +58,7 @@ binary.
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
 | `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
+| `media/deps.js` | The data dependency graph in the webview: edge labels, the backward slice, the dot of the whole graph or of one slice (node ids `dd-<block>.<element>`). A plain script the tests load too |
 | `media/main.css` | Webview styles, using VS Code theme variables |
 | `media/graphviz.js` | `@hpcc-js/wasm-graphviz`, copied from `node_modules` by `npm run compile` |
 
@@ -421,3 +423,35 @@ flagged (⚠) instead of silently trusted. If clang's dump is missing, OUT comes
 a fixpoint over the derived sets. The rules and the CFG text forms they rely on
 are in the comments at the top of `src/liveness.ts` and in
 [development.md](development.md#liveness-derivation).
+
+
+## Data dependency derivation
+
+Clang has no dump for data dependencies. `liveness.ts` already reads every CFG
+element, so it also records, per statement, what is written and how:
+
+* the whole variable (a declaration, `=`, `op=`, `++`, `--`);
+* part of it, found by walking the left side back to a variable through
+  `[i]`, `.f`, `->f`, `*`, casts, `p + i` and `p++`: one element, one field
+  (kept by name), or what the variable points to (`deref`, when its own value
+  was loaded on the way);
+* maybe, by a call: the object of a member call and every argument that is not
+  loaded by value or seen through a cast to const;
+* maybe, by a lambda that captures it by reference.
+
+A reference declared in the function is bound once, so `T &r = x.f;` makes `r`
+another name for that part of `x`: writes and reads through `r` are writes and
+reads of `x`. A typedef that hides a pointer (`z_streamp`) counts as one once a
+value of that type is dereferenced in the function. Reads are classified the
+same way going forward: which field a read selects first, whether the pointer
+is followed, and whether the variable is only handed to a call.
+
+`dataDeps.ts` runs reaching definitions over the statements (whole writes
+kill, the others add) and emits an edge for each definition that reaches a
+read and can be what it reads: a `deref` definition only reaches a read that
+follows the pointer, a field definition only a read of that field or of the
+whole. `aliased` maps a variable to the first statement that stores a pointer
+to it; writes through that pointer are the known gap. `media/deps.js` draws
+the graph and walks it backward for the slice, adding the conditions of the
+blocks each statement is control dependent on
+(`debug.DumpControlDependencies`).

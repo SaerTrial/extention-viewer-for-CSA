@@ -336,3 +336,14 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 @keyframes busy-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 .graph-wrap > .loading { padding: 8px; }
 .graph-wrap > .loading .busy-track { max-width: 260px; margin-bottom: 6px; }
+
+/* Data dependencies */
+.dep-rows { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 1px 8px; align-items: baseline; }
+.dep-rows.lead { grid-template-columns: auto auto minmax(0, 1fr) auto; }
+.dep-rows > .link { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dep-rows > .dep-var { font-weight: 600; }
+.dep-rows > .note { margin: 0; }
+.side h3.dep-text { white-space: pre-wrap; word-break: break-word; }
+.dep-list h4 { margin: 10px 0 2px; color: var(--muted); }
+.dep-list > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane > input[type=text] + .dep-list { margin-top: 6px; }

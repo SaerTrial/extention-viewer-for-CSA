@@ -58,6 +58,7 @@ import {
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
 import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
+import { controlMap, deriveDataDeps, type DataDeps } from '../src/dataDeps';
 import { cfgBlockFingerprint, egraphNodeFingerprint, loadNotes, newNote, notesPath, resolveNote, saveNotes, type NoteContext } from '../src/notes';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -718,11 +719,231 @@ describe('liveness IN/OUT', () => {
     assert.equal(name('int x __attribute__((aligned(8))) = 5;'), 'x');
     assert.equal(name('std::map<int, std::vector<int>> m = make();'), 'm');
     assert.equal(name('auto [x, y] = p;'), undefined);
-    assert.deepEqual(parseDecl('auto &&__range1 = arr;'), { name: '__range1', isRef: true, global: false, hasInit: true });
+    assert.deepEqual(parseDecl('auto &&__range1 = arr;'), { name: '__range1', isRef: true, global: false, hasInit: true, isConst: false });
+    // const applies to the variable when no `*` follows it
+    assert.deepEqual(['const int k = 1;', 'const char *s;', 'char *const p = b;', 'const Item &it;'].map((d) => parseDecl(d)!.isConst), [true, false, true, true]);
     assert.equal(parseDecl('static int calls = 0;')?.global, true);
     assert.deepEqual(parseParams('int obj(int n, int &out, void (*cb)(int), ...)').map((p) => [p.name, p.isRef]), [['n', false], ['out', true], ['cb', false]]);
     assert.deepEqual(parseParams('template<> int tsum<int>(int a, int b)').map((p) => p.name), ['a', 'b']);
     assert.deepEqual(parseParams('void f(void)'), []);
+  });
+});
+
+describe('data dependencies', () => {
+  // The part of the panel that walks and draws them: a plain script the webview loads.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const D = require(path.join(root, 'media', 'deps.js')) as {
+    label(e: object): string;
+    slice(d: DataDeps, from: string, control?: Record<number, number[]> | null): Map<string, 'start' | 'data' | 'control'>;
+    drawable(d: DataDeps, opts?: object): boolean;
+    dot(d: DataDeps, opts?: object): string;
+    MAX_NODES: number;
+  };
+  /** The svg of a graph; Graphviz writes the `-` of an id as an entity. */
+  const svg = (dot: string) => layout(dot).replace(/&#45;/g, '-');
+  /** Data dependencies and control dependencies of one function, as the panel gets them. */
+  async function deps(file: string, fn: string) {
+    const at = path.join(fixtures, file);
+    const [cfgRun, lvRun, cdRun] = await Promise.all([
+      runner.runDebugChecker(at, 'debug.DumpCFG', fn),
+      runner.runDebugChecker(at, 'debug.DumpLiveVars', fn),
+      runner.runDebugChecker(at, 'debug.DumpControlDependencies', fn),
+    ]);
+    const cfg = parseCfgDump(text(cfgRun));
+    assert.equal(cfg.length, 1, `${file} ${fn}: ${cfgRun.stderr.slice(0, 500)}`);
+    const d = deriveDataDeps(cfg[0], deriveLiveness(cfg[0], parseLivenessDump(text(lvRun))[0]));
+    const control = controlMap(parsePairsDump(text(cdRun)).find((t) => /control dep/i.test(t.title))?.pairs ?? []);
+    const id = (stmt: string) => {
+      const n = d.nodes.filter((x) => x.text === stmt);
+      assert.equal(n.length, 1, `${fn}: one statement "${stmt}" among\n${d.nodes.map((x) => x.text).join('\n')}`);
+      return n[0].id;
+    };
+    const textOf = (node: string) => d.nodes.find((x) => x.id === node)!.text;
+    /** What a statement reads: "x <- definition", with "!" where it may have no value yet. */
+    const reads = (stmt: string) =>
+      d.edges
+        .filter((e) => e.to === id(stmt))
+        .map((e) => `${e.var === undefined ? '(value)' : D.label(e)}${e.uninit ? '!' : ''} <- ${textOf(e.from)}`)
+        .sort();
+    const slice = (stmt: string, withControl = true) => {
+      const s = D.slice(d, id(stmt), withControl ? control : null);
+      return { data: [...s].filter(([, w]) => w === 'data').map(([n]) => textOf(n)), control: [...s].filter(([, w]) => w === 'control').map(([n]) => textOf(n)) };
+    };
+    return { d, control, id, reads, slice, cfg: cfg[0] };
+  }
+
+  it('links each read to the definitions that reach it', async () => {
+    const { d, reads, id } = await deps('deps.c', 'slice_me');
+    assert.deepEqual(reads('return sum + last + unused;'), [
+      'last <- last = pick',
+      // no path through `if (flag)`'s false branch writes it
+      'last! <- int last;',
+      'sum <- int sum = 0;',
+      'sum <- sum += data[i] * 2',
+      'sum <- sum -= data[i]',
+      'unused <- int unused = 7;',
+    ]);
+    // `sum += …` reads the sum of the last turn of the loop, from either branch, and itself.
+    assert.deepEqual(reads('sum -= data[i]'), [
+      'data <- data',
+      'i <- ++i',
+      'i <- int i = 0;',
+      'sum <- int sum = 0;',
+      'sum <- sum += data[i] * 2',
+      'sum <- sum -= data[i]',
+    ]);
+    // One element written: the declaration still reaches, and may be all there is (n <= 0).
+    assert.deepEqual(reads('buf[0]'), ['buf! <- int buf[4];', 'buf[] <- buf[i & 3] = sum']);
+    // `buf[i & 3] = sum` reads no element of buf, `p.x = n` no field of p.
+    assert.deepEqual(reads('buf[i & 3] = sum'), ['i <- ++i', 'i <- int i = 0;', 'sum <- sum += data[i] * 2', 'sum <- sum -= data[i]']);
+    assert.deepEqual(reads('p.x = n'), ['n <- n']);
+    assert.deepEqual(reads('p.x'), ['p <- struct pt p;', 'p.x <- p.x = n']);
+    // The operands of `?:` are evaluated in other blocks.
+    assert.deepEqual(reads('int pick = flag && n > 2 ? buf[0] : p.x;'), [
+      '(value) <- buf[0]',
+      '(value) <- flag && n > 2 ? … : …',
+      '(value) <- flag && …',
+      '(value) <- p.x',
+    ]);
+    // `*q = flag` writes `unused`, which is not followed: the panel names the alias.
+    assert.deepEqual(d.aliased, { unused: id('int *q = &unused;') });
+    assert.deepEqual(reads('*q = flag'), ['flag <- flag', 'q <- int *q = &unused;']);
+    // Parameters are defined at entry.
+    assert.deepEqual(d.nodes.filter((n) => n.kind === 'param').map((n) => n.id), ['P.data', 'P.n', 'P.flag']);
+    assert.deepEqual(d.nodes.filter((n) => n.kind === 'outside'), []);
+  });
+
+  it('slices backward over data and control dependencies', async () => {
+    const { slice, d, control, id } = await deps('deps.c', 'slice_me');
+    const s = slice('return sum + last + unused;');
+    // Conditions that decide whether a statement of the slice runs.
+    assert.deepEqual(s.control.sort(), ['for (…; i < n; …)', 'if (data[i] > 0)', 'if (flag)']);
+    for (const stmt of ['sum += data[i] * 2', 'last = pick', 'int pick = flag && n > 2 ? buf[0] : p.x;', 'buf[i & 3] = sum', 'p.x = n', '++i', 'data', 'n', 'flag']) {
+      assert.ok(s.data.includes(stmt), `in the slice: ${stmt}`);
+    }
+    // Nothing the result reads comes from these (as far as names say: see `aliased`).
+    for (const stmt of ['*q = flag', 'int *q = &unused;']) {
+      assert.ok(![...s.data, ...s.control].includes(stmt), `not in the slice: ${stmt}`);
+    }
+    // Data only: the loop and the branches are out, and with them what only they read.
+    const data = slice('buf[i & 3] = sum', false);
+    assert.deepEqual(data.control, []);
+    assert.deepEqual(data.data.sort(), ['++i', 'data', 'int i = 0;', 'int sum = 0;', 'sum += data[i] * 2', 'sum -= data[i]']);
+    assert.ok(slice('buf[i & 3] = sum').data.includes('n'), 'with control dependencies, the loop bound is in');
+
+    // The whole graph and one slice, drawn by the same Graphviz as the panel.
+    const whole = svg(D.dot(d, { control, title: 'Data dependencies' }));
+    assert.equal((whole.match(/class="node"/g) ?? []).length, d.nodes.length);
+    assert.match(whole, /id="dd-P\.data"/);
+    const only = new Set(D.slice(d, id('p.x = n'), control).keys());
+    const part = svg(D.dot(d, { control, only }));
+    assert.deepEqual((part.match(/id="dd-[^"]+"/g) ?? []).sort(), ['id="dd-P.n"', `id="dd-${id('p.x = n')}"`].sort());
+  });
+
+  it('tells a pointer from what it points to', async () => {
+    const { d, reads, id } = await deps('deps.c', 'copy');
+    const writes = (stmt: string) => d.nodes.find((n) => n.id === id(stmt))!.writes.map((w) => D.label({ var: w.name, ...w })).sort();
+    assert.deepEqual(writes('*d++ = *s++'), ['*d', 'd', 's']);
+    // `d - dst` and `*d = 0` use the pointer: what was written through it is not their input.
+    assert.deepEqual(reads('return moved + (int)(d - dst);'), ['d <- *d++ = *s++', 'd <- char *d = dst;', 'dst <- dst', 'moved <- int moved = 0;', 'moved <- moved++']);
+    assert.deepEqual(reads('*d = 0'), ['d <- *d++ = *s++', 'd <- char *d = dst;']);
+    // `*s++` reads through s.
+    assert.deepEqual(reads('*d++ = *s++'), ['d <- *d++ = *s++', 'd <- char *d = dst;', 's <- *d++ = *s++', 's <- const char *s = src;']);
+  });
+
+  it('takes a call with &x as a possible write, and fields by name', async () => {
+    const { reads } = await deps('deps.c', 'outparam');
+    // parse(text, &v) may fill v: handing it over is not a read without a value.
+    assert.deepEqual(reads('if (!parse(text, &v))'), ['text <- text', 'v <- int v;']);
+    assert.deepEqual(reads('return v + p.x + p.y + w;'), [
+      // p.y is read, only p.x was written
+      'p! <- struct pt p;',
+      'p.x <- p.x = v',
+      'v <- int v;',
+      'v() <- if (!parse(text, &v))',
+      'w! <- int w;',
+    ]);
+  });
+
+  it('follows references, methods, lambda captures and range-for in C++', async () => {
+    const refs = await deps('deps.cpp', 'refs(int, int &)');
+    // `t` and `e` are other names for `total` and `it`.
+    assert.deepEqual(refs.reads('out = total + it.count'), ['it <- Item it{1, 2};', 'it.count <- e.count = n', 'total <- t += n']);
+    assert.deepEqual(refs.reads('t += n'), ['n <- n', 't <- int &t = total;', 'total <- int total = 0;']);
+    assert.deepEqual(refs.reads('e.count = n'), ['e <- Item &e = it;', 'n <- n']);
+    assert.deepEqual(refs.reads('return it.weight;'), ['it <- Item it{1, 2};']);
+    assert.deepEqual(refs.d.aliased, {});
+
+    const ranges = await deps('deps.cpp', 'ranges(int)');
+    // The loop variable has the iterator's value, not none.
+    assert.deepEqual(ranges.reads('sum += x'), ['sum <- int sum = 0;', 'sum <- sum += x', 'x <- int x;']);
+    const y = ranges.d.nodes.find((n) => n.text === 'y = sum')!;
+    assert.deepEqual(y.writes.map((w) => D.label({ var: w.name, ...w })), ['*__begin1']);
+    // `int &y : arr` writes arr through the iterator: not followed, and said so.
+    assert.deepEqual(Object.keys(ranges.d.aliased), ['arr']);
+    assert.ok(!ranges.d.edges.some((e) => e.uninit), JSON.stringify(ranges.d.edges.filter((e) => e.uninit)));
+
+    const objects = await deps('deps.cpp', 'objects(int)');
+    // add() may write b, total() is const; [&calls] may write calls, [=] can't write seen.
+    assert.deepEqual(objects.reads('int seen = b.total();'), ['b <- Bag b;', 'b() <- b.add(n)']);
+    assert.deepEqual(objects.reads('return peek() + calls + b.total();'), [
+      '[&calls] <- auto bump = [&calls](int by) { calls += by; };',
+      'b <- Bag b;',
+      'b() <- b.add(n)',
+      'calls <- int calls = 0;',
+      'peek <- auto peek = [=]() { return seen; };',
+    ]);
+    assert.deepEqual(Object.keys(objects.d.aliased), ['calls']);
+  });
+
+  it('gives every read of a local or parameter a definition, in every fixture function', async () => {
+    const files = fs.readdirSync(fixtures).filter((f) => /\.(c|cpp)$/.test(f));
+    let functions = 0;
+    for (const file of files) {
+      for (const fn of parseAnalyzedFunctions(text(await runner.listFunctions(path.join(fixtures, file))))) {
+        const { d, control, cfg } = await deps(file, fn);
+        const ids = new Set(d.nodes.map((n) => n.id));
+        assert.equal(ids.size, d.nodes.length, `${file} ${fn}: node ids are unique`);
+        for (const e of d.edges) {
+          assert.ok(ids.has(e.from) && ids.has(e.to), `${file} ${fn}: ${JSON.stringify(e)}`);
+        }
+        assert.deepEqual(d.nodes.filter((n) => n.kind === 'outside').map((n) => n.text), [], `${file} ${fn}`);
+        // (`if (0) r = x;` in classify: no path gets there, so nothing reaches it)
+        for (const n of d.nodes.filter((x) => x.block !== undefined && !x.unreachable)) {
+          const defined = new Set(d.edges.filter((e) => e.to === n.id).map((e) => e.var));
+          assert.deepEqual(n.use.filter((v) => !defined.has(v)), [], `${file} ${fn}: ${n.text}`);
+        }
+        if (d.nodes.length) {
+          assert.match(svg(D.dot(d, { control, title: cfg.signature })), /id="dd-/, `${file} ${fn}`);
+        }
+        functions++;
+      }
+    }
+    assert.ok(functions >= 20, `checked ${functions} functions`);
+    const dead = (await deps('cfgshapes.c', 'classify')).d.nodes.filter((n) => n.unreachable);
+    assert.deepEqual(dead.map((n) => n.text), ['r = x']);
+  });
+
+  it('does not draw more than can be read', () => {
+    const n = D.MAX_NODES + 1;
+    const big: DataDeps = {
+      nodes: Array.from({ length: n }, (_, i) => ({ id: `B1.${i + 1}`, block: 1, elem: i + 1, text: `x${i} = x${i - 1}`, use: [`x${i - 1}`], writes: [{ name: `x${i}` }] })),
+      edges: Array.from({ length: n - 1 }, (_, i) => ({ from: `B1.${i + 1}`, to: `B1.${i + 2}`, var: `x${i}` })),
+      aliased: {},
+    };
+    assert.equal(D.drawable(big), false);
+    // One statement's slice is: the three statements before B1.4, and itself.
+    const only = new Set(D.slice(big, 'B1.4').keys());
+    assert.deepEqual([...only].sort(), ['B1.1', 'B1.2', 'B1.3', 'B1.4']);
+    assert.equal(D.drawable(big, { only }), true);
+    assert.equal((D.dot(big, { only }).match(/id="dd-/g) ?? []).length, 4);
+  });
+
+  it('keeps what clang printed of a tree before it crashed', () => {
+    const trees = parsePairsDump(
+      ['Immediate dominance tree (Node#,IDom#):', '(1,2)', '(2,3)', 'PLEASE submit a bug report to https://github.com/llvm/llvm-project/issues/', 'Stack dump:', '0.\tProgram arguments: clang', '1.\t<eof> parser at end of file'].join('\n'),
+    );
+    assert.deepEqual(trees, [{ title: 'Immediate dominance tree (Node#,IDom#):', pairs: [[1, 2], [2, 3]], incomplete: true }]);
   });
 });
 

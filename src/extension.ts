@@ -26,6 +26,7 @@ import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugC
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
 import { blockCoverage, droppedReports, pathEnds, systemHeaderTest } from './pathEnds';
+import { controlMap, deriveDataDeps } from './dataDeps';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
@@ -1086,7 +1087,10 @@ async function inspect(
                 }
               : undefined,
             liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
-            trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
+            trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn), ...(t.incomplete ? { incomplete: true } : {}) })),
+            ...(cfgFn && facts
+              ? { dataDeps: { ...deriveDataDeps(cfgFn, facts), control: controlMap(trees.find((t) => /control dep/i.test(t.title))?.pairs ?? []) } }
+              : {}),
             callGraph: {
               // Without the inside of libraries; `dotAll` has everything, when that is more.
               dot: callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions, cgScope),

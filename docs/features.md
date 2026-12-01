@@ -202,6 +202,52 @@ listed below the table.
 
 `debug.DumpDominators`, `debug.DumpPostDominators` and
 `debug.DumpControlDependencies` as trees. Click a block, then *Show in CFG*.
+If clang crashes while it prints a tree (clang 18 does on the dominators of
+zlib's `inflate`), the tab shows what was printed and says it is incomplete.
+
+#### Data dependencies
+
+Clang dumps control dependencies but not data dependencies, so the fourth view
+derives them from the CFG as reaching definitions, per statement:
+
+```
+IN[B] = ∪ OUT[P] for P ∈ pred(B)        OUT[B] = gen[B] ∪ (IN[B] − kill[B])
+```
+
+The graph has a node per statement, in its block, and an edge from each
+definition of a variable to every statement that reads it. Click a statement
+for what it reads, what reads it, and its **backward slice**: the statements
+its values come from, and with *control dependencies* ticked, the conditions
+that decide whether those run. The rest of the graph is dimmed. *Show in CFG*
+goes to the statement's block.
+
+![Data dependencies of a function: the backward slice of its return statement](images/data-deps.png)
+
+| On an edge | The definition writes |
+|---|---|
+| `x` | the whole variable: a declaration, `x = …`, `x op= …`, `++x`. It replaces the earlier definitions |
+| `x[]`, `x.f`, `p->f`, `*p` | one element, one field, or what the pointer points to. Earlier definitions still reach. Fields are told apart by name (`p->a = 1` does not reach a read of `p->b`), elements are not |
+| `x()` | maybe: a call got `&x`, the array, a pointer or non-const reference to it, or is a non-const method of `x` |
+| `[&x]` | maybe: a lambda captured `x` by reference |
+| dotted, no label | not a variable: an operand evaluated in another block (`?:`, `&&`, `\|\|`) |
+| dashed | a control dependency, from a condition to a block it decides |
+| orange, *no value yet* | the variable was declared without a value, and on some path nothing was written into it (or into the field read) before this read. `f(&x)` counts as a write |
+
+Followed: parameters and local variables, by name. A reference bound in the
+function (`T &r = x;`, the `auto &e` of a range-for) stands for what it is
+bound to. Reading a pointer (`p + 1`, `p = q`) does not depend on writes to what
+it points to; `*p`, `p[i]`, `p->f` and `f(p)` do.
+
+Not followed: writes through another pointer to the same object, globals,
+fields of `this`, and what a callee does beyond "may write". When a statement
+reads a variable that has an alias (`&x` stored, `p = arr`, `[&x]`), the side
+panel names the statement that made it. Statements in a block no path reaches
+(`if (0)`) are dashed and have no definitions. This view is static and per
+function: the values on one path are in the exploded graph.
+
+A function with more than 150 statements or 500 edges (zlib's `inflate` has
+713 statements) is not drawn whole. The tab lists its statements, with a
+filter, and draws the slice of the one you pick.
 
 ### Exploded graph
 

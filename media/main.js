@@ -18,6 +18,8 @@
     cfgLiveness: true,
     lvOpen: {}, // Liveness tab: blocks showing per-statement facts
     treeIdx: 0,
+    depsControl: true, // Data dependencies: draw control dependencies, and follow them in a slice
+    depsFilter: '',
     selected: {}, // per-tab selection
     egFilter: '',
     optScope: 'file',
@@ -857,13 +859,17 @@
 
   // ---------- Dominators ----------
   function tabDominators(m) {
-    if (!m.trees.length) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, 'No dominator output. See the Raw tab.'));
-    S.treeIdx = Math.min(S.treeIdx, m.trees.length - 1);
-    const t = m.trees[S.treeIdx];
+    const deps = m.dataDeps && window.csaDeps ? m.dataDeps : null;
+    const count = m.trees.length + (deps ? 1 : 0);
+    if (!count) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, 'No dominator output. See the Raw tab.'));
+    S.treeIdx = Math.min(S.treeIdx, count - 1);
+    const pick = (i, label) => el('button', { class: i === S.treeIdx ? 'active' : '', onclick: () => { S.treeIdx = i; render(); } }, label);
     const sub = el('div', { class: 'subtabs' },
-      m.trees.map((x, i) => el('button', { class: i === S.treeIdx ? 'active' : '', onclick: () => { S.treeIdx = i; render(); } },
-        /post dom/i.test(x.title) ? 'Post-dominators' : /control/i.test(x.title) ? 'Control dependencies' : 'Dominators')),
+      m.trees.map((x, i) => pick(i, /post dom/i.test(x.title) ? 'Post-dominators' : /control/i.test(x.title) ? 'Control dependencies' : 'Dominators')),
+      deps ? pick(m.trees.length, 'Data dependencies') : null,
     );
+    if (deps && S.treeIdx === m.trees.length) return dataDeps(m, sub);
+    const t = m.trees[S.treeIdx];
     const side = el('div', { class: 'side' });
     const view = graphView(t.dot, {
       layoutKey: 'dominators',
@@ -879,8 +885,140 @@
         );
       },
     });
-    add(side, el('p', { class: 'note' }, t.title), el('p', { class: 'note' }, 'Edges go from the (post-)dominator to the block it immediately (post-)dominates. Control dependency edges are dashed. Click a block for details.'));
+    add(side, el('p', { class: 'note' }, t.title),
+      t.incomplete ? el('p', { class: 'warn' }, 'clang crashed while printing this tree: it is incomplete. See the Raw tab.') : null,
+      el('p', { class: 'note' }, 'Edges go from the (post-)dominator to the block it immediately (post-)dominates. Control dependency edges are dashed. Click a block for details.'));
     return splitView('dominators', el('div', { class: 'col' }, sub, view.wrap), side, true);
+  }
+
+  // Data dependencies: a statement per node, an edge from each definition of a
+  // variable to the statements that read it. A click shows the backward slice.
+  function dataDeps(m, sub) {
+    const D = window.csaDeps;
+    const d = m.dataDeps;
+    const ix = D.index(d);
+    const blocks = {};
+    for (const b of m.cfg ? m.cfg.blocks : []) blocks[b.id] = b.label;
+    const control = S.depsControl ? d.control : null;
+    const chosen = () => (S.selected.deps && ix.byId.has(S.selected.deps) ? S.selected.deps : null);
+    // A function with too many dependencies to draw shows one slice at a time.
+    const whole = D.drawable(d, { control });
+    const slice = chosen() ? D.slice(d, chosen(), control) : null;
+    const sliceOnly = !whole && slice ? new Set(slice.keys()) : null;
+    const drawn = whole || (sliceOnly && D.drawable(d, { control, only: sliceOnly }));
+    const place = (n) => (n.block !== undefined ? 'B' + n.block : n.kind === 'param' ? 'param' : 'outside');
+    const side = el('div', { class: 'side' });
+    let view = null;
+
+    const select = (id, center) => {
+      S.selected.deps = id;
+      if (!whole) return render();
+      mark();
+      showInfo();
+      if (center && view) view.focus(view.node('dd-' + id));
+    };
+    // One line of a list: [what it carries] where, the statement, [a mark].
+    const row = (id, lead, tail) => {
+      const n = ix.byId.get(id);
+      return [
+        lead === undefined ? null : el('span', { class: 'mono dep-var' }, lead),
+        el('span', { class: 'note' }, place(n)),
+        el('span', { class: 'link mono', title: n.text, onclick: () => select(id, true) }, n.text),
+        el('span', {}, tail),
+      ];
+    };
+    const rows = (items, lead) => (items.length ? el('div', { class: 'dep-rows' + (lead ? ' lead' : '') }, items) : el('div', { class: 'note' }, '—'));
+    const mark = () => {
+      if (!view) return;
+      const id = chosen();
+      const inSlice = whole && id ? new Set([...D.slice(d, id, control).keys()].map(D.dotName)) : null;
+      view.nodes().forEach((g) => {
+        g.classList.toggle('selected', g.id === 'dd-' + id);
+        g.classList.toggle('dim', !!inSlice && !inSlice.has(view.nodeTitle(g)));
+      });
+      view.edges().forEach((e) => {
+        const [from, to] = view.edgeEnds(e);
+        e.classList.toggle('dim', !!inSlice && !(inSlice.has(from) && inSlice.has(to)));
+      });
+    };
+    const showInfo = () => {
+      side.innerHTML = '';
+      const id = chosen();
+      if (!id) {
+        add(side,
+          el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
+          el('p', { class: 'note' }, 'Definition → statement that reads it. ',
+            el('span', { class: 'mono' }, 'x[]  x.f  p->f  *p'), ': part of x. ', el('span', { class: 'mono' }, 'x()'), ': a call may write x. ',
+            'Dotted: an operand from another block. Dashed: control dependency. Orange: no value written yet.'),
+          el('p', { class: 'note' }, 'Follows parameters and locals by name; not writes through another pointer, globals or fields of this.'),
+          el('p', { class: 'note' }, 'Click a statement for its backward slice.'));
+        return;
+      }
+      const n = ix.byId.get(id);
+      const into = ix.into.get(id) || [];
+      const out = ix.outOf.get(id) || [];
+      const sl = D.slice(d, id, control);
+      const cautions = n.use.filter((v) => d.aliased[v] && d.aliased[v] !== id);
+      add(side,
+        el('h3', { class: 'mono dep-text' }, n.text),
+        el('div', { class: 'note' }, n.block !== undefined ? blocks[n.block] || 'B' + n.block : n.kind === 'param' ? 'Parameter: its value at entry' : 'Not declared in this function',
+          n.kind === 'condition' ? ' · condition' : n.kind === 'part' ? ' · part of a statement that ends in another block' : ''),
+        n.block !== undefined ? el('div', { class: 'actions' }, btn('Show in CFG', () => { S.selected.cfg = n.block; S.tab = 'cfg'; render(); }, 'primary')) : null,
+        n.unreachable ? el('div', { class: 'eg-why' }, 'No path from the entry gets to this block.') : null,
+        el('h4', {}, `Reads (${into.length})`),
+        rows(into.map((e) => row(e.from, e.var === undefined ? 'value' : D.label(e),
+          e.uninit ? el('span', { class: 'warn', title: 'Declared without a value, and nothing written into it on some path to here' }, 'no value yet') : null)), true),
+        cautions.map((v) => el('div', { class: 'eg-why' }, el('span', { class: 'mono' }, v), ' has an alias: writes through it are not followed.', rows([row(d.aliased[v])]))),
+        el('h4', {}, `Read by (${out.length})`),
+        rows(out.map((e) => row(e.to, e.var === undefined ? 'value' : D.label(e))), true),
+        el('h4', {}, `Backward slice (${sl.size - 1})`),
+        rows(d.nodes.filter((x) => x.id !== id && sl.has(x.id)).map((x) => row(x.id, undefined, sl.get(x.id) === 'control' ? el('span', { class: 'badge', title: 'Decides whether a statement of the slice runs' }, 'control') : null))),
+      );
+    };
+    // Every statement, to pick one from.
+    const statements = () => {
+      const list = el('div', { class: 'dep-list' });
+      const fill = () => {
+        list.innerHTML = '';
+        const f = (S.depsFilter || '').toLowerCase();
+        let last = null;
+        for (const n of d.nodes) {
+          if (f && !n.text.toLowerCase().includes(f)) continue;
+          const at = n.block !== undefined ? blocks[n.block] || 'B' + n.block : n.kind === 'param' ? 'Parameters' : 'From outside the function';
+          if (at !== last) add(list, el('h4', {}, at));
+          last = at;
+          add(list, el('div', {}, el('span', { class: 'link mono', onclick: () => select(n.id) }, n.text)));
+        }
+      };
+      fill();
+      return [el('input', { type: 'text', placeholder: 'Filter statements…', value: S.depsFilter || '', oninput: (e) => { S.depsFilter = e.target.value; fill(); } }), list];
+    };
+
+    add(sub,
+      el('label', { title: 'Draw them, and let a slice follow them' },
+        el('input', { type: 'checkbox', checked: S.depsControl || undefined, onchange: (e) => { S.depsControl = e.target.checked; render(); } }), ' control dependencies'),
+      sliceOnly ? btn('All statements', () => { S.selected.deps = null; render(); }) : null);
+    showInfo();
+    let main;
+    if (drawn) {
+      const dot = D.dot(d, {
+        control, blocks, only: sliceOnly || undefined,
+        title: (sliceOnly ? 'Backward slice of ' + chosen() : 'Data dependencies') + (m.cfg ? ' — ' + m.cfg.signature : ''),
+      });
+      view = graphView(dot, {
+        layoutKey: 'dominators',
+        onClick: (id) => select(id.replace(/^dd-/, '')),
+        onReady: () => { mark(); const g = chosen() && view.node('dd-' + chosen()); if (g && !sliceOnly) view.focus(g); },
+      });
+      main = view.wrap;
+    } else {
+      main = el('div', { class: 'pane' },
+        el('p', { class: 'note' }, slice
+          ? `The slice has ${slice.size} statements: too many to draw. They are listed on the right.`
+          : `${d.nodes.length} statements and ${d.edges.length} dependencies: too many to draw at once. Pick a statement to draw its slice.`),
+        statements());
+    }
+    return splitView('dominators', el('div', { class: 'col' }, sub, main), side, !!drawn);
   }
 
   // ---------- Exploded graph ----------
@@ -2254,6 +2392,7 @@
       if (!msg.model.pending) S.busy = null;
       if (!sameFn) {
         S.selected = {};
+        S.depsFilter = '';
         S.optDraft = null;
         S.debugResults = {};
         S.report = { idx: 0, step: -1 };

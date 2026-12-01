@@ -388,6 +388,8 @@ export function parseLivenessDump(text: string): LivenessEntry[][] {
 export interface TreePairs {
   title: string;
   pairs: [number, number][];
+  /** clang crashed while printing it. */
+  incomplete?: boolean;
 }
 
 /**
@@ -405,10 +407,15 @@ export function parsePairsDump(text: string): TreePairs[] {
         out.push(cur);
       }
       cur.pairs.push([Number(pair[1]), Number(pair[2])]);
-    } else if (/\(Node#/.test(line) || /:\s*$/.test(line)) {
+    } else if (/\(Node#/.test(line)) {
       // e.g. "Immediate dominance tree (Node#,IDom#):"; other chatter is ignored.
       cur = { title: line.trim(), pairs: [] };
       out.push(cur);
+    } else if (/^Stack dump:|PLEASE submit a bug report/.test(line)) {
+      // clang crashed in the middle of a tree
+      if (cur) cur.incomplete = true;
+      cur = undefined;
+      break;
     }
   }
   return out;
