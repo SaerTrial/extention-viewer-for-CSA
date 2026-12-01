@@ -81,7 +81,6 @@ export interface InspectorModel {
   /** The header the inspected function is defined in, when it is not in `file` itself. */
   functionIn?: string;
   functions: string[];
-  canGoBack: boolean;
   initialTab?: string;
   options: OptionsModel;
   cfg?: { signature: string; blocks: CfgBlock[]; dot: string; dotWithLiveness: string };

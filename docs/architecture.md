@@ -34,7 +34,7 @@ binary.
 
 | File | Responsibility |
 | --- | --- |
-| `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, history (← Back), caches |
+| `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, caches |
 | `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
@@ -61,8 +61,7 @@ binary.
 ## One inspection
 
 `inspect(uri, fn)` in `extension.ts` is the core path. It runs for *Inspect
-Function at Cursor*, a drill-down from the call graph, ← Back, a save, and
-↻ Re-run.
+Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
 
 1. **Compile command.** `compileFlagsFor()` looks for `compile_commands.json`
    (`csaInspector.compileCommandsPath`, else the workspace root, `build/`, `out/`,
@@ -351,7 +350,7 @@ Host → webview:
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
-tab), `gotoFunction`, `tuView`, `back`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
+tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`, `checkToolchain`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `setFileOption` (save one value

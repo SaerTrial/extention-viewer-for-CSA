@@ -413,11 +413,7 @@
         onclick: () => { S.tab = 'options'; render(); },
       }, 'clang: ' + toolchainCount(tc)));
     }
-    const back = btn('← Back', () => post({ type: 'back' }), '', 'Go back to the previous function');
-    back.disabled = !m.canGoBack;
     header.append(
-      back,
-      btn('TU call graph', () => post({ type: 'tuView' }), '', 'Show this translation unit without a selected function'),
       btn('Pick function…', () => post({ type: 'pickFunction' })),
       btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json'),
       rerunButton(),

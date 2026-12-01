@@ -458,7 +458,7 @@ async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined
     vscode.window.showErrorMessage(`CSA Inspector: ${why ? why.text : 'the analyzer reported no functions for this file (see the CSA Inspector output).'}`);
     if (why) {
       // Open the panel on the TU, where the reason stays visible with a link to the error.
-      await inspect(uri, undefined, { pushHistory: false, tab: 'callgraph' });
+      await inspect(uri, undefined, { tab: 'callgraph' });
     } else {
       output.show(true);
     }
@@ -597,20 +597,12 @@ function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSu
   return ch;
 }
 
-const history: { uri: vscode.Uri; fn?: string }[] = [];
-
 async function inspect(
   uri: vscode.Uri,
   fn: string | undefined,
-  opts: { pushHistory?: boolean; tab?: string; rerun?: boolean; focusNote?: string } = {},
+  opts: { tab?: string; rerun?: boolean; focusNote?: string } = {},
 ) {
   const file = uri.fsPath;
-  if (opts.pushHistory !== false && last && (last.uri.fsPath !== file || last.fn !== fn)) {
-    history.push(last);
-    if (history.length > 50) {
-      history.shift();
-    }
-  }
   const r = getRunner(file);
   const trim = trimEnabled();
   const pathCheckers = pathCheckersFor(file);
@@ -785,7 +777,6 @@ async function inspect(
           edges: callGraph.edges,
         },
         functions,
-        canGoBack: history.length > 0,
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
         toolchain: tc,
         alerts,
@@ -1054,7 +1045,7 @@ async function setFileOptions(values: Record<string, string>, tab?: string) {
   const root = rootFor(file);
   const current = root ? safeLoadOptions(root).files?.[fileKey(root, file)]?.analyzerConfig ?? {} : {};
   await patchFileOptions(file, { analyzerConfig: { ...current, ...values } });
-  await inspect(last.uri, last.fn, { pushHistory: false, rerun: true, tab });
+  await inspect(last.uri, last.fn, { rerun: true, tab });
 }
 
 /** Run one debug checker on the current function on top of the path-sensitive checkers. */
@@ -1171,7 +1162,7 @@ async function buildCtu(): Promise<void> {
   }
   if (last && InspectorPanel.current) {
     // Re-run the open function with CTU, so the panel shows what the index changed.
-    await inspect(last.uri, last.fn, { pushHistory: false, rerun: true });
+    await inspect(last.uri, last.fn, { rerun: true });
   }
 }
 
@@ -1501,18 +1492,6 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'gotoFunction':
       await gotoFunction(String(msg.name ?? ''));
       break;
-    case 'tuView':
-      if (last) {
-        await inspect(last.uri, undefined, { tab: 'callgraph' });
-      }
-      break;
-    case 'back': {
-      const prev = history.pop();
-      if (prev) {
-        await inspect(prev.uri, prev.fn, { pushHistory: false });
-      }
-      break;
-    }
     case 'openFromCompileDb':
       await openFromCompileDb();
       break;
@@ -1605,7 +1584,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'setTrim':
       trimOverride = !!msg.value;
       if (last) {
-        await inspect(last.uri, last.fn, { pushHistory: false, tab: 'egraph', rerun: true });
+        await inspect(last.uri, last.fn, { tab: 'egraph', rerun: true });
       }
       break;
     case 'setPathCheckers': {
@@ -1615,7 +1594,7 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       }
       const list = ((msg.checkers as string[] | undefined) ?? []).map((c) => c.trim()).filter(Boolean);
       await patchFileOptions(last.uri.fsPath, { checkers: list.length ? list : undefined });
-      await inspect(last.uri, last.fn, { pushHistory: false, tab: typeof msg.tab === 'string' ? msg.tab : undefined, rerun: true });
+      await inspect(last.uri, last.fn, { tab: typeof msg.tab === 'string' ? msg.tab : undefined, rerun: true });
       break;
     }
     case 'copyExprInspectionSnippet':
