@@ -130,6 +130,13 @@ export interface InspectorModel {
   };
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;
+  /**
+   * The path-sensitive run is still going (since this time, ms): the model has no
+   * exploded graph, reports or statistics yet, and a complete one follows.
+   */
+  pending?: { since: number };
+  /** This model completes a pending one of the same run: the panel keeps its tab. */
+  completes?: boolean;
   /** What the clang on this machine can do (see toolchain.ts). */
   toolchain?: ToolchainReport;
   /** Problems shown above every tab: clang can't run, or this file doesn't compile here. */
@@ -228,6 +235,7 @@ export class InspectorPanel {
     });
     panel.onDidDispose(() => {
       InspectorPanel.current = undefined;
+      onMessage({ type: 'closed' }); // nobody is left to show a run in progress to
     });
   }
 

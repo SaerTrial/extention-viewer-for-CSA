@@ -80,11 +80,22 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
    | --- | --- |
    | CFG, live variables, live expressions, dominators, post-dominators, control dependencies | `-analyzer-checker=debug.DumpX -analyze-function=<fn>`, driver flag `--analyzer-no-default-checks` |
    | Call graph | `-analyzer-checker=debug.DumpCallGraph` (whole TU) |
-   | Function list | `-analyzer-display-progress` |
+   | Function list | `-analyzer-display-progress`, driver flag `--analyzer-no-default-checks`: with no checker on, clang names every function it would analyze and explores nothing. The list is the syntax-mode entries, the functions the dumps have a CFG for (not a lambda's call operator) |
    | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot -analyzer-opt-analyze-headers [-trim-egraph] -analyze-function=<fn>` (with `-analyze-function`, analyze-headers only lets the one function be in a header) |
+   | Whole file (TU view, CTU on) | `-analyzer-display-progress` with clang's default checkers: its errors say what CTU could not import |
 
    The toolchain check runs alongside and is cached per clang path and mtime.
-   Without a function (the TU view) only the call graph and the function list run.
+   Without a function (the TU view) only the call graph and the function list
+   run, and with CTU on the whole-file run. All but the exploded graph and the
+   whole-file run take milliseconds.
+
+   One inspection runs at a time (`Inspection` in `extension.ts`). Every clang
+   process gets its `AbortSignal`: `cancel` from the panel, *Cancel* in the
+   notification, closing the panel, closing the window or the next `inspect()`
+   aborts it, which kills clang (`RunResult.aborted`). A run that was replaced
+   posts nothing (`stale()`).
+   `reportStep()` posts each step as `loading`; after `SLOW_RUN_MS` the same
+   steps also go to a cancellable `withProgress` notification.
 4. **Parse and derive.** `parsers.ts` turns each output into data,
    `deriveLiveness()` adds IN/use/def, `checkerActivity()` builds per-checker
    timelines from the exploded graph's tags and `checker_messages`, and
@@ -92,6 +103,12 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
 5. **Model.** `dot.ts` writes dot source, the workspace's notes are placed on
    the new views (`resolveNotes()`), everything goes into one `InspectorModel`
    (`panel.ts`), and `InspectorPanel.setModel()` posts it.
+   The exploded graph run (of a file: the whole-file run) is the slow one, so
+   `build()` runs twice for a function or file that is not on screen yet: once
+   the other runs are in, for a model without the exploded graph, reports and
+   statistics (`pending: { since }`), and again when the run ends
+   (`completes: true`: the webview keeps its tab, selection and zoom).
+   Diagnostics and the comparison with the last run wait for the complete model.
 6. **Render.** The webview keeps the model, renders the active tab, and lays out
    graphs lazily (only when their tab is shown). `dot.ts` sets
    `fontname="Courier"`: the wasm Graphviz has no fonts and sizes boxes from
@@ -320,6 +337,7 @@ dot, more than a JavaScript string holds. A dump over `EGRAPH_MAX_BYTES`
 (128 MB) is only counted, line by line (`countExplodedGraphFile()`, which
 *Compare values* uses too), and the model carries `unloadedBytes` instead of
 nodes; the webview offers *Re-run with max-nodes=N* through `setFileOption`.
+The count reports the bytes read, which `loading` carries as `percent`.
 The dot file is deleted as soon as it is parsed or counted.
 
 ## Files the extension writes
@@ -339,8 +357,9 @@ Host → webview:
 
 | `type` | Payload |
 | --- | --- |
-| `loading` | status text while clang runs |
-| `model` | the whole `InspectorModel` |
+| `loading` | the run in progress: `text` (what is opening), `step`, `since` (ms) and, while a large dump is read, `percent` |
+| `cancelled` | the run was cancelled or failed: nothing more follows |
+| `model` | the whole `InspectorModel`; with `pending`, the slow run (exploded graph, or the whole file with CTU) is still going and a model with `completes` follows |
 | `options` | a fresh `OptionsModel` after a save |
 | `setupImported` | an imported option setup, fitted to this clang and project, for the Options form (scope, set, what was left out or kept) |
 | `tab` | switch to a tab |
@@ -353,7 +372,7 @@ Host → webview:
 | `focus` | select a node on a tab (opening a note) |
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
-location), `refresh`, `pickFunction`, `drill` (open a function, optionally on a
+location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
 tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,

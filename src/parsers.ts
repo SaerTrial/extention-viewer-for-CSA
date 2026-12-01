@@ -507,16 +507,35 @@ export function unlocatedErrors(text: string): { message: string; count: number 
   return [...seen].map(([message, count]) => ({ message, count }));
 }
 
-/** Parse `-analyzer-display-progress` lines into the analyzable function names. */
-export function parseAnalyzedFunctions(text: string): string[] {
-  const names = new Set<string>();
+/**
+ * The functions `-analyzer-display-progress` names, with the file of each body:
+ * `ANALYZE (Syntax): file function : 0.1 ms` (with ipa=none, `ANALYZE: file …`;
+ * older clangs print no time).
+ *
+ * An entry in path mode alone is left out: a lambda's call operator or an
+ * implicit member, which the AST visitor never gets to, so no dump has its CFG.
+ * Without a path-sensitive checker clang 18 prints those entries on one line,
+ * without their time, and the rule of its timer table right behind the last.
+ */
+function analyzedEntries(text: string): { file: string; name: string }[] {
+  const entries: { file: string; name: string }[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const m = /^ANALYZE \([^)]*\): (.+?) (.+) : [\d.]+ ms$/.exec(line.trim());
-    if (m) {
-      names.add(m[2]);
+    if (!line.includes('ANALYZE')) {
+      continue;
+    }
+    for (const part of line.trim().split(/(?=ANALYZE(?: \(|: ))/)) {
+      const m = /^ANALYZE(?: \(([^)]*)\))?: (.+?) (.+?)(?: : [\d.]+ ms)?$/.exec(part.replace(/===-+=*$/, '').trimEnd());
+      if (m && !/^Path\b/.test(m[1] ?? '')) {
+        entries.push({ file: m[2], name: m[3] });
+      }
     }
   }
-  return [...names];
+  return entries;
+}
+
+/** Parse `-analyzer-display-progress` lines into the analyzable function names. */
+export function parseAnalyzedFunctions(text: string): string[] {
+  return [...new Set(analyzedEntries(text).map((e) => e.name))];
 }
 
 /**
@@ -526,10 +545,9 @@ export function parseAnalyzedFunctions(text: string): string[] {
  */
 export function analyzedFunctionFiles(text: string): Record<string, string> {
   const files: Record<string, string> = {};
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^ANALYZE \([^)]*\): (.+?) (.+) : [\d.]+ ms$/.exec(line.trim());
-    if (m && !(m[2] in files)) {
-      files[m[2]] = m[1];
+  for (const e of analyzedEntries(text)) {
+    if (!(e.name in files)) {
+      files[e.name] = e.file;
     }
   }
   return files;
@@ -593,13 +611,33 @@ function countEGraphLine(line: string, counts: { nodes: number; sinks: number; c
 /**
  * countExplodedGraph() on a dot file, read line by line: with the default node
  * budget clang can write more than a gigabyte, more than one string can hold.
+ *
+ * `watch.progress` gets the bytes read so far, a few times a second (every
+ * `watch.everyMs`), and `watch.signal` stops the reading (the counts are then of
+ * the part read).
  */
-export async function countExplodedGraphFile(file: string): Promise<{ nodes: number; sinks: number; calls: number }> {
+export async function countExplodedGraphFile(
+  file: string,
+  watch: { progress?: (read: number, total: number) => void; signal?: AbortSignal; everyMs?: number } = {},
+): Promise<{ nodes: number; sinks: number; calls: number }> {
   const counts = { nodes: 0, sinks: 0, calls: 0 };
-  const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  const total = watch.progress ? fs.statSync(file).size : 0;
+  const input = fs.createReadStream(file, { encoding: 'utf8' });
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  const every = watch.everyMs ?? 250;
+  let told = Date.now();
+  let n = 0;
   for await (const line of lines) {
     countEGraphLine(line, counts);
+    if (++n % 256 === 0 && Date.now() - told >= every) {
+      told = Date.now();
+      if (watch.signal?.aborted) {
+        break;
+      }
+      watch.progress?.(input.bytesRead, total);
+    }
   }
+  input.destroy();
   return counts;
 }
 

@@ -36,6 +36,7 @@
     debugRunning: null,
     traceFilter: '',
     configDump: null,
+    busy: null, // a run in progress: { text, step, since, percent?, optimistic? }
     checkerDraft: null,
     checkerSearch: '',
     checkerOpen: false, // the list of checkers under the field
@@ -89,7 +90,16 @@
     }
     return parent;
   }
-  const post = (m) => vscode.postMessage(m);
+  const post = (m) => {
+    // Opening a function or re-running starts clang: say so at once, before the extension answers.
+    if ((m.type === 'drill' || m.type === 'refresh') && !S.busy) {
+      S.busy = { text: m.type === 'drill' ? m.name : (S.model && (S.model.functionName || S.model.fileName)) || '', step: 'starting clang', since: Date.now(), optimistic: true };
+      paintBusy();
+      // No run followed (an overload picker was dismissed): take the bar away again.
+      setTimeout(() => { if (S.busy && S.busy.optimistic) { S.busy = null; paintBusy(); } }, 4000);
+    }
+    vscode.postMessage(m);
+  };
   const btn = (label, onclick, cls, title) => el('button', { class: cls, onclick, title }, label);
   const link = (label, onclick) => el('span', { class: 'link', onclick }, label);
   function reveal(loc) {
@@ -111,6 +121,27 @@
     return gvPromise;
   }
 
+  // Layouts of the last graphs shown: coming back to a tab, or drawing a graph
+  // again with new facts, does not lay it out again.
+  const layouts = new Map();
+  function layoutOf(gv, dot) {
+    let svg = layouts.get(dot);
+    if (svg === undefined) {
+      svg = gv.dot(dot);
+    } else {
+      layouts.delete(dot); // most recent last
+    }
+    layouts.set(dot, svg);
+    let size = 0;
+    for (const v of layouts.values()) size += v.length;
+    while (layouts.size > 8 || (size > 40e6 && layouts.size > 1)) {
+      const oldest = layouts.keys().next().value;
+      size -= layouts.get(oldest).length;
+      layouts.delete(oldest);
+    }
+    return svg;
+  }
+
   // ---------- generic interactive graph ----------
   /**
    * Render dot into a pannable/zoomable view.
@@ -118,8 +149,10 @@
    */
   function graphView(dot, opts) {
     opts = opts || {};
-    const wrap = el('div', { class: 'graph-wrap' }, el('div', { class: 'loading note' }, 'Laying out graph…'));
-    const view = { wrap, svg: null, scale: 1, x: 10, y: 10 };
+    const wrap = el('div', { class: 'graph-wrap' },
+      el('div', { class: 'loading note' }, el('div', { class: 'busy-track' }, el('div', { class: 'busy-fill' })), 'Laying out the graph…'));
+    const view = { wrap, dot, svg: null, scale: 1, x: 10, y: 10 };
+    S.liveView = view;
     const apply = () => {
       if (view.svg) view.svg.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.scale})`;
     };
@@ -134,7 +167,7 @@
       apply();
     };
     view.focus = (g) => {
-      if (!g || !view.svg) return;
+      if (!g || !view.svg || view.keepPlace) return;
       // Graphviz wraps everything in a translated <g>; use screen coords instead.
       const w = wrap.clientWidth, h = wrap.clientHeight;
       const r = g.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
@@ -157,8 +190,10 @@
     };
 
     graphviz()
+      // Layout holds the page for as long as it takes: let "Laying out the graph…" show first.
+      .then((gv) => (layouts.has(dot) ? gv : new Promise((resolve) => requestAnimationFrame(() => setTimeout(() => resolve(gv), 0)))))
       .then((gv) => {
-        const svgText = gv.dot(dot);
+        const svgText = layoutOf(gv, dot);
         wrap.innerHTML = '';
         const holder = document.createElement('div');
         holder.innerHTML = svgText;
@@ -186,8 +221,18 @@
         }
         wrap.append(tools);
         requestAnimationFrame(() => {
-          view.fit();
+          const keep = S.restoreView && S.restoreView.dot === dot ? S.restoreView : null;
+          S.restoreView = null;
+          if (keep) {
+            // The same graph drawn again with new facts: where the user left it, not re-centered.
+            view.scale = keep.scale; view.x = keep.x; view.y = keep.y;
+            apply();
+            view.keepPlace = true;
+          } else {
+            view.fit();
+          }
           if (opts.onReady) opts.onReady(view);
+          view.keepPlace = false;
         });
         view.svg.addEventListener('click', (ev) => {
           const g = ev.target.closest('g.node');
@@ -361,6 +406,53 @@
   }
 
   // ---------- layout ----------
+  // ---------- progress of a run ----------
+  // One bar above everything while clang runs for the panel: what is running,
+  // for how long, and Cancel. Its texts change in place, so the animation keeps going.
+  const busySeconds = (b) => { const t = Math.floor((Date.now() - b.since) / 1000); return t >= 1 ? `${t} s` : ''; };
+  function busyBar() {
+    const b = S.busy;
+    if (!b) return null;
+    const fixed = typeof b.percent === 'number';
+    return el('div', { class: 'busy' },
+      el('div', { class: 'busy-track' + (fixed ? ' fixed' : '') }, el('div', { class: 'busy-fill', style: fixed ? `width:${b.percent}%` : undefined })),
+      el('div', { class: 'busy-text' },
+        el('b', { class: 'busy-what' }, b.text), el('span', { class: 'busy-step' }, b.step + (fixed ? ` ${b.percent}%` : '')),
+        el('span', { class: 'busy-time note' }, busySeconds(b)),
+        btn('Cancel', () => post({ type: 'cancel' }), 'busy-cancel', 'Stop clang. What is already shown stays.')));
+  }
+  function paintBusy() {
+    const old = app.querySelector(':scope > .busy');
+    const b = S.busy;
+    if (!b) { if (old) old.remove(); return; }
+    if (!old) { app.prepend(busyBar()); return; }
+    const fixed = typeof b.percent === 'number';
+    old.querySelector('.busy-what').textContent = b.text;
+    old.querySelector('.busy-step').textContent = b.step + (fixed ? ` ${b.percent}%` : '');
+    old.querySelector('.busy-time').textContent = busySeconds(b);
+    old.querySelector('.busy-track').classList.toggle('fixed', fixed);
+    old.querySelector('.busy-fill').style.width = fixed ? b.percent + '%' : '';
+  }
+  setInterval(() => {
+    if (!S.busy) return;
+    const t = app.querySelector(':scope > .busy .busy-time');
+    if (t) t.textContent = busySeconds(S.busy);
+    // The tabs that wait for the exploded graph count the seconds too.
+    const since = app.querySelector('.pending-since');
+    if (since && S.model && S.model.pending) since.textContent = busySeconds(S.model.pending);
+  }, 1000);
+
+  /** The exploded graph, the reports and the checker timelines come from the path-sensitive run. */
+  const NEEDS_PATHS = ['egraph', 'reports', 'checkers'];
+  function pendingPane(m) {
+    const p = m.pending;
+    return el('div', { class: 'pane' }, p.cancelled
+      ? [el('p', {}, 'The exploded-graph run was cancelled, so this tab is empty. The CFG, Liveness and Dominators tabs are complete.'),
+        el('div', { class: 'toolbar' }, rerunButton())]
+      : [el('p', {}, 'clang is still exploring paths ', el('span', { class: 'pending-since note' }, busySeconds(p)), '. This tab fills in when it is done. The CFG, Liveness and Dominators tabs are ready.'),
+        el('div', { class: 'toolbar' }, btn('Cancel', () => post({ type: 'cancel' }), '', 'Stop clang. The tabs that are ready stay.'))]);
+  }
+
   function tabsNav(m) {
     const counts = {
       reports: (m.reports || []).length,
@@ -373,7 +465,8 @@
     return el('nav', { class: 'tabs' },
       TABS.map(([id, label]) =>
         el('button', { class: S.tab === id ? 'active' : '', onclick: () => { S.tab = id; render(); } },
-          label, counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
+          label, m.pending && !m.pending.cancelled && m.functionName && NEEDS_PATHS.includes(id) ? el('span', { class: 'count running', title: 'clang is still exploring paths' }, '…')
+            : counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
           id === 'options' ? el('span', { id: 'tab-options-dot', class: 'dot', title: 'Unsaved changes', style: optionsDirty() ? '' : 'display:none' }, '●') : null),
       ),
     );
@@ -387,7 +480,7 @@
     app.innerHTML = '';
     S.notesRefresh = null;
     if (!m) {
-      app.append(el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File".'));
+      add(app, busyBar(), S.busy ? null : el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File".'));
       return;
     }
     const header = el('header', {},
@@ -407,6 +500,14 @@
           (missed.length ? ' Click for the blocks no path entered, in the CFG.' : ''),
         onclick: () => { S.tab = 'cfg'; if (missed.length) S.selected.cfg = missed[0]; render(); },
       }, `${st.totalBlocks} blocks · ${st.unreachableBlocks} not reached · ${st.budgetHit ? why.join(', ') : 'within budget'}`));
+    }
+    if (m.pending && m.functionName) {
+      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'The exploded graph, the reports and debug.Stats come from the path-sensitive run' },
+        m.pending.cancelled ? 'exploded graph: cancelled' : 'exploded graph: running…'));
+    } else if (m.pending) {
+      // A file with CTU on: clang analyzes all of it, to say what the importer could not bring in.
+      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'With CTU on, clang analyzes the whole file to say what it could not import from other files' },
+        m.pending.cancelled ? 'CTU imports: not checked' : 'CTU imports: checking…'));
     }
     const dropped = droppedReports(m);
     if (dropped.length) {
@@ -438,6 +539,8 @@
         el('p', { class: 'note' }, 'No function selected. Double-click a function in the call graph, or pick one:'),
         functionList(m),
       ));
+    } else if (m.pending && NEEDS_PATHS.includes(S.tab)) {
+      main.append(pendingPane(m));
     } else {
       const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, notes: tabNotes, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
       main.append(fn(m));
@@ -452,7 +555,7 @@
     const stale = STALE_HOST ? el('div', { class: 'alert warning' },
       el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
       link('Reload window', () => post({ type: 'reloadWindow' })), ' (or run "Developer: Reload Window")') : null;
-    add(app, stale, header, ...alerts, changesView(m), nav, main);
+    add(app, busyBar(), stale, header, ...alerts, changesView(m), nav, main);
     if (optionsTop) {
       const pane = app.querySelector('.pane.options');
       if (pane) pane.scrollTop = optionsTop;
@@ -2142,11 +2245,23 @@
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
     if (msg.type === 'loading') {
-      app.querySelectorAll('.loading-banner').forEach((x) => x.remove());
-      app.prepend(el('div', { class: 'loading-banner note', style: 'padding:4px 8px' }, msg.text));
+      S.busy = { text: msg.text, step: msg.step || '', since: msg.since || Date.now(), percent: msg.percent };
+      paintBusy();
+    } else if (msg.type === 'cancelled') {
+      // clang was stopped: what is on screen stays, and the tabs still waiting say so.
+      S.busy = null;
+      if (S.model && S.model.pending && !S.model.pending.cancelled) {
+        S.model.pending.cancelled = true;
+        render();
+      } else {
+        paintBusy();
+      }
     } else if (msg.type === 'model') {
       const prev = S.model;
       const sameFn = prev && prev.file === msg.model.file && prev.functionName === msg.model.functionName;
+      // The second model of one run: the exploded graph arrived for the views already on screen.
+      const completes = !!(msg.model.completes && sameFn && prev.pending);
+      if (!msg.model.pending) S.busy = null;
       if (!sameFn) {
         S.selected = {};
         S.optDraft = null;
@@ -2159,13 +2274,24 @@
       if (!prev || prev.file !== msg.model.file) S.configDump = null;
       S.checkerDraft = null;
       S.model = msg.model;
-      if (msg.model.initialTab) S.tab = msg.model.initialTab;
-      if (msg.model.focus) applyNoteFocus(msg.model.focus.tab, msg.model.focus.key);
+      // A completing model leaves the tab alone: the user may have moved on to another one.
+      if (msg.model.initialTab && !completes) S.tab = msg.model.initialTab;
+      if (msg.model.focus && !completes) applyNoteFocus(msg.model.focus.tab, msg.model.focus.key);
       if (!S.layoutLoaded) {
         S.layout = Object.assign({}, msg.model.layout || {}, S.layout);
         S.layoutLoaded = true;
       }
-      render();
+      if (completes) {
+        // Redraw with the new facts (blocks not reached, counts), but keep the place: zoom, pan and scroll.
+        const v = S.liveView;
+        S.restoreView = v && v.svg && v.wrap.isConnected ? { dot: v.dot, scale: v.scale, x: v.x, y: v.y } : null;
+        const scrolled = [...app.querySelectorAll('main .pane, main .side, main .eg-list')].map((e) => e.scrollTop);
+        render();
+        const now = [...app.querySelectorAll('main .pane, main .side, main .eg-list')];
+        if (now.length === scrolled.length) now.forEach((e, i) => { e.scrollTop = scrolled[i]; });
+      } else {
+        render();
+      }
     } else if (msg.type === 'options') {
       if (S.model) {
         S.model.options = msg.options;

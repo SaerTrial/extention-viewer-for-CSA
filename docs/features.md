@@ -102,6 +102,27 @@ node list, to resize them; double-click the bar to hide or show the panel. ⤢ i
 the graph's toolbar shows the graph alone. Sizes are kept per tab, across
 windows.
 
+### While clang runs
+
+All clang runs of a function start at once. The CFG, Liveness and Dominators
+tabs show as soon as their dumps are in. The exploded graph, the reports and the
+checker timelines follow when the path-sensitive run ends; their tabs read *…*
+until then, and zoom and selection stay as they are when the rest arrives. A
+re-run of the function on screen keeps its views until the new ones are
+complete.
+
+A file's call graph shows at once too. With CTU on, clang then analyzes the
+whole file to say what it could not import; the header reads *CTU imports:
+checking…* meanwhile.
+
+A bar above the header names the step that is running and how long it has
+taken, with *Cancel*. A run of more than 1.5 s also shows as a notification at
+the bottom right, with the same step and *Cancel*. Reading a very large
+exploded graph shows how far it is. Cancel stops clang, and so does opening
+another function or closing the panel.
+
+![The CFG is up while the exploded graph is still running](images/progress.png)
+
 ### Call graph
 
 `debug.DumpCallGraph` for the whole TU. Click a function to list its callers and

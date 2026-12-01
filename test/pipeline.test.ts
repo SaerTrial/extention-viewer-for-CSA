@@ -195,9 +195,45 @@ describe('C++ headers and libraries', () => {
     assert.match(files['virtual_known()'] ?? '', /cxx\.cpp$/);
     assert.ok(parseAnalyzedFunctions(out).includes('geo::Square::per_side(int)'));
     assert.deepEqual(
-      analyzedFunctionFiles('ANALYZE (Syntax): include/cxx.h geo::Shape::sides() : 0.0 ms\nANALYZE (Path,  Inline_Regular): cxx.cpp f(int) : 0.2 ms\nnoise\n'),
-      { 'geo::Shape::sides()': 'include/cxx.h', 'f(int)': 'cxx.cpp' },
+      // path mode alone: a lambda or an implicit member, which no dump has a CFG for
+      analyzedFunctionFiles('ANALYZE (Syntax): include/cxx.h geo::Shape::sides() : 0.0 ms\nANALYZE (Path,  Inline_Regular): cxx.cpp f(int)::(anonymous class)::operator()() : 0.2 ms\nnoise\n'),
+      { 'geo::Shape::sides()': 'include/cxx.h' },
     );
+  });
+
+  it('lists the functions without analyzing them', async () => {
+    // The list is asked for with every view: it must not wait for the analysis of the whole file.
+    const leak = path.join(fixtures, 'leak.c');
+    const lean = await runner.listFunctions(leak);
+    const full = await runner.analyzeFile(leak);
+    assert.ok(lean.args.includes('--analyzer-no-default-checks') && !lean.args.some((a) => a.startsWith('-analyzer-checker=')), lean.args.join(' '));
+    assert.match(text(full), /warning: .*leak/i);
+    assert.doesNotMatch(text(lean), /warning:/);
+    for (const f of [leak, path.join(fixtures, 'sample.c'), cxx(), path.join(fixtures, 'shapes.cpp')]) {
+      const quick = text(await runner.listFunctions(f));
+      const analyzed = text(await runner.analyzeFile(f));
+      assert.ok(parseAnalyzedFunctions(quick).length > 0, path.basename(f));
+      assert.deepEqual(parseAnalyzedFunctions(quick), parseAnalyzedFunctions(analyzed), path.basename(f));
+      assert.deepEqual(analyzedFunctionFiles(quick), analyzedFunctionFiles(analyzed), path.basename(f));
+    }
+    // Every listed function has a CFG to show: a lambda's call operator is not listed.
+    const names = parseAnalyzedFunctions(text(await runner.listFunctions(cxx())));
+    assert.ok(names.includes('lambda_capture(int)') && !names.some((n) => /operator\(\)/.test(n)), names.join(', '));
+    // Without a checker, clang 18 prints the path-mode entries on one line, without their time.
+    const rule = '===' + '-'.repeat(73) + '===';
+    const out =
+      'ANALYZE (Syntax): inc/r.h app::Reg::add(int) : 0.0 ms\n' +
+      'ANALYZE (Syntax): a.cpp main(int, char **) : 0.0 ms\n' +
+      'ANALYZE (Path,  Inline_Regular): a.cpp main(int, char **)ANALYZE (Path,  Inline_Regular): inc/r.h app::Reg::Reg()' +
+      `ANALYZE (Path,  Inline_Regular): a.cpp main(int, char **)::(anonymous class)::operator()(int, int)${rule}\n` +
+      '                                Analyzer timers\n';
+    assert.deepEqual(parseAnalyzedFunctions(out), ['app::Reg::add(int)', 'main(int, char **)']);
+    assert.deepEqual(analyzedFunctionFiles(out), { 'app::Reg::add(int)': 'inc/r.h', 'main(int, char **)': 'a.cpp' });
+    // Older clangs print no time, and ipa=none prints no mode.
+    assert.deepEqual(parseAnalyzedFunctions('ANALYZE (Syntax): a.c f\nANALYZE (Path,  Inline_Regular): a.c f\n'), ['f']);
+    assert.deepEqual(parseAnalyzedFunctions('ANALYZE: sample.c helper : 0.0 ms\n : 0.2 ms\nANALYZE: sample.c compute : 0.1 ms\n'), ['helper', 'compute']);
+    const noIpa = await runner.listFunctions(path.join(fixtures, 'sample.c'), { checkers: undefined, analyzerConfig: { ipa: 'none' }, cc1Args: [], extraArgs: [] });
+    assert.deepEqual(parseAnalyzedFunctions(text(noIpa)).sort(), ['compute', 'deref', 'helper']);
   });
 
   it('draws the exploded graph of a function defined in a header', async (t) => {
@@ -733,6 +769,69 @@ describe('compare values of an option', () => {
     assert.deepEqual(countExplodedGraph(dot), want);
     // the same, streamed from the file (for dumps larger than a string can hold)
     assert.deepEqual(await countExplodedGraphFile(r.dotPath), want);
+
+    // A long read says how far it is, and stops when the run is cancelled.
+    const big = path.join(work, 'big.dot');
+    const copies = Math.ceil(4000 / dot.split('\n').length);
+    fs.writeFileSync(big, Array(copies).fill(dot.endsWith('\n') ? dot : dot + '\n').join(''));
+    const size = fs.statSync(big).size;
+    const seen: number[] = [];
+    const all = await countExplodedGraphFile(big, {
+      everyMs: 0,
+      progress: (read, total) => {
+        assert.equal(total, size);
+        seen.push(read);
+      },
+    });
+    assert.equal(all.nodes, want.nodes * copies);
+    assert.ok(seen.length > 1 && seen.every((v, i) => v > 0 && v <= size && (i === 0 || v >= seen[i - 1])), JSON.stringify(seen));
+    const stop = new AbortController();
+    stop.abort();
+    const part = await countExplodedGraphFile(big, { everyMs: 0, signal: stop.signal });
+    assert.ok(part.nodes < all.nodes, `${part.nodes} of ${all.nodes} nodes counted after the stop`);
+  });
+
+  it('stops clang when the run is cancelled', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('needs a shell script as clang');
+      return;
+    }
+    // A clang that never finishes listing functions, and says which process it is.
+    const dir = fs.mkdtempSync(path.join(work, 'hang-'));
+    const pidFile = path.join(dir, 'pid');
+    const hang = path.join(dir, 'clang');
+    fs.writeFileSync(hang, `#!/bin/sh\ncase "$*" in *-analyzer-display-progress*) echo $$ > '${pidFile}'; exec sleep 60;; esac\nexec ${CLANG} "$@"\n`, { mode: 0o755 });
+    const r = new ClangRunner({ ...runner.config, clangPath: hang });
+    try {
+      const stop = new AbortController();
+      const started = Date.now();
+      const run = r.listFunctions(path.join(fixtures, 'leak.c'), undefined, stop.signal);
+      while (!fs.existsSync(pidFile) || !fs.readFileSync(pidFile, 'utf8').trim()) {
+        assert.ok(Date.now() - started < 20_000, 'the stand-in clang never started');
+        await new Promise((ok) => setTimeout(ok, 20));
+      }
+      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      stop.abort();
+      const res = await run;
+      assert.equal(res.aborted, true);
+      assert.ok(Date.now() - started < 20_000, 'the run ended with the stop, not with the sleep');
+      const alive = () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 100 && alive(); i++) {
+        await new Promise((ok) => setTimeout(ok, 20));
+      }
+      assert.ok(!alive(), `clang (pid ${pid}) is still running`);
+      // A run that ends by itself is not marked.
+      assert.equal((await r.runDebugChecker(path.join(fixtures, 'leak.c'), 'debug.DumpCFG', 'process')).aborted, undefined);
+    } finally {
+      r.dispose();
+    }
   });
 
   it('reads the analysis time', () => {

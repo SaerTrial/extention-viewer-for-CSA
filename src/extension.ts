@@ -775,6 +775,89 @@ function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSu
   return ch;
 }
 
+/** One inspection in flight. Its clang runs stop when it is cancelled or when another one starts. */
+interface Inspection {
+  /** "gzread.c :: gz_look" */
+  title: string;
+  since: number;
+  abort: AbortController;
+  step: string;
+  percent?: number;
+  /** The notification's copy of the step, once it shows. */
+  onStep?: (step: string, percent?: number) => void;
+  done: Promise<void>;
+  finish: () => void;
+}
+let inspection: Inspection | undefined;
+
+function startInspection(title: string): Inspection {
+  inspection?.abort.abort(); // superseded: nobody waits for its views any more
+  inspection?.finish();
+  let finish = () => {};
+  const done = new Promise<void>((resolve) => (finish = resolve));
+  inspection = { title, since: Date.now(), abort: new AbortController(), step: '', done, finish };
+  return inspection;
+}
+
+/** What the inspection is doing now, for the panel's progress bar and the notification. */
+function reportStep(run: Inspection, step: string, percent?: number) {
+  if (run !== inspection) {
+    return;
+  }
+  run.step = step;
+  run.percent = percent;
+  InspectorPanel.current?.send({ type: 'loading', text: run.title, step, since: run.since, percent });
+  run.onStep?.(step, percent);
+}
+
+/** Cancel in the panel or in the notification: stop clang, keep what is on screen. */
+function cancelInspection() {
+  const run = inspection;
+  if (!run) {
+    return;
+  }
+  inspection = undefined;
+  run.abort.abort();
+  run.finish();
+  output.appendLine(`[cancelled] ${run.title} after ${Math.round((Date.now() - run.since) / 1000)} s`);
+  InspectorPanel.current?.send({ type: 'cancelled' });
+}
+
+/** A run that takes a while also shows as a notification, with the step and Cancel. */
+const SLOW_RUN_MS = 1500;
+function notifyWhenSlow(run: Inspection) {
+  const timer = setTimeout(() => {
+    if (run !== inspection) {
+      return;
+    }
+    void vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `CSA Inspector: ${run.title}`, cancellable: true },
+      (progress, token) => {
+        token.onCancellationRequested(() => {
+          if (run === inspection) {
+            cancelInspection();
+          }
+        });
+        let shown = 0;
+        const show = (step: string, percent?: number) => {
+          // Increments add up to 100; without one the bar keeps moving on its own.
+          const increment = percent === undefined ? undefined : Math.max(0, percent - shown);
+          shown = percent ?? shown;
+          progress.report({ message: step, increment });
+        };
+        show(run.step, run.percent);
+        run.onStep = show;
+        return run.done;
+      },
+    );
+  }, SLOW_RUN_MS);
+  void run.done.then(() => clearTimeout(timer));
+}
+
+const GRAPH_RUN = 'exploded graph + path checkers';
+const FILE_RUN = 'whole file, default checkers (CTU imports)';
+const megabytes = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
+
 async function inspect(
   uri: vscode.Uri,
   fn: string | undefined,
@@ -791,199 +874,297 @@ async function inspect(
     fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true'
       ? { ...fo, analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } }
       : fo;
+  // A re-run of what the panel shows keeps those views until the new ones are complete.
+  const onScreen = InspectorPanel.isOpen() && last?.uri.fsPath === file && last.fn === fn;
   last = { uri, fn };
 
   const panel = InspectorPanel.show(onWebviewMessage);
-  panel.setLoading(`Analyzing ${path.basename(file)}${fn ? ' :: ' + fn : ''} ...`);
+  const run = startInspection(`${path.basename(file)}${fn ? ' :: ' + fn : ''}`);
+  const signal = run.abort.signal;
+  /** Cancelled, or another function was opened since: this one's results go nowhere. */
+  const stale = () => run !== inspection;
+  reportStep(run, fn ? 'clang: CFG, liveness, dominators, call graph' : 'clang: call graph');
+  notifyWhenSlow(run);
 
-  await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: running analyzer' },
-    async () => {
-      // Without a function we only build the TU-level views (call graph, function list).
-      const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
-      const skip = <T>(p: Promise<T>, fallback: T) => (fn ? p : Promise.resolve(fallback));
-      const [tc, cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list, eg] = await Promise.all([
-        getToolchain(file),
-        skip(r.runDebugChecker(file, 'debug.DumpCFG', fn, fo), empty),
-        skip(r.runDebugChecker(file, 'debug.DumpLiveVars', fn, fo), empty),
-        skip(r.runDebugChecker(file, 'debug.DumpLiveExprs', fn, fo), empty),
-        skip(r.runDebugChecker(file, 'debug.DumpDominators', fn, fo), empty),
-        skip(r.runDebugChecker(file, 'debug.DumpPostDominators', fn, fo), empty),
-        skip(r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo), empty),
-        r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo),
-        r.listFunctions(file, fo),
-        skip(r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra), { ...empty, dotPath: '' }),
-      ]);
-      const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
-      // The body of the inspected function can be in a header this file includes.
-      const bodyFile = fn ? analyzedFunctionFiles(list.stderr + '\n' + list.stdout)[fn] : undefined;
-      const functionIn = bodyFile && path.resolve(list.cwd, bodyFile) !== path.resolve(file) ? path.resolve(list.cwd, bodyFile) : undefined;
-      if (last?.uri.fsPath === file) {
-        last.cwd = cg.cwd;
-      }
-
-      const alerts = fileAlerts(file, tc, list, fn ? [eg] : []);
-
-      const runs: Record<string, RunResult> = fn
-        ? {
-            'debug.DumpCFG': cfg,
-            'debug.DumpLiveVars': liveVars,
-            'debug.DumpLiveExprs': liveExprs,
-            'debug.DumpDominators': dom,
-            'debug.DumpPostDominators': pdom,
-            'debug.DumpControlDependencies': cdep,
-            'debug.DumpCallGraph': cg,
-            'exploded graph + path checkers': eg,
-          }
-        : { 'debug.DumpCallGraph': cg, 'function list': list };
-      for (const [name, res] of Object.entries(runs)) {
-        output.appendLine(`[${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
-      }
-
-      const cfgFns = parseCfgDump(dumpText(cfg));
-      const lv = parseLivenessDump(dumpText(liveVars));
-      const le = parseLivenessDump(dumpText(liveExprs));
-      // With -analyze-function there is a single body.
-      const cfgFn = cfgFns[0];
-      const facts = cfgFn ? deriveLiveness(cfgFn, lv[0]) : undefined;
-      const trees = [...parsePairsDump(dumpText(dom)), ...parsePairsDump(dumpText(pdom)), ...parsePairsDump(dumpText(cdep))]
-        // Without -analyze-function each tree repeats per body; keep the first of each title.
-        .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
-      const callGraph = parseCallGraphDump(dumpText(cg));
-      const cgFocus = fn?.replace(/\(.*$/, '');
-      const cgScope = callGraphScope(callGraph.nodes, callGraph.edges, functions, cgFocus);
-      const cgHidden = callGraph.nodes.filter((n) => !cgScope.has(n)).length;
-
-      // CTU's importer reports what it can't import as errors located in the other file:
-      // they are neither compile errors of this file nor reports.
-      const allDiags = parseClangDiagnostics(fn ? eg.stderr : list.stderr);
-      const importErrors = ctuImportErrors(allDiags).map((e) => ({ ...e, file: path.resolve((fn ? eg : list).cwd, e.file) }));
-      if (importErrors.length) {
-        alerts.push(importErrorAlert(importErrors, !!fn));
-      }
-
-      const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
-      const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
-      const stats = parseStats(diags);
-
-      let egraphModel: InspectorModel['egraph'];
-      let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
-      if (eg.dotPath && fs.existsSync(eg.dotPath)) {
-        const bytes = fs.statSync(eg.dotPath).size;
-        if (bytes > EGRAPH_MAX_BYTES) {
-          // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
-          const counts = await countExplodedGraphFile(eg.dotPath);
-          egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
-        } else {
-          g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
-          const ctuLoaded = ctuLoadedSources(eg.stderr);
-          const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
-          const ends = pathEnds(g, calls, egFo.analyzerConfig);
-          const root = rootFor(file);
-          egraphModel = {
-            nodeCount: g.nodes.length,
-            tooLarge: g.nodes.length > maxNodes,
-            drawLimit: maxNodes,
-            dot: g.nodes.length > maxNodes ? '' : egraphToDot(g, 4, calls),
-            nodes: g.nodes,
-            edges: g.edges,
-            actors: checkerActivity(g),
-            trimmed: trim,
-            frames: calls.frames,
-            nodeFrame: calls.nodeFrame,
-            sites: calls.sites,
-            reasons: explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors)),
-            importErrors,
-            ctuLoaded,
-            ends,
-            dropped: droppedReports(g, calls, {
-              reports,
-              config: egFo.analyzerConfig,
-              system: systemHeaderTest({ cwd: eg.cwd, roots: root ? [root] : [], flags: compileFlagsFor(readConfig(file), file).flags }),
-              resolve: (f) => path.resolve(eg.cwd, f),
-            }),
-            // A trimmed graph only has the paths to reports: it says nothing about the rest.
-            coverage: cfgFn && fn && !trim ? blockCoverage(cfgFn.blocks, calls, ends, { budget: statsFor(stats, fn)?.emptyWorkList === false }) : undefined,
-          };
+  try {
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: running analyzer' },
+      async () => {
+        // Without a function we only build the TU-level views (call graph, function list).
+        const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
+        const noGraph = { ...empty, dotPath: '' };
+        const only = <T>(start: () => Promise<T>, fallback: T) => (fn ? start() : Promise.resolve(fallback));
+        // One run is slow (seconds to minutes). Of a function: its paths, for the
+        // exploded graph. Of a file with CTU on: the whole analysis, which says what
+        // the importer could not bring in. The dumps below take milliseconds: their
+        // views are shown without waiting for it.
+        const ctuOn = fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true';
+        const hasSlow = !!fn || ctuOn;
+        const slowName = fn ? GRAPH_RUN : FILE_RUN;
+        let graphDone = !hasSlow;
+        const graphRun: Promise<RunResult & { dotPath: string }> = (
+          fn
+            ? r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra, signal)
+            : ctuOn
+              ? r.analyzeFile(file, fo, signal).then((res) => ({ ...res, dotPath: '' }))
+              : Promise.resolve(noGraph)
+        ).then((res) => {
+          graphDone = true;
+          return res;
+        });
+        const dropGraph = () => void graphRun.then((res) => res.dotPath && fs.rmSync(res.dotPath, { force: true }));
+        const [tc, cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list] = await Promise.all([
+          getToolchain(file),
+          only(() => r.runDebugChecker(file, 'debug.DumpCFG', fn, fo, signal), empty),
+          only(() => r.runDebugChecker(file, 'debug.DumpLiveVars', fn, fo, signal), empty),
+          only(() => r.runDebugChecker(file, 'debug.DumpLiveExprs', fn, fo, signal), empty),
+          only(() => r.runDebugChecker(file, 'debug.DumpDominators', fn, fo, signal), empty),
+          only(() => r.runDebugChecker(file, 'debug.DumpPostDominators', fn, fo, signal), empty),
+          only(() => r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo, signal), empty),
+          r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo, signal),
+          r.listFunctions(file, fo, signal),
+        ]);
+        if (stale()) {
+          dropGraph();
+          return;
         }
-        // Everything the views need is in the model now, and a dump can be large.
-        fs.rmSync(eg.dotPath, { force: true });
-      }
+        const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
+        // The body of the inspected function can be in a header this file includes.
+        const bodyFile = fn ? analyzedFunctionFiles(list.stderr + '\n' + list.stdout)[fn] : undefined;
+        const functionIn = bodyFile && path.resolve(list.cwd, bodyFile) !== path.resolve(file) ? path.resolve(list.cwd, bodyFile) : undefined;
+        if (last?.uri.fsPath === file) {
+          last.cwd = cg.cwd;
+        }
 
-      if (fn) {
-        publishDiagnostics(uri, eg.cwd, reports, stats);
-      }
-      const root = rootFor(file);
-      noteContext = root
-        ? { root, file: fileKey(root, file), functionName: fn, cfg: cfgFn, egraph: g, callGraph: callGraph.nodes }
-        : undefined;
-      const notes = currentNotes();
-      const focusNote = opts.focusNote ? notes.find((n) => n.id === opts.focusNote && n.at !== undefined) : undefined;
-
-      const changes = fn
-        ? compareWithLastRun(file, fn, opts.rerun === true, summarizeRun({
-            settings: runSettings(fo, [...pathCheckers.base, ...pathCheckers.extra], trim, tc),
-            egraph: g,
-            reports,
-            stats: statsFor(stats, fn),
-            cfgBlocks: cfgFn?.blocks,
-            errors: unlocatedErrors(eg.stderr).map((e) => e.message),
-          }))
-        : undefined;
-      if (changes && opts.using) {
-        changes.using = opts.using;
-      }
-
-      const model: InspectorModel = {
-        file,
-        fileName: path.basename(file),
-        functionName: fn,
-        functionIn,
-        cfg: cfgFn
+        const quickRuns: Record<string, RunResult> = fn
           ? {
-              signature: cfgFn.signature,
-              blocks: cfgFn.blocks,
-              dot: cfgToDot(cfgFn),
-              dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0], facts }),
+              'debug.DumpCFG': cfg,
+              'debug.DumpLiveVars': liveVars,
+              'debug.DumpLiveExprs': liveExprs,
+              'debug.DumpDominators': dom,
+              'debug.DumpPostDominators': pdom,
+              'debug.DumpControlDependencies': cdep,
+              'debug.DumpCallGraph': cg,
+              'function list': list,
             }
-          : undefined,
-        liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
-        trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
-        callGraph: {
-          // Without the inside of libraries; `dotAll` has everything, when that is more.
-          dot: callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions, cgScope),
-          dotAll: cgHidden ? callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions) : undefined,
-          hidden: cgHidden,
-          nodes: callGraph.nodes,
-          edges: callGraph.edges,
-        },
-        functions,
-        initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
-        toolchain: panelToolchain(tc),
-        alerts,
-        changes,
-        egraph: egraphModel,
-        egraphUnavailable: fn && !egraphModel ? egraphDumpProblem(eg.stderr) : undefined,
-        diagnostics: diags,
-        reports,
-        stats,
-        printStates: parsePrintStateDumps(eg.stdout + '\n' + eg.stderr),
-        pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
-        catalog: await getCheckerCatalog(),
-        options: await optionsModel(file),
-        layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
-        notes,
-        focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
-        raw: Object.entries(runs).map(([name, res]) => ({
-          name,
-          command: `cd ${res.cwd} && ${res.args.join(' ')}`,
-          exitCode: res.code,
-          output: (res.stdout + res.stderr).slice(0, 200_000),
-        })),
-      };
-      panel.setModel(model);
-    },
-  );
+          : { 'debug.DumpCallGraph': cg, 'function list': list };
+        const logRun = (name: string, res: RunResult) => output.appendLine(`[${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
+        Object.entries(quickRuns).forEach(([name, res]) => logRun(name, res));
+        let sentPartial = false;
+
+        /**
+         * The model of the views. `pending`: the slow run is not back yet, so `slow`
+         * is empty and the model has everything but the exploded graph, the reports
+         * and the statistics (of a file: but what CTU could not import).
+         */
+        const build = async (slow: RunResult & { dotPath: string }, pending: boolean): Promise<InspectorModel | undefined> => {
+          // The path-sensitive run of the function. A file has none: its slow run only adds alerts.
+          const eg = fn ? slow : noGraph;
+          const alerts = fileAlerts(file, tc, list, hasSlow && !pending ? [slow] : []);
+
+          const runs: Record<string, RunResult> = { ...quickRuns, ...(hasSlow && !pending ? { [slowName]: slow } : {}) };
+
+          const cfgFns = parseCfgDump(dumpText(cfg));
+          const lv = parseLivenessDump(dumpText(liveVars));
+          const le = parseLivenessDump(dumpText(liveExprs));
+          // With -analyze-function there is a single body.
+          const cfgFn = cfgFns[0];
+          const facts = cfgFn ? deriveLiveness(cfgFn, lv[0]) : undefined;
+          const trees = [...parsePairsDump(dumpText(dom)), ...parsePairsDump(dumpText(pdom)), ...parsePairsDump(dumpText(cdep))]
+            // Without -analyze-function each tree repeats per body; keep the first of each title.
+            .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
+          const callGraph = parseCallGraphDump(dumpText(cg));
+          const cgFocus = fn?.replace(/\(.*$/, '');
+          const cgScope = callGraphScope(callGraph.nodes, callGraph.edges, functions, cgFocus);
+          const cgHidden = callGraph.nodes.filter((n) => !cgScope.has(n)).length;
+
+          // CTU's importer reports what it can't import as errors located in the other file:
+          // they are neither compile errors of this file nor reports.
+          const allDiags = parseClangDiagnostics(slow.stderr);
+          const importErrors = ctuImportErrors(allDiags).map((e) => ({ ...e, file: path.resolve(slow.cwd, e.file) }));
+          if (importErrors.length) {
+            alerts.push(importErrorAlert(importErrors, !!fn));
+          }
+
+          const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
+          const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
+          const stats = parseStats(diags);
+
+          let egraphModel: InspectorModel['egraph'];
+          let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
+          if (eg.dotPath && fs.existsSync(eg.dotPath)) {
+            const bytes = fs.statSync(eg.dotPath).size;
+            if (bytes > EGRAPH_MAX_BYTES) {
+              // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
+              const size = megabytes(bytes);
+              reportStep(run, `reading the exploded graph (${size})`, 0);
+              const counts = await countExplodedGraphFile(eg.dotPath, {
+                signal,
+                progress: (read, total) => reportStep(run, `reading the exploded graph (${size})`, Math.floor((read / Math.max(1, total)) * 100)),
+              });
+              if (stale()) {
+                fs.rmSync(eg.dotPath, { force: true });
+                return undefined;
+              }
+              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
+            } else {
+              if (bytes > (4 << 20)) {
+                // Parsing holds this thread for a moment: say so first, and let the message leave.
+                reportStep(run, `reading the exploded graph (${megabytes(bytes)})`);
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+              g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
+              const ctuLoaded = ctuLoadedSources(eg.stderr);
+              const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
+              const ends = pathEnds(g, calls, egFo.analyzerConfig);
+              const root = rootFor(file);
+              egraphModel = {
+                nodeCount: g.nodes.length,
+                tooLarge: g.nodes.length > maxNodes,
+                drawLimit: maxNodes,
+                dot: g.nodes.length > maxNodes ? '' : egraphToDot(g, 4, calls),
+                nodes: g.nodes,
+                edges: g.edges,
+                actors: checkerActivity(g),
+                trimmed: trim,
+                frames: calls.frames,
+                nodeFrame: calls.nodeFrame,
+                sites: calls.sites,
+                reasons: explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors)),
+                importErrors,
+                ctuLoaded,
+                ends,
+                dropped: droppedReports(g, calls, {
+                  reports,
+                  config: egFo.analyzerConfig,
+                  system: systemHeaderTest({ cwd: eg.cwd, roots: root ? [root] : [], flags: compileFlagsFor(readConfig(file), file).flags }),
+                  resolve: (f) => path.resolve(eg.cwd, f),
+                }),
+                // A trimmed graph only has the paths to reports: it says nothing about the rest.
+                coverage: cfgFn && fn && !trim ? blockCoverage(cfgFn.blocks, calls, ends, { budget: statsFor(stats, fn)?.emptyWorkList === false }) : undefined,
+              };
+            }
+            // Everything the views need is in the model now, and a dump can be large.
+            fs.rmSync(eg.dotPath, { force: true });
+          }
+
+          if (fn && !pending) {
+            publishDiagnostics(uri, eg.cwd, reports, stats);
+          }
+          const root = rootFor(file);
+          noteContext = root
+            ? { root, file: fileKey(root, file), functionName: fn, cfg: cfgFn, egraph: g, callGraph: callGraph.nodes }
+            : undefined;
+          const notes = currentNotes();
+          const focusNote = opts.focusNote ? notes.find((n) => n.id === opts.focusNote && n.at !== undefined) : undefined;
+
+          const changes = fn && !pending
+            ? compareWithLastRun(file, fn, opts.rerun === true, summarizeRun({
+                settings: runSettings(fo, [...pathCheckers.base, ...pathCheckers.extra], trim, tc),
+                egraph: g,
+                reports,
+                stats: statsFor(stats, fn),
+                cfgBlocks: cfgFn?.blocks,
+                errors: unlocatedErrors(eg.stderr).map((e) => e.message),
+              }))
+            : undefined;
+          if (changes && opts.using) {
+            changes.using = opts.using;
+          }
+
+          const model: InspectorModel = {
+            file,
+            fileName: path.basename(file),
+            functionName: fn,
+            functionIn,
+            cfg: cfgFn
+              ? {
+                  signature: cfgFn.signature,
+                  blocks: cfgFn.blocks,
+                  dot: cfgToDot(cfgFn),
+                  dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0], facts }),
+                }
+              : undefined,
+            liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
+            trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn) })),
+            callGraph: {
+              // Without the inside of libraries; `dotAll` has everything, when that is more.
+              dot: callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions, cgScope),
+              dotAll: cgHidden ? callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions) : undefined,
+              hidden: cgHidden,
+              nodes: callGraph.nodes,
+              edges: callGraph.edges,
+            },
+            functions,
+            initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
+            toolchain: panelToolchain(tc),
+            alerts,
+            changes,
+            egraph: egraphModel,
+            egraphUnavailable: fn && !egraphModel && !pending ? egraphDumpProblem(eg.stderr) : undefined,
+            pending: pending ? { since: run.since } : undefined,
+            completes: !pending && sentPartial ? true : undefined,
+            diagnostics: diags,
+            reports,
+            stats,
+            printStates: parsePrintStateDumps(eg.stdout + '\n' + eg.stderr),
+            pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
+            catalog: await getCheckerCatalog(),
+            options: await optionsModel(file),
+            layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
+            notes,
+            focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
+            raw: Object.entries(runs).map(([name, res]) => ({
+              name,
+              command: `cd ${res.cwd} && ${res.args.join(' ')}`,
+              exitCode: res.code,
+              output: (res.stdout + res.stderr).slice(0, 200_000),
+            })),
+          };
+          return model;
+        };
+
+        if (!graphDone && !onScreen) {
+          // Another function: its CFG, liveness and dominators now, the rest when clang is done.
+          // Another file: its call graph now.
+          const partial = await build(noGraph, true);
+          if (stale()) {
+            dropGraph();
+            return;
+          }
+          if (partial && !graphDone) {
+            sentPartial = true;
+            panel.setModel(partial);
+          }
+        }
+        if (!graphDone) {
+          reportStep(run, fn ? 'clang is still exploring paths (exploded graph)' : 'clang is analyzing the whole file with CTU (import errors)');
+        }
+        const eg = await graphRun;
+        if (stale()) {
+          dropGraph();
+          return;
+        }
+        if (hasSlow) {
+          logRun(slowName, eg);
+        }
+        const model = await build(eg, false);
+        if (model && !stale()) {
+          panel.setModel(model);
+        }
+      },
+    );
+  } catch (e) {
+    if (!stale()) {
+      panel.send({ type: 'cancelled' }); // nothing more is coming: the progress bar goes
+    }
+    throw e;
+  } finally {
+    if (run === inspection) {
+      inspection = undefined;
+    }
+    run.finish();
+  }
 }
 
 function publishDiagnostics(
@@ -1781,6 +1962,11 @@ function warnIfStale() {
 }
 
 async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
+  // Cancel in the page, or the panel was closed ('closed' comes from InspectorPanel): stop clang first.
+  if (msg.type === 'cancel' || msg.type === 'closed') {
+    cancelInspection();
+    return;
+  }
   warnIfStale();
   await ensureClang();
   switch (msg.type) {
@@ -2079,5 +2265,6 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  inspection?.abort.abort(); // a clang left running would outlive the window, without its timeout
   runner?.dispose();
 }

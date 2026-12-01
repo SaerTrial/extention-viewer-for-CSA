@@ -32,6 +32,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   code: number | null;
+  /** The run was stopped through its AbortSignal: there is no result to read. */
+  aborted?: boolean;
 }
 
 export interface CompileEntry {
@@ -367,7 +369,7 @@ export class ClangRunner {
   async run(
     file: string,
     cc1Flags: string[],
-    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean } = {},
+    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean; signal?: AbortSignal } = {},
   ): Promise<RunResult> {
     const { flags, cwd } = await this.compileCommand(file, opts.fileOptions);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
@@ -412,14 +414,16 @@ export class ClangRunner {
       execFile(
         this.cfg.clangPath,
         args,
-        { cwd, maxBuffer: 256 * 1024 * 1024, timeout: this.cfg.timeoutMs },
+        // The signal stops clang: the run was cancelled, or another function was opened.
+        { cwd, maxBuffer: 256 * 1024 * 1024, timeout: this.cfg.timeoutMs, signal: opts.signal },
         (err, stdout, stderr) => {
           const errCode = (err as { code?: unknown } | null)?.code;
           const code = !err ? 0 : typeof errCode === 'number' ? errCode : 1;
           if (errCode === 'ENOENT') {
             stderr = `Could not start clang at "${this.cfg.clangPath}". Set csaInspector.clangPath.\n` + stderr;
           }
-          resolve({ args: [this.cfg.clangPath, ...args], cwd, stdout, stderr, code });
+          const aborted = (err as { name?: string } | null)?.name === 'AbortError' || errCode === 'ABORT_ERR' || undefined;
+          resolve({ args: [this.cfg.clangPath, ...args], cwd, stdout, stderr, code, aborted });
         },
       );
     });
@@ -430,13 +434,28 @@ export class ClangRunner {
    * the run would also explore paths (importing CTU functions) and print their
    * warnings into the dump.
    */
-  runDebugChecker(file: string, checker: string, analyzeFunction?: string, fileOptions?: FileOptions): Promise<RunResult> {
-    return this.run(file, [`-analyzer-checker=${checker}`], { analyzeFunction, fileOptions, onlyTheseCheckers: true });
+  runDebugChecker(file: string, checker: string, analyzeFunction?: string, fileOptions?: FileOptions, signal?: AbortSignal): Promise<RunResult> {
+    return this.run(file, [`-analyzer-checker=${checker}`], { analyzeFunction, fileOptions, onlyTheseCheckers: true, signal });
   }
 
-  /** List the functions the analyzer would analyze in this TU. */
-  listFunctions(file: string, fileOptions?: FileOptions): Promise<RunResult> {
-    return this.run(file, ['-analyzer-display-progress'], { fileOptions });
+  /**
+   * List the functions with a body in this TU. No checker is on, so clang names
+   * each function it would analyze and explores nothing: milliseconds, where
+   * the analysis itself takes seconds to minutes.
+   */
+  async listFunctions(file: string, fileOptions?: FileOptions, signal?: AbortSignal): Promise<RunResult> {
+    const named = await this.run(file, ['-analyzer-display-progress'], { fileOptions, signal, onlyTheseCheckers: true });
+    // Nothing named and nothing wrong: a file without functions (its analysis costs
+    // nothing), or a clang that only names what it analyzes. Ask the analysis itself.
+    if (named.code === 0 && !named.aborted && !/ANALYZE \(/.test(named.stderr + named.stdout)) {
+      return this.analyzeFile(file, fileOptions, signal);
+    }
+    return named;
+  }
+
+  /** Analyze the whole TU with clang's default checkers (with CTU: what the importer could not bring in). */
+  analyzeFile(file: string, fileOptions?: FileOptions, signal?: AbortSignal): Promise<RunResult> {
+    return this.run(file, ['-analyzer-display-progress'], { fileOptions, signal });
   }
 
   /** Path-sensitive run that dumps the exploded graph to a dot file. */
@@ -446,6 +465,7 @@ export class ClangRunner {
     trim: boolean,
     fileOptions?: FileOptions,
     extraCheckers: string[] = [],
+    signal?: AbortSignal,
   ): Promise<RunResult & { dotPath: string }> {
     const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
     const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
@@ -458,7 +478,10 @@ export class ClangRunner {
     if (trim) {
       flags.push('-trim-egraph');
     }
-    const r = await this.run(file, flags, { analyzeFunction, fileOptions });
+    const r = await this.run(file, flags, { analyzeFunction, fileOptions, signal });
+    if (r.aborted) {
+      fs.rmSync(dotPath, { force: true }); // whatever clang had written
+    }
     return { ...r, dotPath };
   }
 
