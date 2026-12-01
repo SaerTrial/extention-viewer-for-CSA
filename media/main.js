@@ -93,6 +93,11 @@
     }
     return parent;
   }
+  /** A legend, one term per line: rows of [term, what it means]; a string starts a group. */
+  const legend = (rows) => el('div', { class: 'legend' }, rows.map((r) => (typeof r === 'string' ? el('h4', {}, r) : [r[0], el('span', {}, r[1])])));
+  /** A term of a legend: text as the graph writes it; a line as the graph draws it ('solid', 'dotted', 'dashed', 'orange'), named. */
+  const lgCode = (...terms) => el('span', { class: 'lg-key' }, terms.map((t) => el('code', {}, t)));
+  const lgLine = (cls, word) => el('span', { class: 'lg-key' }, el('i', { class: 'lg-line ' + cls }), el('b', {}, word));
   const post = (m) => {
     // Opening a function or re-running starts clang: say so at once, before the extension answers.
     if ((m.type === 'drill' || m.type === 'refresh') && !S.busy) {
@@ -920,10 +925,48 @@
         );
       },
     });
-    add(side, el('p', { class: 'note' }, t.title),
+    add(side,
+      el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
+      el('p', { class: 'note' }, 'Click a block for its elements.'),
       t.incomplete ? el('p', { class: 'warn' }, 'clang crashed while printing this tree: it is incomplete. See the Raw tab.') : null,
-      el('p', { class: 'note' }, 'Edges go from the (post-)dominator to the block it immediately (post-)dominates. Control dependency edges are dashed. Click a block for details.'));
+      treeLegend(/post dom/i.test(t.title) ? 'post' : /control/i.test(t.title) ? 'control' : 'dom'));
     return splitView('dominators', el('div', { class: 'col' }, sub, view.wrap), side, true);
+  }
+  /** What an edge of a dominator tree, or of the control dependencies, says. */
+  function treeLegend(kind) {
+    const T = {
+      dom: {
+        edge: ['solid', "A is B's immediate dominator"],
+        terms: [
+          ['Dominates', 'every path from ENTRY to B goes through A'],
+          ['Immediate', 'the closest dominator of B'],
+          ['Above B', 'all the dominators of B'],
+        ],
+        from: 'debug.DumpDominators',
+      },
+      post: {
+        edge: ['solid', "A is B's immediate post-dominator"],
+        terms: [
+          ['Post-dominates', 'every path from B to EXIT goes through A'],
+          ['Immediate', 'the closest post-dominator of B'],
+          ['Above B', 'all the post-dominators of B'],
+        ],
+        from: 'debug.DumpPostDominators',
+      },
+      control: {
+        edge: ['dashed', 'B is control dependent on A'],
+        terms: [
+          ['Dependent', "A's terminator decides whether B runs"],
+          ['Indirect', 'drawn too: what decides A also decides B'],
+          ['Not drawn', "blocks without one, and a loop condition's dependency on itself"],
+        ],
+        from: 'debug.DumpControlDependencies',
+      },
+    }[kind];
+    return [
+      legend(['Edges', [lgLine(T.edge[0], 'A → B'), T.edge[1]], 'Terms', ...T.terms.map(([term, text]) => [el('b', {}, term), text])]),
+      el('p', { class: 'note' }, 'From ', el('code', {}, T.from), '.'),
+    ];
   }
 
   // Data dependencies: a statement per node, an edge from each definition of a
@@ -980,15 +1023,13 @@
       side.innerHTML = '';
       const id = chosen();
       if (!id) {
-        // One line per term: what an edge says, then what is followed.
-        const code = (...terms) => el('span', { class: 'dep-key' }, terms.map((t) => el('code', {}, t)));
-        const line = (cls, word) => el('span', { class: 'dep-key' }, el('i', { class: 'dep-line ' + cls }), el('b', {}, word));
-        const legend = (rows) => el('div', { class: 'dep-legend' }, rows.map(([key, text]) => [key, el('span', {}, text)]));
+        // What an edge says, then what is followed.
+        const code = lgCode, line = lgLine;
         add(side,
           el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
           el('p', { class: 'note' }, 'Click a statement for its backward slice.'),
-          el('h4', {}, 'Edges'),
           legend([
+            'Edges',
             [line('solid', 'A → B'), 'B reads what A defines'],
             [code('x'), 'the whole variable'],
             [code('x[]', 'x.f', 'p->f', '*p'), 'part of x'],
@@ -997,9 +1038,7 @@
             [line('dotted', 'Dotted'), 'an operand from another block'],
             [line('dashed', 'Dashed'), 'control dependency'],
             [line('orange', 'Orange'), 'no value written yet'],
-          ]),
-          el('h4', {}, 'Limits'),
-          legend([
+            'Limits',
             [el('b', {}, 'Followed'), 'parameters and locals, by name'],
             [el('b', {}, 'Not followed'), ['writes through another pointer, globals, fields of ', el('code', {}, 'this')]],
           ]));

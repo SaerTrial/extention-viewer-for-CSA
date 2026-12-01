@@ -346,17 +346,19 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .dep-rows > .dep-var { font-weight: 600; }
 .dep-rows > .note { margin: 0; }
 .side h3.dep-text { white-space: pre-wrap; word-break: break-word; }
-/* The legend: a term, then what it means, one per line. */
-.dep-legend { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 5px 12px; align-items: baseline; }
-.dep-legend > span { color: var(--muted); }
-.dep-legend > .dep-key, .dep-legend > b { color: var(--vscode-foreground); white-space: nowrap; }
-.dep-legend code { font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 12px); font-weight: 600; }
-.dep-legend code + code { margin-left: 8px; }
-.dep-line { display: inline-block; width: 20px; margin-right: 6px; vertical-align: middle; border-top: 2px solid currentColor; }
-.dep-line.dotted { border-top-style: dotted; }
-.dep-line.dashed { border-top-style: dashed; color: #8a8a8a; }
-.dep-line.orange { color: #b27700; }
-.dep-line.orange + b { color: #b27700; }
+/* A legend: a term, then what it means, one per line. */
+.legend { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); gap: 5px 12px; align-items: baseline; }
+.legend > h4 { grid-column: 1 / -1; margin: 8px 0 0; }
+.legend > span { color: var(--muted); }
+.legend + .note { margin-top: 10px; }
+.legend > .lg-key, .legend > b { color: var(--vscode-foreground); white-space: nowrap; }
+.legend code { font-weight: 600; }
+.legend code + code { margin-left: 8px; }
+.lg-line { display: inline-block; width: 20px; margin-right: 6px; vertical-align: middle; border-top: 2px solid currentColor; }
+.lg-line.dotted { border-top-style: dotted; }
+.lg-line.dashed { border-top-style: dashed; }
+.lg-line.orange { color: #b27700; }
+.lg-line.orange + b { color: #b27700; }
 .dep-list h4 { margin: 10px 0 2px; color: var(--muted); }
 .dep-list > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane > input[type=text] + .dep-list { margin-top: 6px; }

@@ -203,6 +203,14 @@ listed below the table.
 
 `debug.DumpDominators`, `debug.DumpPostDominators` and
 `debug.DumpControlDependencies` as trees. Click a block, then *Show in CFG*.
+The side panel has a legend for the view on screen:
+
+| View | An edge A → B says |
+|---|---|
+| Dominators | A is B's immediate dominator: the closest block that every path from ENTRY to B goes through. The blocks above B in the tree are all its dominators |
+| Post-dominators | A is B's immediate post-dominator: the closest block that every path from B to EXIT goes through |
+| Control dependencies (dashed) | B is control dependent on A: A's terminator decides whether B runs. Clang lists the indirect ones too (what decides A also decides B). Blocks without a control dependency are not drawn, nor is a loop condition's dependency on itself |
+
 If clang crashes while it prints a tree (clang 18 does on the dominators of
 zlib's `inflate`), the tab shows what was printed and says it is incomplete.
 
