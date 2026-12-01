@@ -70,6 +70,16 @@ export function summarizeCompileDb(entries: CompileEntry[], exists: (p: string) 
   };
 }
 
+/** "34 commands for 17 files (clang)." or "17 files (gcc: 15, clang: 2).": what a database holds, in a line. */
+export function compileDbHeadline(s: CompileDbSummary): string {
+  const files = `${s.files} file${s.files === 1 ? '' : 's'}`;
+  // A build that compiles each file twice (static and -fPIC) has more commands than files.
+  const what = s.entries === s.files ? files : `${s.entries} commands for ${files}`;
+  const top = s.compilers.slice(0, 3);
+  const compilers = top.length === 1 ? top[0][0] : top.map(([c, n]) => `${c}: ${n}`).join(', ');
+  return `${what}${compilers ? ` (${compilers})` : ''}.`;
+}
+
 /**
  * For a database made on another machine (or in a container): the prefix its
  * sources were under, and the workspace folder that has the same files. Found from

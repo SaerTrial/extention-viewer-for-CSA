@@ -54,6 +54,10 @@ compile_commands.json…* and pick the result. When none is
 found, the error offers the same command, and the Options tab has it as a link
 (*Import…*) next to the path in use.
 
+The command lists the files named `*compile_commands*.json` in the workspace,
+nearest first, with *Browse…* for one that is elsewhere. An open panel re-runs
+with the one you pick, and its change bar names it.
+
 *Use an Existing compile_commands.json…* checks the file. If it was made under
 another path (a CI runner, a container, another machine) and the same sources
 are in the workspace folder, it offers a copy with the paths moved, written to
@@ -518,12 +522,27 @@ locally, so the remote host needs no Graphviz.
 
 1. Connect to the host with Remote-SSH and open the project folder there.
 2. Install CSA Inspector **on the SSH host**: build the `.vsix` in a checkout on
-   the host (README, step 1) and run `code --install-extension csa-inspector.vsix`
+   the host (README, step 1) and run `code --install-extension csa-inspector.vsix --force`
    in a terminal of the Remote-SSH window, or run *Extensions: Install from
    VSIX...* there. The Extensions view shows it under "SSH: <host>".
 3. The extension finds the host's clang on its own (see [Which clang](#which-clang)).
-   To debug another one, for example `~/llvm-project/build/bin/clang`, set
-   `csaInspector.clangPath` in the *Remote* settings tab.
+   To debug another one, for example `~/llvm-project/build`, type it into the
+   *clang* field of the Options tab's Toolchain section. It is saved in the
+   host's *Remote* settings, not on your own machine.
+
+### Updating
+
+```sh
+cd ~/extention-viewer-for-CSA && git pull --ff-only && scripts/install-vscode-server.sh
+```
+
+Then reload the window (*Developer: Reload Window*): a window keeps running the
+version it started with. Each commit packs as its own version
+(`0.1.<number of commits>`), so VS Code keeps the old one for the open windows
+and marks the extension as waiting for a reload. When an update arrives under
+an open window, a notice with *Reload Window* says so. If the same version was
+installed again over the running one, a panel opened afterwards says it above
+its tabs, because its buttons may not respond until the reload.
 
 ## Which clang
 
@@ -557,8 +576,26 @@ takes:
 
 The *Toolchain* section at the top of the Options tab says which clang is in
 use, where it was found, and what kept the others from being picked. To use
-another one, set `csaInspector.clangPath` (`~` is your home directory); a clang
-you name is used as it is.
+another one:
+
+* type its path, or the LLVM folder it is in (`~/Tools/LLVM-19.1.7-Linux-X64`,
+  `~/llvm-project/build`), into the **clang** field and press *Use & check*;
+* or pick it with *Browse…*;
+* or click one of the clangs under *Also on this machine*.
+
+![Toolchain section of the Options tab with the clang field](images/toolchain.png)
+
+A clang that starts is saved in `csaInspector.clangPath`, checked, and the panel
+re-runs with it. One that can't start is not saved, and the field says why.
+*Find automatically* clears the setting. A clang you name is used as it is,
+also when another one on the machine can do more. Its own
+`clang-extdef-mapping` goes with it: a `csaInspector.extdefMappingPath` naming
+another one is cleared.
+
+The setting is kept with the machine the clang is on: the *Remote* settings of
+the SSH host in a Remote-SSH window, your *User* settings in a local one. If
+the workspace's or the folder's settings already name a clang, the field
+changes it there.
 
 **CSA Inspector: Check Toolchain** (also at the top of the Options tab, and in a
 header badge when something is missing) checks that clang starts and analyzes,
@@ -576,7 +613,7 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 
 | Setting | Default | |
 | --- | --- | --- |
-| `csaInspector.clangPath` | *(found)* | clang to run (on the remote host under Remote-SSH); empty: [found on the machine](#which-clang) |
+| `csaInspector.clangPath` | *(found)* | clang to run, or its LLVM folder (on the remote host under Remote-SSH); empty: [found on the machine](#which-clang). The Toolchain section's *clang* field sets it |
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
 | `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |

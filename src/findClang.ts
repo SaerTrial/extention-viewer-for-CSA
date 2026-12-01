@@ -135,6 +135,20 @@ export function clangCandidates(m: FindEnv = machineEnv()): ClangCandidate[] {
 }
 
 /**
+ * The clang a path names: the binary itself, or the one in an LLVM folder
+ * (`<dir>/bin/clang`, or `<dir>/clang` for its bin directory).
+ */
+export function clangIn(named: string, m: FindEnv = machineEnv()): string {
+  const dir = named.replace(/[\\/]+$/, '');
+  const sep = m.platform === 'win32' ? '\\' : '/';
+  const exe = m.platform === 'win32' ? '.exe' : '';
+  if (!dir || !(dir.includes('/') || dir.includes('\\'))) {
+    return named; // a bare name: PATH decides
+  }
+  return [`${dir}${sep}bin${sep}clang${exe}`, `${dir}${sep}clang${exe}`].find((p) => m.exists(p)) ?? named;
+}
+
+/**
  * The clang-extdef-mapping that goes with a clang: next to it under the same
  * version suffix (clang-18 → clang-extdef-mapping-18), next to the binary the
  * clang is a link to, else the one on PATH.
@@ -179,7 +193,7 @@ export interface ClangChoice {
 }
 
 export interface FindOptions {
-  /** A clang the user named (a setting, --clang): used as it is. */
+  /** A clang the user named (a setting, --clang), or the LLVM folder it is in: used as it is. */
   named?: { clang: string; from: string };
   /** A clang-extdef-mapping the user named. */
   extdef?: string;
@@ -211,8 +225,9 @@ export async function findClang(opts: FindOptions = {}): Promise<ClangChoice | u
   if (opts.named || env) {
     // $CSA_EXTDEF goes with $CSA_CLANG, not with a clang named some other way.
     const named = opts.named ?? { clang: env!, from: '$CSA_CLANG' };
-    const extdef = opts.extdef || (!opts.named && m.env.CSA_EXTDEF?.trim()) || extdefFor(named.clang, m);
-    return { clang: named.clang, extdef, from: named.from, found: false, report: await check(named.clang, extdef), passedOver: [] };
+    const clang = clangIn(named.clang, m); // an LLVM folder names the clang in it
+    const extdef = opts.extdef || (!opts.named && m.env.CSA_EXTDEF?.trim()) || extdefFor(clang, m);
+    return { clang, extdef, from: named.from, found: false, report: await check(clang, extdef), passedOver: [] };
   }
   let best: { choice: ClangChoice; score: number } | undefined;
   const tried: { clang: string; report: ToolchainReport }[] = [];

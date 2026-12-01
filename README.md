@@ -20,16 +20,15 @@ clang 15 or newer, and [Bear](https://github.com/rizsotto/Bear) for the example.
 git clone https://github.com/SaerTrial/extention-viewer-for-CSA ~/extention-viewer-for-CSA
 cd ~/extention-viewer-for-CSA
 npm install
-npm run compile
-npx --yes @vscode/vsce@3 package --no-dependencies -o csa-inspector.vsix
-code --install-extension csa-inspector.vsix
+npm run package
+code --install-extension csa-inspector.vsix --force
 ```
 
 Reload the VS Code window. If `code` is not on your PATH, run *Extensions:
 Install from VSIX…* in VS Code and pick `csa-inspector.vsix`.
 
-The extension finds clang on its own. To use another one, see
-[Which clang](docs/features.md#which-clang).
+The extension finds clang on its own. To use another one, type its path into
+the Options tab's Toolchain section: see [Which clang](docs/features.md#which-clang).
 
 ### 2. Get compile commands for zlib
 

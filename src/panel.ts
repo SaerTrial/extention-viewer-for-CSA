@@ -161,6 +161,9 @@ export class InspectorPanel {
   private ready = false;
   private pending: unknown[] = [];
 
+  /** Stamps of the extension's files: as this window loaded them, and as they are on disk now. */
+  static build: (() => { started: string; disk: string }) | undefined;
+
   static init(ctx: vscode.ExtensionContext) {
     InspectorPanel.ctx = ctx;
   }
@@ -208,6 +211,7 @@ export class InspectorPanel {
   import { Graphviz } from '${uri('graphviz.js')}';
   window.__graphvizPromise = Graphviz.load();
 </script>
+<script nonce="${nonce}">window.__csaHost = ${JSON.stringify(InspectorPanel.build?.() ?? null)};</script>
 <script nonce="${nonce}" src="${uri('main.js')}"></script>
 </body>
 </html>`;

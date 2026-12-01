@@ -12,14 +12,13 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 npm ci --no-audit --no-fund
-npm run compile
-npx --yes @vscode/vsce@3 package --no-dependencies -o csa-inspector.vsix
+npm run package   # compiles, and gives each commit its own version (scripts/package.js)
 vsix="$PWD/csa-inspector.vsix"
 
 # Inside a VS Code integrated terminal, `code` talks to the server directly.
 if [ -n "${VSCODE_IPC_HOOK_CLI:-}" ] && command -v code >/dev/null 2>&1; then
   code --install-extension "$vsix" --force
-  echo "Installed $vsix. Reload the VS Code window."
+  echo "Installed $vsix. Reload the VS Code window (Developer: Reload Window)."
   exit 0
 fi
 
@@ -27,7 +26,7 @@ fi
 server="$(ls -t "$HOME"/.vscode-server/cli/servers/*/server/bin/code-server "$HOME"/.vscode-server/bin/*/bin/code-server 2>/dev/null | head -1 || true)"
 if [ -n "$server" ]; then
   "$server" --install-extension "$vsix" --force
-  echo "Installed $vsix with $server. Reload the VS Code window."
+  echo "Installed $vsix with $server. Reload the VS Code window (Developer: Reload Window)."
 elif command -v code >/dev/null 2>&1; then
   # No server: this is the machine VS Code itself runs on.
   code --install-extension "$vsix" --force

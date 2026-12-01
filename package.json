@@ -112,8 +112,9 @@
       "properties": {
         "csaInspector.clangPath": {
           "type": "string",
+          "scope": "machine-overridable",
           "default": "",
-          "description": "clang used for analysis (on the remote host when using Remote-SSH). Empty: the extension looks on PATH, in the usual install places and for an LLVM unpacked in your home directory or /opt, and takes the clang that can do the most (the Options tab shows which). Set it to use another one, such as your own build: ~/llvm-project/build/bin/clang."
+          "description": "clang used for analysis (on the remote host when using Remote-SSH). Empty: the extension looks on PATH, in the usual install places and for an LLVM unpacked in your home directory or /opt, and takes the clang that can do the most (the Options tab shows which). Set it to use another one: the binary or its LLVM folder, such as ~/llvm-project/build. The Toolchain section of the Options tab sets it for you."
         },
         "csaInspector.compileCommandsPath": {
           "type": "string",
@@ -171,6 +172,7 @@
         },
         "csaInspector.extdefMappingPath": {
           "type": "string",
+          "scope": "machine-overridable",
           "default": "",
           "description": "clang-extdef-mapping binary, for CTU (same LLVM version as the clang). Empty: the one next to the clang, else the one on PATH."
         },
@@ -188,7 +190,7 @@
     "watch": "tsc -watch -p .",
     "test": "npm run compile && node --test out/test/*.test.js",
     "vscode:prepublish": "npm run compile",
-    "package": "npx @vscode/vsce package"
+    "package": "node scripts/package.js"
   },
   "devDependencies": {
     "@hpcc-js/wasm-graphviz": "^1.30.0",

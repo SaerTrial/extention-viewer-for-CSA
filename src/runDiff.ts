@@ -35,6 +35,8 @@ export interface RunChanges {
   summary: string;
   /** Why the changed options left the result alone, when that can be told. */
   hint?: string;
+  /** What the re-run uses now when it was not started for an option: another compile database. */
+  using?: string;
 }
 
 const LOOP_OPTIONS = new Set(['unroll-loops', 'widen-loops', 'cfg-loopexit']);

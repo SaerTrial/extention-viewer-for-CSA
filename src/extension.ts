@@ -15,12 +15,13 @@ import {
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
-import { mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
+import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
 import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps';
 import { CtuIndex, buildCtuIndex, readCtuIndex } from './ctu';
 import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
-import { findClang } from './findClang';
+import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
+import { installStamp, staleInstall, Stale } from './install';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
@@ -132,13 +133,40 @@ function pathSetting(name: string): string {
   return v === '~' || v.startsWith('~/') ? path.join(os.homedir(), v.slice(1)) : v;
 }
 
+/** The clang csaInspector.clangPath names: the binary, or the one in an LLVM folder; '' when it is not set. */
+function namedClang(): string {
+  const v = pathSetting('clangPath');
+  return v ? clangIn(v) : '';
+}
+
+/** Where a setting is set now (the workspace or its folder), else the user's settings: the SSH host's under Remote-SSH. */
+function settingPlace(name: string): { target: vscode.ConfigurationTarget; where: string } {
+  const i = settings().inspect<string>(name);
+  if (i?.workspaceValue !== undefined) {
+    return { target: vscode.ConfigurationTarget.Workspace, where: "this workspace's settings" };
+  }
+  if (i?.workspaceFolderValue !== undefined) {
+    return { target: vscode.ConfigurationTarget.WorkspaceFolder, where: "this folder's settings" };
+  }
+  return { target: vscode.ConfigurationTarget.Global, where: vscode.env.remoteName ? 'the Remote settings' : 'your User settings' };
+}
+
+/** The report with what the panel's clang field shows: the clangs on this machine, and where the setting is. */
+function panelToolchain(r: ToolchainReport): ToolchainReport {
+  return {
+    ...r,
+    candidates: clangCandidates().map((c) => ({ path: c.path, from: c.from })),
+    setting: pathSetting('clangPath') ? settingPlace('clangPath').where : undefined,
+  };
+}
+
 /**
  * Settle which clang runs: csaInspector.clangPath when set, else $CSA_CLANG, else
  * the most capable one found on this machine (findClang.ts). Everything that
  * runs clang awaits this first; readConfig() then reads the result.
  */
 async function ensureClang(force = false): Promise<void> {
-  const named = pathSetting('clangPath');
+  const named = namedClang();
   const extdef = pathSetting('extdefMappingPath');
   const key = [named, extdef, process.env.CSA_CLANG ?? '', process.env.CSA_EXTDEF ?? '', process.env.PATH ?? ''].join('|');
   if (!force && clangChoice?.key === key) {
@@ -190,7 +218,7 @@ function readConfig(file?: string): RunnerConfig {
   const root = rootFor(file);
   const fromOptions = safeLoadOptions(root).compileCommands;
   return {
-    clangPath: pathSetting('clangPath') || clangChoice?.clang || 'clang',
+    clangPath: namedClang() || clangChoice?.clang || 'clang',
     extraArgs: c.get<string[]>('extraArgs', []),
     pathCheckers: c.get<string[]>('pathSensitiveCheckers', ['core', 'debug.ExprInspection']),
     compileCommands: c.get<string>('compileCommandsPath') || fromOptions || undefined,
@@ -247,6 +275,72 @@ async function getToolchain(file?: string, force = false): Promise<ToolchainRepo
   return report;
 }
 
+/**
+ * The Toolchain section's clang field: check the clang a path names (the binary
+ * or an LLVM folder) and, when it starts, save it in csaInspector.clangPath. An
+ * empty path clears the setting, and the clang is looked for again.
+ */
+async function useClang(input: string) {
+  const panel = InspectorPanel.current;
+  const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const before = readConfig(file).clangPath;
+  const raw = input.trim();
+  const place = settingPlace('clangPath');
+  let value: string | undefined;
+  if (raw) {
+    const clang = clangIn(raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw);
+    let isDir = false;
+    try {
+      isDir = fs.statSync(clang).isDirectory();
+    } catch {
+      // not there: the check below says so
+    }
+    const report = isDir
+      ? undefined
+      : await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'CSA Inspector: checking clang' }, () => checkToolchain(clang, extdefFor(clang)));
+    if (!report?.clangVersion) {
+      const why = isDir ? `No clang in ${clang} (looked for bin/clang and clang).` : (report?.problems[0]?.text.replace(/ Set csaInspector\.clangPath.*$/, '') ?? `${clang} can't run.`);
+      panel?.send({ type: 'clangRejected', text: why });
+      return;
+    }
+    value = clang;
+  }
+  try {
+    await settings().update('clangPath', value, place.target);
+    // The clang-extdef-mapping next to the clang goes with it: a setting that names another one would not match.
+    if (pathSetting('extdefMappingPath')) {
+      await settings().update('extdefMappingPath', undefined, settingPlace('extdefMappingPath').target);
+    }
+  } catch (e) {
+    panel?.send({ type: 'clangRejected', text: `Can't save csaInspector.clangPath in ${place.where}: ${(e as Error).message}` });
+    return;
+  }
+  toolchainCache = undefined;
+  const r = await getToolchain(file, true);
+  panel?.send({ type: 'toolchain', toolchain: panelToolchain(r) });
+  if (last && readConfig(file).clangPath !== before) {
+    await inspect(last.uri, last.fn, { rerun: true }); // the views on screen came from the other clang; the change bar names both
+  }
+}
+
+/** Browse… next to the clang field: pick the binary or its LLVM folder. */
+async function browseClang() {
+  const now = readConfig().clangPath;
+  const picked = await vscode.window.showOpenDialog({
+    title: 'clang to analyze with: the binary, or its LLVM folder',
+    openLabel: 'Use',
+    canSelectFiles: true,
+    canSelectFolders: true,
+    canSelectMany: false,
+    defaultUri: path.isAbsolute(now) ? vscode.Uri.file(path.dirname(now)) : undefined,
+  });
+  if (picked?.length) {
+    await useClang(picked[0].fsPath);
+  } else {
+    InspectorPanel.current?.send({ type: 'clangRejected', text: '' });
+  }
+}
+
 /** "CSA Inspector: Check Toolchain": re-check and say what is missing. */
 async function checkToolchainCmd() {
   const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
@@ -254,7 +348,7 @@ async function checkToolchainCmd() {
     { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: checking clang' },
     () => getToolchain(file, true),
   );
-  InspectorPanel.current?.send({ type: 'toolchain', toolchain: r });
+  InspectorPanel.current?.send({ type: 'toolchain', toolchain: panelToolchain(r) });
   const errors = r.problems.filter((p) => p.level === 'error');
   const details = 'Show details';
   const pick = errors.length
@@ -677,7 +771,7 @@ function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSu
 async function inspect(
   uri: vscode.Uri,
   fn: string | undefined,
-  opts: { tab?: string; rerun?: boolean; focusNote?: string } = {},
+  opts: { tab?: string; rerun?: boolean; focusNote?: string; using?: string } = {},
 ) {
   const file = uri.fsPath;
   const r = getRunner(file);
@@ -829,6 +923,9 @@ async function inspect(
             errors: unlocatedErrors(eg.stderr).map((e) => e.message),
           }))
         : undefined;
+      if (changes && opts.using) {
+        changes.using = opts.using;
+      }
 
       const model: InspectorModel = {
         file,
@@ -855,7 +952,7 @@ async function inspect(
         },
         functions,
         initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
-        toolchain: tc,
+        toolchain: panelToolchain(tc),
         alerts,
         changes,
         egraph: egraphModel,
@@ -1415,7 +1512,7 @@ async function describeCompileDb(root: string, entries: CompileEntry[]): Promise
       a.added.forEach((x) => added.add(x));
     }),
   );
-  const parts = [`${sum.files} file${sum.files === 1 ? '' : 's'} (${sum.compilers.slice(0, 3).map(([c, n]) => `${c}: ${n}`).join(', ')}).`];
+  const parts = [compileDbHeadline(sum)];
   if (dropped.size) {
     const list = [...dropped];
     parts.push(
@@ -1446,12 +1543,31 @@ async function afterCompileDb(root: string, dbPath: string) {
   }
   await useCompileDb(root, dbPath);
   clearAdaptCache();
+  // What the panel shows came from the old commands: run it again with the new ones.
+  const rerun = last && InspectorPanel.isOpen() ? inspect(last.uri, last.fn, { rerun: true, using: shown }).catch((e) => output.appendLine(`[compile db] re-run failed: ${e}`)) : undefined;
   const d = await describeCompileDb(root, parsed.entries);
-  const msg = `CSA Inspector: ${shown}: ${d.text}`;
+  const msg = `CSA Inspector: now using ${shown}: ${d.text}`;
   const pick = await (d.warn ? vscode.window.showWarningMessage(msg, 'Open TU…') : vscode.window.showInformationMessage(msg, 'Open TU…'));
+  await rerun;
   if (pick) {
     await openFromCompileDb();
   }
+}
+
+/** Files named like a compile database in a folder (zlib/new_compile_commands.json), nearest first; not the CTU index's own copy. */
+async function compileDbsIn(root: string): Promise<string[]> {
+  let uris: vscode.Uri[] = [];
+  try {
+    uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*compile_commands*.json'), '**/{node_modules,.git,.csa-ctu}/**', 50);
+  } catch {
+    // no search: the file dialog is still there
+  }
+  const ctu = path.resolve(root, settings().get<string>('ctuDir', '.csa-ctu')) + path.sep;
+  const depth = (p: string) => path.relative(root, p).split(path.sep).length;
+  return uris
+    .map((u) => u.fsPath)
+    .filter((p) => !path.resolve(p).startsWith(ctu))
+    .sort((a, b) => depth(a) - depth(b) || a.localeCompare(b));
 }
 
 /**
@@ -1464,19 +1580,40 @@ async function importCompileDb() {
   if (!root) {
     return;
   }
-  const picked = await vscode.window.showOpenDialog({
-    title: 'compile_commands.json to analyze with',
-    defaultUri: vscode.Uri.file(root),
-    canSelectFiles: true,
-    canSelectFolders: false,
-    canSelectMany: false,
-    filters: { 'Compilation database': ['json'] },
-    openLabel: 'Use',
-  });
-  if (!picked?.length) {
-    return;
+  // The databases in the folder first: one click instead of a path to type.
+  let dbPath: string | undefined;
+  const found = await compileDbsIn(root);
+  if (found.length) {
+    const now = currentCompileDb(root);
+    const items: (vscode.QuickPickItem & { file?: string })[] = found.map((p) => ({
+      label: path.relative(root, p).split(path.sep).join('/'),
+      description: now && path.resolve(now) === path.resolve(p) ? 'in use' : undefined,
+      file: p,
+    }));
+    const pick = await vscode.window.showQuickPick([...items, { label: 'Browse…', description: 'another file' }], {
+      title: 'compile_commands.json to analyze with',
+      placeHolder: `Found in ${path.basename(root)}`,
+    });
+    if (!pick) {
+      return;
+    }
+    dbPath = pick.file;
   }
-  let dbPath = picked[0].fsPath;
+  if (!dbPath) {
+    const picked = await vscode.window.showOpenDialog({
+      title: 'compile_commands.json to analyze with',
+      defaultUri: vscode.Uri.file(root),
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: false,
+      filters: { 'Compilation database': ['json'] },
+      openLabel: 'Use',
+    });
+    if (!picked?.length) {
+      return;
+    }
+    dbPath = picked[0].fsPath;
+  }
   let text: string;
   try {
     text = fs.readFileSync(dbPath, 'utf8');
@@ -1603,7 +1740,41 @@ async function gotoFunction(name: string) {
   vscode.window.showInformationMessage(`CSA Inspector: could not find a definition of "${name}".`);
 }
 
+/** The files this extension host was loaded from, to notice a reinstall under an open window. */
+let startedFrom: { dir: string; stamp: string } | undefined;
+let staleSeen: { at: number; stale?: Stale } = { at: 0 };
+let staleTold = 0;
+
+/**
+ * After an update, this window still runs the old code until it is reloaded.
+ * When the files were replaced in place, a panel opened since has the new page
+ * and some of its clicks do nothing. Say so, with the way out.
+ */
+function warnIfStale() {
+  if (!startedFrom) {
+    return;
+  }
+  const now = Date.now();
+  if (now - staleSeen.at > 3000) {
+    staleSeen = { at: now, stale: staleInstall(startedFrom.dir, startedFrom.stamp) };
+  }
+  const stale = staleSeen.stale;
+  if (!stale || now - staleTold < 5 * 60_000) {
+    return;
+  }
+  staleTold = now;
+  const text =
+    stale.why === 'newer'
+      ? `CSA Inspector ${stale.version} is installed. Reload the window to use it.`
+      : 'CSA Inspector was updated while this window was open. Reload the window: until then parts of the panel may not respond.';
+  output.appendLine(`[install] ${text}`);
+  void vscode.window
+    .showWarningMessage(text, 'Reload Window')
+    .then((pick) => (pick ? vscode.commands.executeCommand('workbench.action.reloadWindow') : undefined));
+}
+
 async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
+  warnIfStale();
   await ensureClang();
   switch (msg.type) {
     case 'reveal': {
@@ -1766,6 +1937,15 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'checkToolchain':
       await checkToolchainCmd();
       break;
+    case 'setClang':
+      await useClang(String(msg.path ?? ''));
+      break;
+    case 'browseClang':
+      await browseClang();
+      break;
+    case 'reloadWindow':
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      break;
     case 'setTrim':
       trimOverride = !!msg.value;
       if (last) {
@@ -1795,6 +1975,12 @@ export function activate(context: vscode.ExtensionContext) {
   output = vscode.window.createOutputChannel('CSA Inspector');
   context.subscriptions.push(diagnostics, output);
   InspectorPanel.init(context);
+  // Not under F5: there the files change with every build, and the developer knows.
+  if (context.extensionMode !== vscode.ExtensionMode.Development) {
+    startedFrom = { dir: context.extensionPath, stamp: installStamp(context.extensionPath) };
+  }
+  // The page gets both stamps: when they differ, it was opened after a reinstall.
+  InspectorPanel.build = () => ({ started: startedFrom?.stamp ?? '', disk: startedFrom ? installStamp(startedFrom.dir) : '' });
 
   const inspectCmd = (forcePick: boolean) => async () => {
     const ed = activeSource();
@@ -1810,6 +1996,7 @@ export function activate(context: vscode.ExtensionContext) {
   // Every command may run clang: settle which one first.
   const command = (name: string, run: () => unknown) =>
     vscode.commands.registerCommand(name, async () => {
+      warnIfStale();
       await ensureClang();
       return run();
     });

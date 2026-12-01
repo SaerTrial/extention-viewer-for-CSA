@@ -289,3 +289,7 @@ button.small { padding: 0 6px; font-size: 90%; margin: 0 0 0 4px; }
 
 /* Options: what Import setup… loaded into the form. */
 .pane.options .note.imported { margin: 6px 0; }
+
+/* Toolchain: the clang field. */
+.clang-pick input { flex: 1 1 320px; min-width: 200px; max-width: 760px; }
+details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin: 4px 0; }

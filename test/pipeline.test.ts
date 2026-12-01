@@ -18,7 +18,8 @@ import {
   splitCommand,
   type CompileEntry,
 } from '../src/clangRunner';
-import { mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/compileDb';
+import { compileDbHeadline, mapCompileDb, mapPath, parseCompileDb, suggestPathMap, summarizeCompileDb } from '../src/compileDb';
+import { installStamp, newerInstall, parseInstallDir, staleInstall } from '../src/install';
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
@@ -27,7 +28,7 @@ import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainN
 import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
-import { clangCandidates, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
+import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { describeOptionSet, enumValues, effectiveOptions, fitSetup, makeSetup, mergeOptionSets, numericDefault, parseAnalyzerConfigHelp, parseSetup } from '../src/options';
 import {
@@ -1757,6 +1758,31 @@ describe('finding clang', () => {
     assert.match(toolchainSummary({ ...found!.report, from: found!.from, found: true, passedOver: found!.passedOver }), /found in ~\/Tools\/LLVM-19\.1\.7-Linux-X64\n {2}not picked: \/usr\/bin\/clang \(no exploded graph dump, no clang-extdef-mapping\)/);
   });
 
+  it('takes an LLVM folder where a clang is named', async () => {
+    const llvm = '/home/me/Tools/LLVM-19.1.7-Linux-X64';
+    const m = machine({
+      [llvm]: true,
+      [`${llvm}/bin/clang`]: true,
+      [`${llvm}/bin/clang-extdef-mapping`]: true,
+      '/home/me/llvm-project/build/bin/clang': true,
+      '/home/me/Tools/ghidra': true,
+    }, { PATH: '/usr/bin', HOME: '/home/me' });
+    assert.equal(clangIn(llvm, m), `${llvm}/bin/clang`);
+    assert.equal(clangIn(`${llvm}/`, m), `${llvm}/bin/clang`);
+    assert.equal(clangIn('/home/me/llvm-project/build/bin', m), '/home/me/llvm-project/build/bin/clang'); // the bin folder itself
+    assert.equal(clangIn(`${llvm}/bin/clang`, m), `${llvm}/bin/clang`); // a binary stays
+    assert.equal(clangIn('clang-18', m), 'clang-18'); // a bare name: PATH decides
+    assert.equal(clangIn('/home/me/Tools/ghidra', m), '/home/me/Tools/ghidra'); // no clang in it: left for the check to refuse
+    assert.equal(clangIn('C:\\LLVM', machine({ 'C:\\LLVM\\bin\\clang.exe': true }, {}, 'win32')), 'C:\\LLVM\\bin\\clang.exe');
+
+    // In a setting and in $CSA_CLANG alike, with the clang-extdef-mapping next to it.
+    const check = async (clang: string) => report(clang, {});
+    const set = await findClang({ machine: m, check, named: { clang: llvm, from: 'csaInspector.clangPath' } });
+    assert.deepEqual([set?.clang, set?.extdef, set?.from, set?.found], [`${llvm}/bin/clang`, `${llvm}/bin/clang-extdef-mapping`, 'csaInspector.clangPath', false]);
+    const env = await findClang({ machine: { ...m, env: { ...m.env, CSA_CLANG: llvm } }, check });
+    assert.deepEqual([env?.clang, env?.from], [`${llvm}/bin/clang`, '$CSA_CLANG']);
+  });
+
   it('pairs a clang with the clang-extdef-mapping next to it', () => {
     const m = machine(ubuntu, { PATH: '/usr/bin' });
     assert.equal(extdefFor('/usr/bin/clang-17', m), '/usr/bin/clang-extdef-mapping-17');
@@ -1821,6 +1847,54 @@ describe('finding clang', () => {
     }
     assert.ok(found.found && path.isAbsolute(found.clang), found.clang);
     assert.ok(found.report.canAnalyze, JSON.stringify(found.report.problems));
+  });
+});
+
+describe('an update under an open window', () => {
+  it('reads the extension and version from an install folder', () => {
+    assert.deepEqual(parseInstallDir('saertrial.csa-inspector-0.1.36'), { id: 'saertrial.csa-inspector', version: [0, 1, 36] });
+    assert.deepEqual(parseInstallDir('SaerTrial.csa-inspector-0.1.36-linux-x64'), { id: 'saertrial.csa-inspector', version: [0, 1, 36] });
+    assert.equal(parseInstallDir('extention-viewer-for-CSA'), undefined); // a checkout run with F5
+    const dirs = ['saertrial.csa-inspector-0.1.9', 'saertrial.csa-inspector-0.1.36', 'ms-vscode.cpptools-1.20.5', 'other.csa-inspector-9.0.0', '.obsolete'];
+    assert.equal(newerInstall('saertrial.csa-inspector-0.1.36', dirs), undefined);
+    assert.equal(newerInstall('saertrial.csa-inspector-0.1.9', dirs), 'saertrial.csa-inspector-0.1.36'); // 36 > 9, not as text
+    assert.equal(newerInstall('saertrial.csa-inspector-0.1.36', [...dirs, 'saertrial.csa-inspector-0.2.0']), 'saertrial.csa-inspector-0.2.0');
+    assert.equal(newerInstall('extention-viewer-for-CSA', dirs), undefined);
+  });
+
+  it('notices files replaced in place, and a newer version next to the running one', () => {
+    const exts = fs.mkdtempSync(path.join(work, 'extensions-'));
+    const install = (version: string, page: string) => {
+      const dir = path.join(exts, `saertrial.csa-inspector-${version}`);
+      fs.mkdirSync(path.join(dir, 'out', 'src'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'media'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version }));
+      fs.writeFileSync(path.join(dir, 'out', 'src', 'extension.js'), '// host');
+      fs.writeFileSync(path.join(dir, 'media', 'main.js'), page);
+      return dir;
+    };
+    const dir = install('0.1.36', '// page');
+    const started = installStamp(dir);
+    assert.equal(staleInstall(dir, started), undefined);
+
+    // The next version goes into its own folder: the running one keeps working, an update waits.
+    install('0.1.37', '// page 2');
+    assert.deepEqual(staleInstall(dir, started), { why: 'newer', version: '0.1.37' });
+    fs.rmSync(path.join(exts, 'saertrial.csa-inspector-0.1.37'), { recursive: true });
+    assert.equal(staleInstall(dir, started), undefined);
+
+    // The same version installed again replaces the files: a panel opened now gets a page the running code does not know.
+    install('0.1.36', '// page with a new button');
+    assert.notEqual(installStamp(dir), started);
+    assert.deepEqual(staleInstall(dir, started), { why: 'replaced' });
+  });
+
+  it('gives each commit its own version', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { buildVersion } = require(path.join(root, 'scripts', 'package.js')) as { buildVersion: (base: string, commits: number) => string };
+    assert.equal(buildVersion('0.1.0', 36), '0.1.36');
+    assert.equal(buildVersion('0.2.0', 140), '0.2.140');
+    assert.equal(buildVersion('0.1.0', NaN), '0.1.0'); // no git: package.json's own
   });
 });
 
@@ -2197,6 +2271,11 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     assert.equal(suggestPathMap(moved, fixtures, fs.existsSync), undefined);
     const sum = summarizeCompileDb(entries, fs.existsSync, (e) => compileEntryCommand(e).compiler);
     assert.deepEqual([sum.files, sum.compilers, sum.missingCount, sum.missingDirs], [2, [['gcc', 2]], 2, ['/builds/ci/project']]);
+    assert.equal(compileDbHeadline(sum), '2 files (gcc).');
+    // A build that compiles each file twice (static and -fPIC), and one with two compilers.
+    assert.equal(compileDbHeadline({ ...sum, entries: 34, files: 17, compilers: [['clang', 34]] }), '34 commands for 17 files (clang).');
+    assert.equal(compileDbHeadline({ ...sum, entries: 17, files: 17, compilers: [['gcc', 15], ['clang', 2]] }), '17 files (gcc: 15, clang: 2).');
+    assert.equal(compileDbHeadline({ ...sum, entries: 1, files: 1, compilers: [] }), '1 file.');
     assert.match((parseCompileDb('{}') as { error: string }).error, /array/);
     assert.match((parseCompileDb('[{"file":"a.c"}]') as { error: string }).error, /entry 1/);
     assert.match((parseCompileDb('[') as { error: string }).error, /JSON/);

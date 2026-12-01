@@ -23,7 +23,7 @@ it by its path. It needs Node.js 20+ and a built checkout of this repository
 | `--compiler NAME` | the compiler the build used: a toolchain with a rules file (`gcc`, the default: gcc, g++, cc, c++ and cross gccs; or one your `--rules` file names), `any` (every command, each with the rules of its own compiler), or part of a compiler name (`arm-none-eabi`). Other commands are copied as they are, and the report counts them |
 | `--out FILE` | where to write (default: standard output; the report goes to standard error) |
 | `--check` | then run `clang -fsyntax-only` on every entry and list what still fails (exit status 1 if anything does) |
-| `--clang PATH` | the clang that will analyze the project, when it is not the one found (see below) |
+| `--clang PATH` | the clang that will analyze the project, or its LLVM folder, when it is not the one found (see below) |
 | `--map FROM=TO` | replace a path prefix first, for a database made in a container or on another machine (repeatable) |
 | `--rules FILE` | your own rules to delete, replace or add flags (see below), before the checked-in ones (repeatable) |
 | `-j N` | parallel clang runs (default: CPUs) |

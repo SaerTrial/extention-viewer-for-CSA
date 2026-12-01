@@ -106,6 +106,7 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `test/pipeline.test.ts`, `test/fixtures/` | tests and their sources |
 | `examples/demo/` | a small project with one example per view, and `setup.sh` to build its `compile_commands.json` |
 | `scripts/install-vscode-server.sh` | build a `.vsix` and install it into the VS Code Server or the local VS Code |
+| `scripts/package.js` | `npm run package`: compile and pack `csa-inspector.vsix`, with the commit count as the version's last part |
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
 | `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`, clang 18) |
@@ -203,8 +204,16 @@ scripts/install-vscode-server.sh
 
 builds `csa-inspector.vsix` and installs it into the VS Code Server on this
 machine (for Remote-SSH), or into the local VS Code when there is no server. Run
-it on the machine that runs clang. To build only the package:
-`npx @vscode/vsce package`.
+it on the machine that runs clang, then reload the window. To build only the
+package: `npm run package`.
+
+`package.json` stays at `0.1.0`. `scripts/package.js` packs each commit as
+`0.1.<number of commits>` (`vsce package <version> --no-update-package-json`),
+so an update is a new version to VS Code: it goes into its own folder, the open
+windows keep the old one until they reload, and VS Code marks the extension as
+waiting for a reload. Packing uncommitted changes gives the same version as the
+commit, which installs over the running files; `src/install.ts` notices that
+and the panel asks for a reload.
 
 ## Conventions
 

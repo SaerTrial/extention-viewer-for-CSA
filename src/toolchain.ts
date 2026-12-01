@@ -33,6 +33,10 @@ export interface ToolchainReport {
   found?: boolean;
   /** Other clangs found on the machine, and what kept each from being picked. */
   passedOver?: { clang: string; why: string }[];
+  /** For the panel's clang field: every clang found on the machine, and where. */
+  candidates?: { path: string; from: string }[];
+  /** For the panel: which settings hold csaInspector.clangPath ("the Remote settings"), when it is set. */
+  setting?: string;
 }
 
 interface Run {

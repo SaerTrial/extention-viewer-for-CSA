@@ -6,6 +6,12 @@
   const vscode = acquireVsCodeApi();
   const app = document.getElementById('app');
 
+  // The extension's build stamps, from the page's HTML: as this window loaded the
+  // extension, and as its files were when the panel opened. Missing: the code
+  // running is older than this page.
+  const HOST = window.__csaHost;
+  const STALE_HOST = !HOST || HOST.started !== HOST.disk;
+
   const S = {
     model: null,
     tab: 'callgraph',
@@ -439,11 +445,21 @@
       a.action === 'buildCtu' ? [' ', link('Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
       a.action === 'options' ? [' ', link('Open Options', () => { S.tab = 'options'; render(); }), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
-    add(app, header, ...alerts, changesView(m), nav, main);
+    // The page is newer than the extension code this window runs: clicks that code doesn't know are dropped.
+    const stale = STALE_HOST ? el('div', { class: 'alert warning' },
+      el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
+      link('Reload window', () => post({ type: 'reloadWindow' })), ' (or run "Developer: Reload Window")') : null;
+    add(app, stale, header, ...alerts, changesView(m), nav, main);
     if (optionsTop) {
       const pane = app.querySelector('.pane.options');
       if (pane) pane.scrollTop = optionsTop;
     }
+  }
+
+  // A path as read from the workspace folder (zlib/new_compile_commands.json), or as is when it is elsewhere.
+  function inRoot(root, p) {
+    const r = root ? root.replace(/[\\/]+$/, '') : '';
+    return r && p.length > r.length + 1 && p.startsWith(r) && /[\\/]/.test(p[r.length]) ? p.slice(r.length + 1) : p;
   }
 
   // After a re-run of the same function: which options changed and what that did.
@@ -455,7 +471,8 @@
     return el('div', { class: 'alert info changes' },
       el('button', { class: 'close', title: 'Dismiss', onclick: () => { S.changesDismissed = c; render(); } }, '×'),
       el('div', {}, el('b', {}, `Re-ran ${c.functionName}`), ' ',
-        opts.length ? ['with ', opts.map((x, i) => [i ? ', ' : '', x]), '.'] : 'with the same options.'),
+        c.using ? ['with ', el('code', {}, c.using), opts.length ? ', ' : '.'] : null,
+        opts.length ? [c.using ? '' : 'with ', opts.map((x, i) => [i ? ', ' : '', x]), '.'] : c.using ? null : 'with the same options.'),
       c.results.length
         ? el('div', {}, el('b', {}, 'Changed: '), c.results.join(' · '), '.')
         : el('div', {}, el('b', {}, 'Same result: '), c.summary, '.', c.hint ? [' ', el('span', { class: 'hint' }, c.hint)] : null));
@@ -1424,7 +1441,7 @@
   function fold(id, title, meta, body, opts) {
     opts = opts || {};
     const saved = S.layout[foldKey(id)];
-    return el('details', { class: 'fold', id: opts.id, open: opts.forced || (saved === undefined ? !!opts.open : !!saved) || undefined },
+    return el('details', { class: 'fold' + (opts.cls ? ' ' + opts.cls : ''), id: opts.id, open: opts.forced || (saved === undefined ? !!opts.open : !!saved) || undefined },
       el('summary', { onclick: (e) => {
         if (opts.forced) return;
         S.layout[foldKey(id)] = !e.currentTarget.parentElement.open;
@@ -1623,7 +1640,7 @@
         d.imported.unknown.length ? el('span', { class: 'warn' }, ` Left out, not in this clang: ${d.imported.unknown.join(', ')}.`) : null) : null,
       o.workspaceRoot ? null : el('p', { class: 'warn' }, 'Open a folder to save options (they are stored in .vscode/csa-inspector.json).'),
       el('p', { class: 'note' },
-        'compile_commands.json: ', o.compileCommands ? el('code', {}, o.compileCommands) : el('span', { class: 'warn' }, 'not found, so this file is analyzed with no flags.'),
+        'compile_commands.json: ', o.compileCommands ? el('code', { title: o.compileCommands }, inRoot(o.workspaceRoot, o.compileCommands)) : el('span', { class: 'warn' }, 'not found, so this file is analyzed with no flags.'),
         ' ', el('span', { class: 'link', title: 'Use another compile_commands.json for this project', onclick: () => post({ type: 'importCompileDb' }) }, 'Import…'),
         o.compileCommands && !o.fromCompileDb ? el('span', { class: 'warn' }, ' This file is not in it: analyzed with no flags.') : null),
       (o.droppedFlags || []).length ? el('p', { class: 'note', title: (o.compiler ? `The command's compiler is ${o.compiler}. ` : '') + 'Left out by a rule in tools/compile-db/rules/ (for the compiler\'s toolchain, or every compiler), or because your clang rejects them. tools/compile-db/compiler_cmd_transformer.sh writes a compile_commands.json without them.' },
@@ -1747,16 +1764,36 @@
   function toolchainView(tc) {
     if (!tc) return null;
     const mark = (ok, text) => el('tr', {}, el('td', { class: ok ? 'ok' : 'no' }, ok ? '✓' : '✗'), el('td', {}, text));
-    return el('details', { class: 'fold toolchain', open: tc.problems.length ? true : undefined },
-      el('summary', {}, el('span', { class: 'fold-title' }, `Toolchain on ${tc.host}`),
-        tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'fold-count' }, 'everything the views need')),
-      el('div', { class: 'fold-body' },
-        el('p', { class: 'note mono' }, tc.clangPath, tc.clangVersion ? ` — ${tc.clangVersion}` : ''),
-        !tc.from || !tc.clangVersion ? null : el('p', { class: 'note' }, tc.found
-          ? `Found ${tc.from === 'PATH' ? 'on PATH' : 'in ' + tc.from}. Set csaInspector.clangPath to use another clang.`
-          : `Named by ${tc.from}.`),
-        (tc.passedOver || []).length ? el('p', { class: 'note' }, 'Not picked: ',
-          tc.passedOver.map((o, i) => [i ? '; ' : '', el('code', {}, o.clang), ` (${o.why})`])) : null,
+    // The clang field: a path typed, browsed to, or one of the clangs found here.
+    // The extension checks it and saves it in csaInspector.clangPath.
+    const c = S.clang || {};
+    // The section stays open afterwards: the result of the check is in it.
+    const keepOpen = () => { S.layout[foldKey('toolchain')] = true; saveLayout(); };
+    const use = (p) => { keepOpen(); S.clang = { busy: true, draft: p }; post({ type: 'setClang', path: p }); render(); };
+    const input = el('input', {
+      type: 'text', class: 'mono', spellcheck: false, value: c.draft !== undefined ? c.draft : tc.clangPath,
+      placeholder: 'clang, or its LLVM folder: ~/Tools/LLVM-19.1.7-Linux-X64',
+      oninput: (e) => { S.clang = Object.assign(S.clang || {}, { draft: e.target.value }); },
+      onkeydown: (e) => { if (e.key === 'Enter') use(e.target.value); },
+    });
+    const why = new Map((tc.passedOver || []).map((o) => [o.clang, o.why]));
+    const others = (tc.candidates || []).filter((o) => o.path !== tc.clangPath);
+    const how = tc.setting ? `Set in csaInspector.clangPath, in ${tc.setting}.`
+      : !tc.from ? '' : tc.found ? `Found ${tc.from === 'PATH' ? 'on PATH' : 'in ' + tc.from}.` : `Named by ${tc.from}.`;
+    return fold('toolchain', `Toolchain on ${tc.host}`,
+      tc.problems.length ? el('span', { class: 'warn' }, toolchainCount(tc)) : el('span', { class: 'fold-count' }, 'everything the views need'), [
+        el('div', { class: 'toolbar clang-pick' },
+          el('b', {}, 'clang'), input,
+          c.busy ? el('span', { class: 'note' }, 'Checking…') : [
+            btn('Use & check', () => use(input.value), 'primary', 'Check this clang (the binary, or the LLVM folder it is in) and use it from now on'),
+            btn('Browse…', () => { keepOpen(); S.clang = Object.assign(S.clang || {}, { busy: true }); post({ type: 'browseClang' }); render(); }),
+            tc.setting ? btn('Find automatically', () => use(''), '', 'Clear csaInspector.clangPath: take the most capable clang found on this machine') : null,
+          ]),
+        c.error ? el('p', { class: 'err' }, 'Not used: ', c.error) : null,
+        el('p', { class: 'note' }, tc.clangVersion ? tc.clangVersion + '. ' : '', how),
+        others.length ? el('p', { class: 'note' }, 'Also on this machine: ', others.map((o, i) => [i ? ' · ' : '',
+          el('span', { class: 'link mono', title: `Check and use this clang (found ${o.from === 'PATH' ? 'on PATH' : 'in ' + o.from})`, onclick: () => use(o.path) }, o.path),
+          why.has(o.path) ? ` (${why.get(o.path)})` : ''])) : null,
         tc.clangVersion ? el('table', {},
           mark(tc.canAnalyze, 'Runs the analyzer'),
           mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),
@@ -1765,7 +1802,8 @@
           mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
         tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
         el('div', { class: 'toolbar' }, btn('Check again', () => post({ type: 'checkToolchain' })),
-          el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.'))));
+          el('span', { class: 'note' }, 'Also: "CSA Inspector: Check Toolchain". Under Remote-SSH this is the SSH host\'s clang.')),
+      ], { open: tc.problems.length > 0, cls: 'toolchain' });
   }
 
   // ---------- Notes ----------
@@ -2013,8 +2051,13 @@
     } else if (msg.type === 'toolchain') {
       if (S.model) {
         S.model.toolchain = msg.toolchain;
+        S.clang = null; // checked: the field shows the clang in use again
         render();
       }
+    } else if (msg.type === 'clangRejected') {
+      // The clang typed can't run, or the file dialog was closed: nothing changed.
+      S.clang = { draft: (S.clang || {}).draft, error: msg.text || null };
+      if (S.tab === 'options') render();
     } else if (msg.type === 'tab') {
       S.tab = msg.tab;
       render();
