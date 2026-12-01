@@ -7,7 +7,8 @@
 # compile_commands.json with absolute paths, and writes .vscode/settings.json
 # (which clang to use) and .vscode/csa-inspector.json (demo analyzer options).
 # Existing .vscode files are kept unless --clang is given (settings.json) or
-# --force is given (both).
+# --force is given (both); example files new to csa-inspector.json get their
+# entry added.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,7 +19,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --clang) clang="$2"; explicit_clang=1; shift 2 ;;
     --force) force=1; shift ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) target="$1"; shift ;;
   esac
 done
@@ -101,8 +102,8 @@ if [ ! -e "$target/.vscode/settings.json" ] || [ "${explicit_clang:-0}" = 1 ] ||
 }
 JSON
 fi
-if [ ! -e "$target/.vscode/csa-inspector.json" ] || [ $force = 1 ]; then
-  cat > "$target/.vscode/csa-inspector.json" <<JSON
+options="$target/.vscode/csa-inspector.json"
+wanted="$(cat <<JSON
 {
   "defaults": {
     "analyzerConfig": {}
@@ -116,6 +117,22 @@ if [ ! -e "$target/.vscode/csa-inspector.json" ] || [ $force = 1 ]; then
   }
 }
 JSON
+)"
+added=""
+if [ ! -e "$options" ] || [ $force = 1 ]; then
+  printf '%s\n' "$wanted" > "$options"
+elif command -v node >/dev/null 2>&1; then
+  # What is saved there stays. Example files that have no entry yet get theirs.
+  added="$(printf '%s' "$wanted" | node -e '
+    const fs = require("fs");
+    const want = JSON.parse(fs.readFileSync(0, "utf8"));
+    const have = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    have.files = have.files || {};
+    const added = Object.keys(want.files).filter((f) => !(f in have.files));
+    for (const f of added) have.files[f] = want.files[f];
+    if (added.length) fs.writeFileSync(process.argv[1], JSON.stringify(have, null, 2) + "\n");
+    console.log(added.join(", "));
+  ' "$options" 2>/dev/null)" || added=""
 fi
 
 cat <<MSG
@@ -124,7 +141,8 @@ CSA Inspector demo ready in $target
   clang-extdef-mapping: ${extdef:-not found (needed only for the CTU index)}
   taint checker:        $taint
   exploded graph:       $egraph
-
+${added:+  checkers added for:   $added
+}
 Open that folder in VS Code (over Remote-SSH if this machine is remote), open
 src/buffer.c, put the cursor in fill_buffer and run "CSA Inspector: Inspect
 Function at Cursor" (Ctrl+Alt+I, or Option+Cmd+I on a Mac).
