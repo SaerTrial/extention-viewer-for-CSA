@@ -1,13 +1,13 @@
 # Clang Static Analyzer (CSA) Inspector
 
 This project builds a VS Code extension to inspect the internal states of the
-Clang Static Analyzer and its checkers. It runs the analyzer's `debug.*`
-checkers on a file of your project and shows the call graph, the CFG with
+Clang Static Analyzer and its checkers, for security analysts or checker devs to better understand what is going on.
+It analyzes a file of your project and shows the call graph, the CFG with
 liveness, the dominator trees with control and data dependencies, and the
 exploded graph with the program state at each node, as interactive views beside
 the code.
 
-It works over Remote-SSH: see [Working over SSH](docs/features.md#working-over-ssh).
+Consult [Working over SSH](docs/features.md#working-over-ssh) if needed.
 
 ## Quickstart
 
