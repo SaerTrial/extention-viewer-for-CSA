@@ -237,7 +237,9 @@ clang's dump gives a `CallEnter` point neither a callee nor a call site, so
 * A node's program state prints its stack for the node's first program point:
   `environment.items[]`, innermost first, each with `lctx_id`, `calling`
   (the qualified function name) and the `location` of its call site. An empty
-  environment prints as `null`, so not every node has one.
+  environment prints as `null`. `constructing_objects` prints the same stack
+  while an object is under construction, and that is what names an implicit
+  constructor: it has no expression of its own, so its environment stays empty.
 * `CallEnter` pushes a frame and `CallExitEnd` pops one. The dump merges chains
   of nodes into one, so a node can start in the caller and end in the callee.
 * The point after a call that was not inlined is tagged
@@ -247,8 +249,10 @@ Frames are followed along the edges from the root. A `CallEnter` opens a
 provisional frame whose call is the point before it (`PreStmt` of the call
 expression, or `PreCall` with the declaration for an implicit call such as a
 destructor). When a later node prints its stack, the provisional frames are
-unified with the ones clang names by `lctx_id`. A frame no state ever named
-keeps the call's text (a trivial base class constructor, for example).
+unified with the ones clang names by `lctx_id`. A constructor no state named
+takes its class from the `PostInitializer` point that follows a base
+initializer (`"type": "Polygon"` gives `Polygon::Polygon`). A frame that is
+still unnamed keeps the call's text, and a constructor shows as `(constructor)`.
 
 The result is `frames` (a tree; 0 is the function the analysis started in),
 `nodeFrame` (node id → its deepest frame) and `sites` (one per call expression:

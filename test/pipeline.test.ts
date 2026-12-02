@@ -25,7 +25,7 @@ import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf }
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
-import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
+import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
@@ -1285,13 +1285,43 @@ describe('calls in the exploded graph', () => {
     assert.equal(dtor!.reports, 1, 'the write in the destructor is seen');
   });
 
+  it('names the constructor of a class clang printed as a type', () => {
+    assert.equal(constructorOf('Polygon'), 'Polygon::Polygon');
+    assert.equal(constructorOf('struct Polygon'), 'Polygon::Polygon');
+    assert.equal(constructorOf('geo::Shape'), 'geo::Shape::Shape');
+    assert.equal(constructorOf('Box<int>'), 'Box<int>::Box');
+    assert.equal(constructorOf('ns::Box<std::pair<int, a::b>>'), 'ns::Box<std::pair<int, a::b>>::Box');
+    assert.equal(constructorOf('Outer<int>::Inner'), 'Outer<int>::Inner::Inner');
+    assert.equal(constructorOf('(lambda at x.cpp:3:5)'), undefined);
+  });
+
   it('nests the box of a call made inside an inlined call', async (t) => {
     const c = await callsOf(t, 'heap_object()');
     if (!c) return;
     const ctor = c.frames.find((f) => f.callee === 'geo::Square::Square')!;
     const base = c.frames.find((f) => f.parent === ctor.id)!;
     assert.ok(base, 'the base class constructor is a frame inside the constructor');
-    assert.equal(frameName(base), 'constructor');
+    // Shape's constructor is implicit: no expression inside it, so no state prints its stack with
+    // the environment. The objects under construction name it, and so does the base initializer.
+    assert.equal(frameName(base), 'geo::Shape::Shape');
+    assert.equal(frameLabel(base).split('  ·  ')[0], 'geo::Shape::Shape()');
+    const top = { top: 'heap_object' };
+    const strip = (keep: 'stack' | 'initializer' | 'neither') => ({
+      ...c.g,
+      nodes: c.g.nodes.map((n) => ({
+        ...n,
+        state: keep === 'stack' || !n.state ? n.state : { ...(n.state as object), constructing_objects: null },
+        points: keep === 'initializer' ? n.points : n.points.map((p) => (p.kind === 'PostInitializer' ? { ...p, type: undefined } : p)),
+      })),
+    });
+    const baseIn = (g: typeof c.g) => {
+      const x = egraphCalls(g, top);
+      return x.frames.find((f) => f.parent === x.frames.find((y) => y.callee === 'geo::Square::Square')!.id)!;
+    };
+    assert.equal(frameName(baseIn(strip('stack'))), 'geo::Shape::Shape', 'from the stack printed with the objects under construction');
+    assert.equal(frameName(baseIn(strip('initializer'))), 'Shape::Shape', 'from the PostInitializer of the base, which has the type as the source writes it');
+    assert.equal(frameName(baseIn(strip('neither'))), '(constructor)', 'in brackets: not a function named constructor');
+    assert.equal(frameLabel(baseIn(strip('neither'))).split('  ·  ')[0], '(constructor)');
     const dot = egraphToDot(c.g, 4, c);
     const inner = dot.indexOf(`subgraph cluster_f${base.id} `);
     const outer = dot.indexOf(`subgraph cluster_f${ctor.id} `);

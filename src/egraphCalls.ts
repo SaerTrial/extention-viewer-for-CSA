@@ -5,7 +5,11 @@
 // does give:
 //   - a node's program state prints its stack for the node's first program point
 //     ("environment": lctx_id, calling, location of the call site), unless the
-//     environment is empty;
+//     environment is empty; "constructing_objects" prints the same stack while an
+//     object is under construction, which names a constructor that has no
+//     expression of its own (an implicit one);
+//   - a PostInitializer point with the type of a base class, after that base's
+//     constructor has returned;
 //   - CallEnter and CallExitEnd points, which push and pop a frame;
 //   - the tag "ExprEngine : Conservative eval call" on the point after a call that
 //     was not inlined (its result is a fresh symbol, what it could reach is invalidated).
@@ -89,6 +93,45 @@ interface EnvItem {
   lctx_id?: number;
   calling?: string;
   location?: SourceLoc | null;
+}
+
+/**
+ * The stack a state prints, innermost frame first: with the expression values,
+ * or else with one of the lists clang prints per frame in the same way.
+ */
+function printedStack(state: unknown): EnvItem[] | undefined {
+  const s = state as { environment?: { items?: unknown } | null; [key: string]: unknown } | null;
+  if (!s) {
+    return undefined;
+  }
+  for (const list of [s.environment?.items, s.constructing_objects, s.index_of_element, s.pending_init_loops, s.pending_destructors]) {
+    if (Array.isArray(list) && list.length && typeof (list[0] as EnvItem | null)?.lctx_id === 'number') {
+      return list as EnvItem[];
+    }
+  }
+  return undefined;
+}
+
+/** "geo::Shape" → "geo::Shape::Shape", "Box<int>" → "Box<int>::Box": the constructor of a class clang printed as a type. */
+export function constructorOf(type: string): string | undefined {
+  const t = type.replace(/^(?:struct|class)\s+/, '').trim();
+  let depth = 0;
+  let start = 0;
+  let end = t.length;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === '<') {
+      if (depth++ === 0) {
+        end = i;
+      }
+    } else if (t[i] === '>') {
+      depth--;
+    } else if (depth === 0 && t.startsWith('::', i)) {
+      start = i + 2;
+      end = t.length;
+    }
+  }
+  const name = t.slice(start, end);
+  return /^[A-Za-z_]\w*$/.test(name) ? `${t}::${name}` : undefined;
 }
 
 function find(f: Frame): Frame {
@@ -209,7 +252,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
   const reached = new Set<number>();
   const blockEdges = new Map<string, [number, number]>();
   const nodeBlock: Record<string, number> = {};
-  const queue: { id: string; frame: Frame; prev?: ProgramPoint; block?: number }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
+  const queue: { id: string; frame: Frame; prev?: ProgramPoint; block?: number; returned?: Frame }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
   const visit = () => {
     for (let qi = 0; qi < queue.length; qi++) {
       const { id, frame } = queue[qi];
@@ -220,8 +263,9 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
         continue;
       }
       let cur = find(frame);
-      const env = (n.state as { environment?: { items?: EnvItem[] } | null } | null)?.environment?.items;
-      const named = Array.isArray(env) && env.length ? fromEnv(env) : undefined;
+      let returned = queue[qi].returned;
+      const stack = printedStack(n.state);
+      const named = stack ? fromEnv(stack) : undefined;
       if (named) {
         unify(cur, named);
         cur = named;
@@ -261,8 +305,17 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
           finished.set(ref.key!, f);
         }
         if (p.kind === 'CallExitEnd') {
-          cur = find(cur).parent ?? cur;
+          returned = find(cur);
+          cur = returned.parent ?? cur;
           cur = find(cur);
+        } else if (returned && p.kind === 'PostInitializer') {
+          // A base (or delegating) initializer: the constructor that just returned is that class's.
+          if (!returned.callee && typeof p.type === 'string' && /Construct|InheritedCtor/.test(returned.call?.kind ?? '')) {
+            returned.callee = constructorOf(p.type);
+          }
+          returned = undefined;
+        } else if (returned && !(p.kind === 'Statement' && /^PostStmt/.test(String(p.stmt_point_kind)))) {
+          returned = undefined;
         }
         prev = p;
       }
@@ -272,7 +325,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       }
       for (const s of succs.get(id) ?? []) {
         if (!entry.has(s)) {
-          queue.push({ id: s, frame: cur, prev, block });
+          queue.push({ id: s, frame: cur, prev, block, returned });
         }
       }
     }
@@ -393,7 +446,8 @@ export function frameName(f: EGraphFrame): string {
     return c.text;
   }
   if (/Construct|TemporaryObject|InheritedCtor/.test(c.kind)) {
-    return 'constructor';
+    // In brackets: not a function of that name.
+    return '(constructor)';
   }
   return c.text || '(call)';
 }

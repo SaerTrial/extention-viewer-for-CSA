@@ -1466,7 +1466,7 @@
     const c = f.call;
     if (!c) return '(call)';
     if (c.kind === 'destructor' || c.kind === 'implicit call') return c.text;
-    if (/Construct|TemporaryObject|InheritedCtor/.test(c.kind)) return 'constructor';
+    if (/Construct|TemporaryObject|InheritedCtor/.test(c.kind)) return '(constructor)';
     return c.text || '(call)';
   }
   const CALL_KINDS = { CallExpr: 'call', CXXMemberCallExpr: 'method call', CXXOperatorCallExpr: 'operator call', CXXConstructExpr: 'constructor', CXXTemporaryObjectExpr: 'constructor', CXXInheritedCtorInitExpr: 'constructor', CXXNewExpr: 'operator new', CXXDeleteExpr: 'operator delete', ObjCMessageExpr: 'message' };
@@ -1475,7 +1475,8 @@
   function egCallName(c, frame) {
     const ctor = /Construct|TemporaryObject|InheritedCtor/.test(c.kind);
     if (frame && frame.callee) return ctor ? `${frame.callee}(${c.text})` : frame.callee;
-    if (ctor) return `constructor(${c.text})`;
+    // No frame and no reason names the class: in brackets, not a function of that name.
+    if (ctor) return c.text ? `(constructor) ${c.text}` : '(constructor)';
     return c.text || egCallKind(c.kind);
   }
   function egLabel(n) {
