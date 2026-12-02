@@ -365,7 +365,9 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .lg-box.sink { background: #c9c9c9; }
 .lg-box.inlined { background: #b9d8bc; }
 .lg-box.opaque { background: #ecd39b; }
-.lg-box.ctu { background: #ebf5ec; border: 2px solid #d9822b; }
+.lg-box.frame { background: #ebf5ec; border: 1px solid #2e7d32; border-radius: 3px; }
+.lg-box.frame.deeper { background: #d3e7d5; }
+.lg-box.ctu { background: #ebf5ec; border: 2px solid #d9822b; border-radius: 3px; }
 .dep-list h4 { margin: 10px 0 2px; color: var(--muted); }
 .dep-list > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane > input[type=text] + .dep-list { margin-top: 6px; }

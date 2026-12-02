@@ -1245,7 +1245,12 @@
             [lgBox('sink', 'Grey'), 'sink: the path ends'],
             [lgBox('inlined', 'Green'), 'inside an inlined call'],
             [lgBox('opaque', 'Amber'), 'a call that was not inlined'],
-            frames.some((f) => f.foreign) ? [lgBox('ctu', 'Orange box'), 'inlined from another file by CTU'] : null,
+            ...(frames.length > 1 ? [
+              'Boxes',
+              [lgBox('frame', 'Green'), 'one inlined call, its callee on top'],
+              [lgBox('frame deeper', 'Darker'), 'a call made inside that call'],
+              frames.some((f) => f.foreign) ? [lgBox('ctu', 'Orange border'), 'inlined from another file by CTU'] : null,
+            ] : []),
           ].filter(Boolean)));
         return;
       }

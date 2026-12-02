@@ -285,7 +285,7 @@ panel has the key while no node is selected:
 | amber | is a call that was not inlined |
 
 Green and amber are the colours of the *inlined* and *not inlined* tags in the
-Calls list.
+Calls list. A shaded green box around nodes is one inlined call, see below.
 
 #### Inlined calls
 
