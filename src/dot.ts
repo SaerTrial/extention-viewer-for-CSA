@@ -242,14 +242,25 @@ export function frameLabel(f: EGraphFrame): string {
 }
 
 /**
+ * Fills of the exploded graph's nodes, strongest first. `inlined` and `opaque`
+ * are the green and amber of the Calls list's tags, so a graph zoomed out still
+ * shows where the analyzer went into a call and where it did not.
+ */
+export const EG_FILL = { report: '#ffb3b3', sink: '#c9c9c9', opaque: '#ecd39b', inlined: '#b9d8bc', plain: '#f4f6fa' };
+/** The boxes of inlined calls, by depth: a call inside a call is a shade darker. */
+const EG_BOX = ['#ebf5ec', '#dfeee0', '#d3e7d5'];
+
+/**
  * A compact exploded graph: one line per program point, colored sinks/reports.
- * With `calls`, the nodes of each inlined call sit in a box (nested for nested
- * calls); a call CTU imported from another translation unit gets an orange one.
+ * With `calls`, the nodes of each inlined call are green and sit in a box
+ * (nested for nested calls), with an orange border when CTU imported the call
+ * from another translation unit; a call that was not inlined is amber.
  */
 export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls): string {
   const out: string[] = [];
   out.push('digraph ExplodedGraph {');
-  out.push(`  node [shape=box,style=filled,fillcolor="#f4f6fa",${FONT}];`);
+  out.push(`  node [shape=box,style=filled,fillcolor="${EG_FILL.plain}",${FONT}];`);
+  const opaque = new Set((calls?.sites ?? []).flatMap((c) => c.opaque));
   const lines = new Map<number, string[]>();
   for (const n of g.nodes) {
     const pts = n.points.slice(0, maxPointsPerNode).map(summarizePoint);
@@ -259,13 +270,8 @@ export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls
     const nodeIds = n.points.map((p) => p.node_id).filter((x) => x !== undefined);
     const head = `#${nodeIds[0] ?? '?'}${nodeIds.length > 1 ? '-' + nodeIds[nodeIds.length - 1] : ''}  state ${n.stateId ?? '?'}`;
     const label = [head, ...pts].join('\\l') + '\\l';
-    let fill = '#f4f6fa';
-    if (n.hasReport) {
-      fill = '#ffb3b3';
-    } else if (n.isSink) {
-      fill = '#c9c9c9';
-    }
     const frame = calls?.nodeFrame[n.id] ?? 0;
+    const fill = n.hasReport ? EG_FILL.report : n.isSink ? EG_FILL.sink : opaque.has(n.id) ? EG_FILL.opaque : frame ? EG_FILL.inlined : EG_FILL.plain;
     if (!lines.has(frame)) {
       lines.set(frame, []);
     }
@@ -277,7 +283,7 @@ export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls
       kids.set(f.parent, [...(kids.get(f.parent) ?? []), f.id]);
     }
   }
-  const emit = (frame: number, indent: string) => {
+  const emit = (frame: number, indent: string, depth: number) => {
     for (const l of lines.get(frame) ?? []) {
       out.push(indent + l);
     }
@@ -286,13 +292,14 @@ export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls
       out.push(`${indent}subgraph cluster_f${k} {`);
       out.push(
         `${indent}  id="egf-${k}"; label=${q(frameLabel(f))}; labeljust="l"; ${FONT.replace(',', '; ')}; style="rounded,filled"; ` +
-          (f.foreign ? 'color="#d9822b"; fillcolor="#fff4e5"; penwidth=1.5;' : 'color="#7a93c4"; fillcolor="#eef3fb";'),
+          `fillcolor="${EG_BOX[Math.min(depth, EG_BOX.length - 1)]}"; ` +
+          (f.foreign ? 'color="#d9822b"; penwidth=2;' : 'color="#2e7d32";'),
       );
-      emit(k, indent + '  ');
+      emit(k, indent + '  ', depth + 1);
       out.push(`${indent}}`);
     }
   };
-  emit(0, '  ');
+  emit(0, '  ', 0);
   for (const [a, b] of g.edges) {
     out.push(`  ${a} -> ${b};`);
   }

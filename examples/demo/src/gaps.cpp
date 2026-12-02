@@ -76,8 +76,8 @@ int null_unique_ptr() {
 }
 
 // lib_scale returns 0, but its body is in gaps_lib.cpp. Calls: "CTU is off for
-// this file". With CTU on, the call is inlined (orange box) and the division
-// by zero is reported.
+// this file". With CTU on, the call is inlined (a green box with an orange
+// border) and the division by zero is reported.
 int cross_tu(int x) { return 100 / lib_scale(x); }
 
 // With CTU on, the import of lib_make fails (a warning above the tabs, with

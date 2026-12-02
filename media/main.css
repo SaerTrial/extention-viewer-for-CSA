@@ -359,6 +359,13 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .lg-line.dashed { border-top-style: dashed; }
 .lg-line.orange { color: #b27700; }
 .lg-line.orange + b { color: #b27700; }
+/* The fills of the exploded graph (EG_FILL in src/dot.ts). */
+.lg-box { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; border: 1px solid #8889; }
+.lg-box.report { background: #ffb3b3; }
+.lg-box.sink { background: #c9c9c9; }
+.lg-box.inlined { background: #b9d8bc; }
+.lg-box.opaque { background: #ecd39b; }
+.lg-box.ctu { background: #ebf5ec; border: 2px solid #d9822b; }
 .dep-list h4 { margin: 10px 0 2px; color: var(--muted); }
 .dep-list > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane > input[type=text] + .dep-list { margin-top: 6px; }

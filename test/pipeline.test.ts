@@ -29,7 +29,7 @@ import { ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
-import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
+import { callGraphScope, callGraphToDot, cfgToDot, EG_FILL, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
 import { describeOptionSet, enumValues, effectiveOptions, fitSetup, makeSetup, mergeOptionSets, numericDefault, parseAnalyzerConfigHelp, parseSetup } from '../src/options';
 import {
   analysisTimeMs,
@@ -1301,6 +1301,14 @@ describe('calls in the exploded graph', () => {
     const svg = layout(dot);
     assert.match(svg, new RegExp(`id="egf(-|&#45;)${ctor.id}" class="cluster"`));
     assert.doesNotMatch(egraphToDot(c.g), /subgraph/, 'no boxes without the calls');
+    // Green inside an inlined call, amber where a call was not inlined, as the Calls list tags them.
+    const fillOf = (id: string) => new RegExp(`^\\s*${id} \\[.*fillcolor="(#\\w+)"\\];$`, 'm').exec(dot)?.[1];
+    const opaque = new Set(c.sites.flatMap((x) => x.opaque));
+    const plain = c.g.nodes.filter((n) => !n.hasReport && !n.isSink && !opaque.has(n.id));
+    assert.equal(fillOf(plain.find((n) => c.nodeFrame[n.id] === ctor.id)!.id), EG_FILL.inlined);
+    assert.equal(fillOf(plain.find((n) => !c.nodeFrame[n.id])!.id), EG_FILL.plain);
+    assert.equal(fillOf(c.sites.find((x) => x.kind === 'CXXNewExpr')!.opaque[0]), EG_FILL.opaque);
+    assert.doesNotMatch(egraphToDot(c.g), new RegExp(`${EG_FILL.inlined}|${EG_FILL.opaque}`), 'no call colours without the calls');
   });
 
   it('tells calls that were not inlined from inlined ones', async (t) => {

@@ -63,7 +63,8 @@ int find_end_deref() {
   return *it;
 }
 
-// find on an empty map returns end(). Missed, also with the iterator checkers.
+// find on an empty map returns end(). Missed while find() is not inlined: with
+// c++-container-inlining=true (Options) alpha.cplusplus.IteratorRange reports it.
 int map_find_end() {
   std::map<int, int> m;
   auto it = m.find(1);

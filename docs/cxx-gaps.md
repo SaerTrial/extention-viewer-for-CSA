@@ -60,5 +60,5 @@ under *Report not emitted*, and the Reports tab lists them.
 | `*o` on an empty `std::optional` | No report and no sink: the read is not known to be wrong. |
 | `dynamic_cast<D *>(b)->v` | The path where the cast fails is dropped without a report, like any pointer that may be null. The node is a sink, *a dropped null path*. |
 | `dynamic_cast<D *>(b)` on a `new Base`, `static_cast<D *>(b)` to a type the object does not have | The failed cast is not seen: the pointer stays non-null and a call through it runs the base's method. On a local object the `dynamic_cast` gives null, and the call through it is reported. |
-| What a container holds: `v.push_back(nullptr); *v[0]`, `v[5]` on a vector or `std::array` of three, `m.find(k)->second` on an empty map | No report: the elements and the size are not modeled. `alpha.cplusplus.IteratorRange` finds `*v.end()`, and `*std::find(…)` with `AggressiveStdFindModeling=true`. |
+| What a container holds: `v.push_back(nullptr); *v[0]`, `v[5]` on a vector or `std::array` of three | No report: the elements and the size are not modeled. `alpha.cplusplus.IteratorRange` finds `*v.end()`, `*std::find(…)` with `AggressiveStdFindModeling=true`, and `m.find(k)->second` on an empty map with `c++-container-inlining=true`. |
 | An iterator used after `push_back` | No report, with `alpha.cplusplus.InvalidatedIterator` on. |

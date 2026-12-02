@@ -98,6 +98,8 @@
   /** A term of a legend: text as the graph writes it; a line as the graph draws it ('solid', 'dotted', 'dashed', 'orange'), named. */
   const lgCode = (...terms) => el('span', { class: 'lg-key' }, terms.map((t) => el('code', {}, t)));
   const lgLine = (cls, word) => el('span', { class: 'lg-key' }, el('i', { class: 'lg-line ' + cls }), el('b', {}, word));
+  /** A term of a legend: a fill as the graph paints it ('report', 'sink', 'inlined', 'opaque', 'ctu'), named. */
+  const lgBox = (cls, word) => el('span', { class: 'lg-key' }, el('i', { class: 'lg-box ' + cls }), el('b', {}, word));
   const post = (m) => {
     // Opening a function or re-running starts clang: say so at once, before the extension answers.
     if ((m.type === 'drill' || m.type === 'refresh') && !S.busy) {
@@ -1214,7 +1216,16 @@
       side.innerHTML = '';
       const n = byId.get(id);
       if (!n) {
-        add(side, el('p', { class: 'note' }, `${eg.nodeCount} nodes. Click a node for its program points and program state. Red = has a bug report, grey = sink.`));
+        add(side,
+          el('p', { class: 'note' }, `${eg.nodeCount} nodes. Click a node for its program points and program state.`),
+          legend([
+            'Nodes',
+            [lgBox('report', 'Red'), 'has a bug report'],
+            [lgBox('sink', 'Grey'), 'sink: the path ends'],
+            [lgBox('inlined', 'Green'), 'inside an inlined call'],
+            [lgBox('opaque', 'Amber'), 'a call that was not inlined'],
+            frames.some((f) => f.foreign) ? [lgBox('ctu', 'Orange box'), 'inlined from another file by CTU'] : null,
+          ].filter(Boolean)));
         return;
       }
       if (view) {

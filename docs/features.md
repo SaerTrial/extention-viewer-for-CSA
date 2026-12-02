@@ -267,21 +267,35 @@ program points and the full program state (store, environment, constraints,
 dynamic types, checker data) as a collapsible tree. A row in the node list
 selects its node and centers it; double-clicking a node in the graph also jumps
 to the source location, and so does each program point's location in the side
-panel. *Path from root* highlights how the analyzer got there. Red nodes carry
-a bug report and grey nodes are sinks. *only paths to reports* re-runs with
-`-trim-egraph`. *Report nodes* lists the nodes with a bug report: choosing one
-selects it and highlights its path from the root.
+panel. *Path from root* highlights how the analyzer got there. *only paths to
+reports* re-runs with `-trim-egraph`. *Report nodes* lists the nodes with a bug
+report: choosing one selects it and highlights its path from the root.
+
+A node's fill says what it is, also when the graph is zoomed out. The side
+panel has the key while no node is selected:
+
+| Fill | The node |
+| --- | --- |
+| red | carries a bug report |
+| grey | is a sink: the path ends there |
+| green | is inside an inlined call |
+| amber | is a call that was not inlined |
+
+Green and amber are the colours of the *inlined* and *not inlined* tags in the
+Calls list.
 
 #### Inlined calls
 
 The graph starts in the function you picked and goes into every call the
 analyzer inlined:
 
-* The nodes of an inlined call sit in a box labelled with the callee and where
-  its body is (`geo::scale()  ·  cxx_util.cpp:6`). Calls made inside it nest. A
-  box is one stack frame: one call site in one caller frame.
-* An orange box marked **CTU** is a call whose body came from another
-  translation unit's AST. Without CTU that call is not inlined at all.
+* The nodes of an inlined call are green and sit in a green box labelled with
+  the callee and where its body is (`geo::scale()  ·  cxx_util.cpp:6`). Calls
+  made inside it nest, each box a shade darker. A box is one stack frame: one
+  call site in one caller frame.
+* A box with an orange border, marked **CTU**, is a call whose body came from
+  another translation unit's AST. Without CTU that call is not inlined at all.
+* The node of a call that was not inlined is amber.
 * The side panel shows the **call stack** of the selected node: each frame with
   its call site and its body, both links, in whatever file they are.
 * **Calls**, next to *Nodes* under the graph, lists every call of the graph and
