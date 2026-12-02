@@ -32,6 +32,7 @@
     egCallFilter: 'all', // calls list: all, inlined, opaque (not inlined), ctu
     egPathFor: null, // node whose path from the root stays highlighted
     egFocusPending: false,
+    egCycle: {},
     report: { idx: 0, step: -1 }, // selected report and path step
     actorSel: null,
     debugSel: null,
@@ -537,7 +538,7 @@
       header.append(el('span', {
         class: 'badge warn clickable',
         title: 'The analyzer found ' + (dropped.length === 1 ? 'a bug' : 'bugs') + ' on a path, then printed no warning. ' + dropped[0][0].text + ' Click for the node.',
-        onclick: () => gotoEGraphNode(dropped[0][0].node, true),
+        onclick: () => gotoReportNode(m, dropped[0][0].node),
       }, `${dropped.length} report${dropped.length === 1 ? '' : 's'} not emitted`));
     }
     const tc = m.toolchain;
@@ -1153,12 +1154,41 @@
     const actor = eg.actors.find((a) => a.name === S.focusActor);
     const focusTag = new Set(actor ? actor.events.filter((e) => e.kind === 'tag').map((e) => e.nodeId) : []);
     const focusState = new Set(actor ? actor.events.filter((e) => e.kind === 'state').map((e) => e.nodeId) : []);
+    // Only the reports of the focus checker are red: with many checkers on, every report in red is noise.
+    const reportBy = eg.reportBy || {};
+    const focusReport = new Set(S.focusActor ? Object.keys(reportBy).filter((id) => reportBy[id].includes(S.focusActor)) : []);
+    const focused = !!actor || focusReport.size > 0;
     const applyFocus = () => {
       if (!view) return;
       view.nodes().forEach((g) => {
         const id = g.id.replace(/^eg-/, '');
         g.classList.toggle('focus', focusTag.has(id));
         g.classList.toggle('focus-state', focusState.has(id));
+        g.classList.toggle('report', focusReport.has(id));
+      });
+    };
+    // In a node's label the statement's own text is bold: "PostStmt CXXNewExpr: new Square".
+    const boldCode = () => {
+      if (!view || !view.svg) return;
+      const tspan = (text, bold) => {
+        const t = document.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+        if (bold) t.setAttribute('font-weight', 'bold');
+        t.textContent = text;
+        return t;
+      };
+      view.nodes().forEach((g) => {
+        const n = byId.get(g.id.replace(/^eg-/, ''));
+        const lines = n ? g.querySelectorAll('text') : [];
+        // Line 0 is "#id  state", then one line per program point.
+        for (let i = 1; i < lines.length; i++) {
+          const p = n.points[i - 1];
+          const t = lines[i];
+          const at = t.textContent.indexOf(': ');
+          if (!p || p.kind !== 'Statement' || t.childElementCount || at < 0 || at + 2 >= t.textContent.length) continue;
+          const text = t.textContent;
+          t.textContent = '';
+          t.append(tspan(text.slice(0, at + 2)), tspan(text.slice(at + 2), true));
+        }
       });
     };
     const markPath = (id) => {
@@ -1241,10 +1271,13 @@
           el('p', { class: 'note' }, `${eg.nodeCount} nodes. Click a node for its program points and program state.`),
           legend([
             'Nodes',
-            [lgBox('report', 'Red'), 'has a bug report'],
             [lgBox('sink', 'Grey'), 'sink: the path ends'],
             [lgBox('inlined', 'Green'), 'inside an inlined call'],
             [lgBox('opaque', 'Amber'), 'a call that was not inlined'],
+            'Focus checker',
+            [lgBox('report', 'Red'), 'its bug report'],
+            [lgBox('focus', 'Blue border'), 'its transition (●)'],
+            [lgBox('focus-state', 'Purple'), 'its state changed (◆)'],
             ...(frames.length > 1 ? [
               'Boxes',
               [lgBox('frame', 'Green'), 'one inlined call, its callee on top'],
@@ -1259,7 +1292,7 @@
       }
       const nav = (ids, title) => [el('h4', {}, title), el('div', { class: 'mono' }, ids.length ? ids.map((x) => [link(label(byId.get(x) || { points: [] }), () => select(x, true)), el('br')]) : '—')];
       add(side, 
-        el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, 'report')] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
+        el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, ['report', (reportBy[id] || [])[0]].filter(Boolean).join(': '))] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
         el('div', { class: 'actions' }, btn('Path from root', () => { S.egPathFor = id; markPath(id); })),
         notesSection('egraph', id),
         endSection(n),
@@ -1270,9 +1303,9 @@
         el('h4', {}, `Program points (${n.points.length})`),
         el('ul', { class: 'plain mono' }, n.points.map((p) =>
           el('li', {},
-            el('b', {}, p.kind), p.stmt_point_kind ? ' ' + p.stmt_point_kind : '', p.stmt_kind ? ' ' + p.stmt_kind : '',
+            p.kind, p.stmt_point_kind ? ' ' + p.stmt_point_kind : '', p.stmt_kind ? ' ' + p.stmt_kind : '',
             p.kind === 'Edge' ? ` B${p.src_id} → B${p.dst_id}` : '', p.kind === 'BlockEntrance' ? ` B${p.block_id}` : '',
-            p.pretty ? el('div', { class: 'note' }, String(p.pretty)) : null,
+            p.pretty ? el('div', {}, el('b', {}, String(p.pretty))) : null,
             p.location ? el('div', {}, link(`${shortLoc(p.location.file)}:${p.location.line}:${p.location.column}`, () => reveal(p.location))) : null,
             p.tag ? el('div', { class: 'note' }, 'tag: ' + p.tag) : null,
           ))),
@@ -1307,7 +1340,7 @@
       for (const n of eg.nodes) {
         const text = label(n) + ' ' + n.points.map((p) => `${p.kind} ${p.stmt_point_kind || ''} ${p.stmt_kind || ''} ${p.pretty || ''} ${p.tag || ''}`).join(' ');
         if (f && !text.toLowerCase().includes(f)) continue;
-        if (actor && S.egOnlyFocus && !focusTag.has(n.id) && !focusState.has(n.id)) continue;
+        if (focused && S.egOnlyFocus && !focusTag.has(n.id) && !focusState.has(n.id) && !focusReport.has(n.id)) continue;
         if (++shown > 500) {
           table.append(el('tr', {}, el('td', { class: 'note' }, 'More than 500 matches; refine the filter.')));
           break;
@@ -1315,15 +1348,15 @@
         const last = n.points[n.points.length - 1] || {};
         table.append(el('tr', { 'data-id': n.id, class: S.selected.egraph === n.id ? 'sel' : '', onclick: () => select(n.id, true) },
           el('td', {}, label(n), n.hasReport ? ' ⚠' : '', n.isSink ? ' ⊥' : '', focusTag.has(n.id) ? ' ●' : '', focusState.has(n.id) ? ' ◆' : '', noted.has(n.id) ? el('span', { class: 'note-mark', title: 'Has notes' }, ' ✎') : null),
-          el('td', {}, `${last.kind || ''} ${last.stmt_point_kind || ''} ${last.pretty ? String(last.pretty).slice(0, 60) : ''}`),
+          el('td', {}, `${last.kind || ''} ${last.stmt_point_kind || ''} `, last.pretty ? el('b', {}, String(last.pretty).slice(0, 60)) : null),
         ));
       }
     };
     // Each click on a chip goes to its next node: an inlined call's CallEnter, or the node after a call that was not inlined.
-    const cycle = {};
-    const chip = (key, cls, text, title, ids) => el('span', {
+    const cycle = S.egCycle;
+    const chip = (key, cls, text, title, ids, go) => el('span', {
       class: 'badge clickable ' + cls, title,
-      onclick: (e) => { e.stopPropagation(); cycle[key] = ((cycle[key] ?? -1) + 1) % ids.length; select(ids[cycle[key]], true); },
+      onclick: (e) => { e.stopPropagation(); cycle[key] = ((cycle[key] ?? -1) + 1) % ids.length; (go || ((id) => select(id, true)))(ids[cycle[key]]); },
     }, ids.length > 1 ? `${text} ×${ids.length}` : text);
     const fillCalls = () => {
       const f = S.egFilter.toLowerCase();
@@ -1360,8 +1393,8 @@
     const fillTable = showCalls ? fillCalls : fillNodes;
     filterInput.addEventListener('input', () => { S.egFilter = filterInput.value; fillTable(); });
     fillTable();
-    const onlyFocus = el('label', { style: 'white-space:nowrap', title: 'List only the nodes where the focused checker acted or its state changed' },
-      el('input', { type: 'checkbox', checked: S.egOnlyFocus || undefined, disabled: !actor || undefined, onchange: (e) => { S.egOnlyFocus = e.target.checked; fillTable(); } }), ' only focused');
+    const onlyFocus = el('label', { style: 'white-space:nowrap', title: 'List only the nodes where the focus checker reported, acted or changed its state' },
+      el('input', { type: 'checkbox', checked: S.egOnlyFocus || undefined, disabled: !focused || undefined, onchange: (e) => { S.egOnlyFocus = e.target.checked; fillTable(); } }), ' only focused');
     const nInlined = sites.filter((c) => c.inlined.length).length;
     const nOpaque = sites.filter((c) => c.opaque.length).length;
     const nCtu = frames.filter((fr) => fr.foreign).length;
@@ -1378,33 +1411,45 @@
     const listBox = el('div', { class: 'eg-listbox' },
       el('div', { class: 'toolbar', style: 'padding:4px 8px;margin:0;flex-wrap:nowrap' }, listTabs, filterInput, showCalls ? callFilter : onlyFocus),
       el('div', { class: 'eg-list' + (showCalls ? ' calls' : '') }, table));
-    const reportNodes = eg.nodes.filter((n) => n.hasReport);
-    // Jump to a node with a bug report, and mark its path from the root.
+    // Every report node, the focus checker's first. Going to one makes its checker the focus, so it is red.
+    const reportNodes = eg.nodes.filter((n) => n.hasReport).sort((a, b) => focusReport.has(b.id) - focusReport.has(a.id));
     const reportText = (n) => {
       const p = [...n.points].reverse().find((x) => x.has_report) || n.points[n.points.length - 1] || {};
       const loc = (p.location || ([...n.points].reverse().find((x) => x.location) || {}).location);
-      return [label(n), p.tag ? String(p.tag).split(' : ')[0] : '', p.pretty ? String(p.pretty).replace(/\s+/g, ' ').slice(0, 40) : '', loc ? `${shortLoc(loc.file)}:${loc.line}` : ''].filter(Boolean).join('  ·  ');
+      return [label(n), (reportBy[n.id] || [])[0] || '', p.pretty ? String(p.pretty).replace(/\s+/g, ' ').slice(0, 40) : '', loc ? `${shortLoc(loc.file)}:${loc.line}` : ''].filter(Boolean).join('  ·  ');
+    };
+    const toReport = (id, withPath = true) => {
+      if (focusOnReport(m, id)) return gotoEGraphNode(id, withPath);
+      select(id, true);
+      if (withPath) {
+        S.egPathFor = id;
+        markPath(id);
+      }
     };
     const reportPicker = el('select', {
-      class: 'eg-reports', title: 'Go to a node that has a bug report and highlight its path from the root',
+      class: 'eg-reports', title: 'Go to a node that has a bug report, make its checker the focus checker and highlight its path from the root',
       onchange: (e) => {
         const id = e.target.value;
         e.target.value = '';
-        if (!id) return;
-        S.egPathFor = id;
-        select(id, true);
-        markPath(id);
+        if (id) toReport(id);
       },
     }, el('option', { value: '' }, `Report nodes (${reportNodes.length})`), reportNodes.map((n) => el('option', { value: n.id }, reportText(n) + (droppedAt[n.id] ? '  ·  not emitted' : ''))));
+    // The focus list: checkers with reports first. One that only reports (unix.Malloc, whose modeling part makes the nodes) has no ● or ◆.
+    const reportCount = {};
+    for (const names of Object.values(reportBy)) for (const name of names) reportCount[name] = (reportCount[name] || 0) + 1;
+    const focusOptions = [...new Set([...eg.actors.map((a) => a.name), ...Object.keys(reportCount)])]
+      .map((name, i) => ({ name, i, reports: reportCount[name] || 0, actor: eg.actors.find((a) => a.name === name) }))
+      .sort((a, b) => b.reports - a.reports || a.i - b.i);
+    const focusText = (o) => `${o.name} (${[o.reports ? `${o.reports}⚠` : '', o.actor ? `${o.actor.taggedNodes}● ${o.actor.stateChanges}◆` : ''].filter(Boolean).join(' ')})`;
     // Paths the analyzer gave up on: a loop bound, a throw, a statement it does not model.
     const cut = Object.keys(pathEnds).filter((id) => !pathEnds[id].info);
     const cutLabels = [...new Set(cut.map((id) => pathEnds[id].label))];
     const lost = droppedReports(m);
     const toolbar = el('div', { class: 'subtabs' },
-      el('label', { title: 'Color the nodes where this checker made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
+      el('label', { title: 'Color the nodes where this checker reported a bug (⚠, red), made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
         el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
           el('option', { value: '' }, '(none)'),
-          eg.actors.map((a) => el('option', { value: a.name, selected: a.name === S.focusActor || undefined }, `${a.name} (${a.taggedNodes}● ${a.stateChanges}◆)`)))),
+          focusOptions.map((o) => el('option', { value: o.name, selected: o.name === S.focusActor || undefined }, focusText(o))))),
       el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
         el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
       reportNodes.length ? reportPicker : null,
@@ -1413,7 +1458,7 @@
       cut.length ? chip('cut', 'warn', cut.length === 1 ? 'path cut short' : 'paths cut short',
         `Paths the analyzer gave up on: ${cutLabels.join(', ')}. Click to go through their last nodes.`, cut) : null,
       lost.length ? chip('lost', 'warn', lost.length === 1 ? 'report not emitted' : 'reports not emitted',
-        'Found on a path, but clang printed no warning. Click for the node and the reason.', lost.map((g) => g[0].node)) : null,
+        'Found on a path, but clang printed no warning. Click for the node and the reason.', lost.map((g) => g[0].node), (id) => toReport(id, false)) : null,
     );
 
     let graphArea;
@@ -1440,6 +1485,7 @@
         },
         onReady: () => {
           applyFocus();
+          boldCode();
           markNotes(view, 'egraph');
           if (S.selected.egraph) showNode(S.selected.egraph);
           if (S.egPathFor) markPath(S.egPathFor);
@@ -1526,6 +1572,17 @@
     S.tab = 'egraph';
     render();
   }
+  /** Make the checker of a report node the focus checker, so that the node is red. True when the focus changed. */
+  function focusOnReport(m, id, prefer) {
+    const by = ((m.egraph && m.egraph.reportBy) || {})[id] || [];
+    if (!by.length || by.includes(S.focusActor)) return false;
+    S.focusActor = prefer && by.includes(prefer) ? prefer : by[0];
+    return true;
+  }
+  function gotoReportNode(m, id, prefer) {
+    focusOnReport(m, id, prefer);
+    gotoEGraphNode(id, true);
+  }
   const locText = (l) => `${shortLoc(l.file)}:${l.line}:${l.column}`;
 
   // ---------- Reports ----------
@@ -1556,7 +1613,7 @@
         el('div', { class: 'actions' },
           btn('◀ Prev step', () => step(Math.max(0, S.report.step - 1)), '', 'Previous step of the bug path (moves the editor)'),
           btn('Next step ▶', () => step(Math.min(r.path.length - 1, S.report.step + 1)), 'primary', 'Next step of the bug path (moves the editor)'),
-          node ? btn('Show in exploded graph', () => gotoEGraphNode(node.id, true), '', 'Select the node that emitted this report and highlight a path to it from the root') :
+          node ? btn('Show in exploded graph', () => gotoReportNode(m, node.id, r.checker), '', 'Select the node that emitted this report and highlight a path to it from the root') :
             el('span', { class: 'note', title: 'No node with has_report on this line (graph trimmed, too large, or report not path-sensitive)' }, 'no report node found'),
         ),
         el('h4', {}, r.path.length ? `Bug path (${r.path.length} steps)` : 'No path notes'),
@@ -1584,7 +1641,7 @@
         el('p', { class: 'note' }, 'A node of the exploded graph carries the report, but clang printed no warning for it.'),
         el('table', { class: 'reports' },
           el('tr', {}, el('th', {}, 'Location'), el('th', {}, 'Checker'), el('th', {}, 'Why')),
-          droppedReports(m).map(([d]) => el('tr', { onclick: () => gotoEGraphNode(d.node, true) },
+          droppedReports(m).map(([d]) => el('tr', { onclick: () => gotoReportNode(m, d.node) },
             el('td', { class: 'mono' }, d.loc ? link(locText(d.loc), (e) => { e.stopPropagation(); reveal(d.loc); }) : '—'),
             el('td', { class: 'mono note' }, d.checker || ''),
             el('td', { class: 'eg-why' }, d.text, fixButtons(d.fixes, 'reports')))))] : null,

@@ -26,7 +26,7 @@ import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
-import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, systemHeaderTest, tagChecker } from '../src/pathEnds';
+import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, EG_FILL, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
@@ -1938,6 +1938,30 @@ describe('where the analysis stops', () => {
     // A warning on the node's line is its own, whatever the spelling of the path.
     assert.equal(droppedReports({ nodes: [div], edges: [] }, calls, { reports: [{ ...warning('core.DivideZero', 3), file: './f.c' }], resolve: (f) => path.resolve('/w', f) }).length, 0);
   });
+
+  it('names the checkers of a report node, the one in the warning first', () => {
+    const node = (id: string, p: Record<string, unknown>) => ({ id, points: [{ kind: 'Statement', has_report: 1, ...p }], state: null, isSink: false, hasReport: true });
+    const at = (line: number) => ({ file: 'f.c', line, column: 1 });
+    const warning = (checker: string, line: number) => ({ checker, severity: 'warning', message: 'm', file: 'f.c', line, column: 1, path: [] });
+    const leak = node('leak', { stmt_point_kind: 'PostStmtPurgeDeadSymbols', stmt_kind: 'CompoundStmt', location: at(9), tag: 'MallocChecker : DeadSymbolsLeak' });
+    const uaf = node('uaf', { stmt_point_kind: 'PreStmt', stmt_kind: 'UnaryOperator', location: at(5), tag: 'unix.DynamicMemoryModeling' });
+    const div = node('div', { stmt_point_kind: 'PreStmt', stmt_kind: 'BinaryOperator', location: at(5), tag: 'core.DivideZero' });
+    const lost = node('lost', { stmt_point_kind: 'PreStmt', stmt_kind: 'UnaryOperator', location: at(7), tag: 'core.NullDereference' });
+    const bare = node('bare', { stmt_point_kind: 'PostStmt', stmt_kind: 'CallExpr', location: at(8) });
+    const plain = { id: 'plain', points: [{ kind: 'Statement', location: at(5) }], state: null, isSink: false, hasReport: false };
+    const reports = [warning('unix.Malloc', 12), warning('unix.Malloc', 5), warning('core.DivideZero', 5)];
+    assert.deepEqual(reportOwners({ nodes: [leak, uaf, div, lost, bare, plain], edges: [] }, { reports }), {
+      // The warning is where the path ends, on another line: the one no node's line accounts for.
+      leak: ['unix.Malloc', 'MallocChecker'],
+      // Two warnings on the line: core.DivideZero tags its own node, so the other one is this node's.
+      uaf: ['unix.Malloc', 'unix.DynamicMemoryModeling'],
+      div: ['core.DivideZero'],
+      // No warning for it: the tag is all there is.
+      lost: ['core.NullDereference'],
+      bare: ['(unnamed)'],
+    });
+    assert.deepEqual(reportOwners({ nodes: [div], edges: [] }, { reports: [warning('core.DivideZero', 6)] }), { div: ['core.DivideZero'] }, 'an operator on its own line');
+  });
 });
 
 describe('debug checker coverage', () => {
@@ -2009,6 +2033,12 @@ describe('checker behavior', () => {
     assert.ok(actors.some((a) => a.name === 'MallocChecker' && a.taggedNodes >= 1), 'leak transition tagged');
     assert.ok(!actors.some((a) => a.name === 'ExprEngine'));
     assert.ok(g.nodes.some((n) => n.hasReport));
+    // The leak's node is tagged by the modeling part: the focus checker finds it under the name clang printed, too.
+    const owners = reportOwners(g, { reports, resolve: (f) => path.resolve(r.cwd, f) });
+    const leakNode = g.nodes.find((n) => n.points.some((p) => p.has_report && /DeadSymbolsLeak/.test(String(p.tag))))!;
+    assert.deepEqual(owners[leakNode.id], ['unix.Malloc', 'MallocChecker']);
+    assert.deepEqual(Object.keys(owners).sort(), g.nodes.filter((n) => n.hasReport).map((n) => n.id).sort());
+    assert.doesNotMatch(egraphToDot(g), /#ffb3b3/i, 'the panel paints the focus checker\'s reports red, the dot has none');
   });
 
   it('a tight budget shows up as exhausted with sink points', async () => {

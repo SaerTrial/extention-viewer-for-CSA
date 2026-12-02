@@ -127,6 +127,8 @@ header .badge { padding: 2px 8px; }
 .graph-wrap g.node.focus polygon { stroke: #1e6fd9 !important; stroke-width: 3px; }
 .graph-wrap g.node.focus-state polygon { fill: #e6d6fb !important; }
 .graph-wrap g.node.focus.focus-state polygon { stroke: #7b3fd0 !important; }
+/* A report of the focus checker: the red is not in the dot, so another focus needs no new layout. */
+.graph-wrap g.node.report polygon { fill: #ffb3b3 !important; }
 ol.steps { padding-left: 22px; margin: 4px 0; }
 ol.steps li { padding: 3px 4px; cursor: pointer; border-radius: 2px; }
 ol.steps li.cur { background: var(--vscode-list-activeSelectionBackground, #094771); color: var(--vscode-list-activeSelectionForeground, #fff); }
@@ -363,6 +365,8 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .lg-box { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; border: 1px solid #8889; }
 .lg-box.report { background: #ffb3b3; }
 .lg-box.sink { background: #c9c9c9; }
+.lg-box.focus { background: #f4f6fa; border: 2px solid #1e6fd9; }
+.lg-box.focus-state { background: #e6d6fb; }
 .lg-box.inlined { background: #b9d8bc; }
 .lg-box.opaque { background: #ecd39b; }
 .lg-box.frame { background: #ebf5ec; border: 1px solid #2e7d32; border-radius: 3px; }

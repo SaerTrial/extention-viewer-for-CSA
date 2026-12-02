@@ -244,14 +244,16 @@ export function frameLabel(f: EGraphFrame): string {
 /**
  * Fills of the exploded graph's nodes, strongest first. `inlined` and `opaque`
  * are the green and amber of the Calls list's tags, so a graph zoomed out still
- * shows where the analyzer went into a call and where it did not.
+ * shows where the analyzer went into a call and where it did not. A report is
+ * not in here: the panel paints the reports of the focus checker red itself
+ * (`.report` in main.css), so that changing the focus needs no new layout.
  */
-export const EG_FILL = { report: '#ffb3b3', sink: '#c9c9c9', opaque: '#ecd39b', inlined: '#b9d8bc', plain: '#f4f6fa' };
+export const EG_FILL = { sink: '#c9c9c9', opaque: '#ecd39b', inlined: '#b9d8bc', plain: '#f4f6fa' };
 /** The boxes of inlined calls, by depth: a call inside a call is a shade darker. */
 const EG_BOX = ['#ebf5ec', '#dfeee0', '#d3e7d5'];
 
 /**
- * A compact exploded graph: one line per program point, colored sinks/reports.
+ * A compact exploded graph: one line per program point, sinks grey.
  * With `calls`, the nodes of each inlined call are green and sit in a box
  * (nested for nested calls), with an orange border when CTU imported the call
  * from another translation unit; a call that was not inlined is amber.
@@ -271,7 +273,7 @@ export function egraphToDot(g: EGraph, maxPointsPerNode = 4, calls?: EGraphCalls
     const head = `#${nodeIds[0] ?? '?'}${nodeIds.length > 1 ? '-' + nodeIds[nodeIds.length - 1] : ''}  state ${n.stateId ?? '?'}`;
     const label = [head, ...pts].join('\\l') + '\\l';
     const frame = calls?.nodeFrame[n.id] ?? 0;
-    const fill = n.hasReport ? EG_FILL.report : n.isSink ? EG_FILL.sink : opaque.has(n.id) ? EG_FILL.opaque : frame ? EG_FILL.inlined : EG_FILL.plain;
+    const fill = n.isSink ? EG_FILL.sink : opaque.has(n.id) ? EG_FILL.opaque : frame ? EG_FILL.inlined : EG_FILL.plain;
     if (!lines.has(frame)) {
       lines.set(frame, []);
     }

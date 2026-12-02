@@ -469,6 +469,53 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
 }
 
 /**
+ * The checkers each report node belongs to, the one clang names in its warning
+ * first. The tag of the node names who made it, and for a checker with a
+ * modeling part that is not the name the user enabled: unix.Malloc reports on
+ * nodes tagged "unix.DynamicMemoryModeling" and "MallocChecker : DeadSymbolsLeak".
+ * So the warnings are matched by line as in droppedReports(), and the tag's
+ * name comes second. A node nothing names is under "(unnamed)".
+ */
+export function reportOwners(g: EGraph, ctx: Pick<ReportContext, 'reports' | 'resolve'>): Record<string, string[]> {
+  const resolve = ctx.resolve ?? ((f: string) => f);
+  const at = (file: string, line: number) => `${resolve(file)}:${line}`;
+  const emitted = new Map<string, BugReport[]>();
+  for (const r of ctx.reports) {
+    emitted.set(at(r.file, r.line), [...(emitted.get(at(r.file, r.line)) ?? []), r]);
+  }
+  const found: { id: string; p: ProgramPoint; tag?: string; same?: BugReport[] }[] = [];
+  const claimed = new Set<BugReport>();
+  for (const n of g.nodes) {
+    if (!n.hasReport) {
+      continue;
+    }
+    const i = n.points.map((p) => !!p.has_report).lastIndexOf(true);
+    const p = n.points[i < 0 ? n.points.length - 1 : i];
+    if (!p) {
+      continue;
+    }
+    const loc = p.location ?? [...n.points.slice(0, i < 0 ? undefined : i)].reverse().find((x) => x.location)?.location ?? undefined;
+    const same = loc ? emitted.get(at(loc.file, loc.line)) : undefined;
+    same?.forEach((r) => claimed.add(r));
+    const tag = tagChecker(p.tag);
+    found.push({ id: n.id, p, tag: tag === 'ExprEngine' ? undefined : tag, same });
+  }
+  // A checker that tags its own error nodes is matched by that tag, so its warning is not another node's.
+  const taggers = new Set(found.map((f) => f.tag));
+  const free = ctx.reports.filter((r) => !claimed.has(r));
+  const out: Record<string, string[]> = {};
+  for (const f of found) {
+    // On the node's line; else, as a leak is reported where the path ends, a warning no node's line accounts for.
+    const pool = f.same ?? (endOfPath(f.p) ? free : free.filter((r) => r.checker === f.tag));
+    const names = [...new Set(pool.map((r) => r.checker).filter((c): c is string => !!c))];
+    const mine = f.tag !== undefined && names.includes(f.tag) ? [f.tag] : names.filter((name) => !taggers.has(name));
+    const all = [...new Set([...mine, ...(f.tag === undefined ? [] : [f.tag])])];
+    out[f.id] = all.length ? all : ['(unnamed)'];
+  }
+  return out;
+}
+
+/**
  * Whether clang takes a file for a system header, as far as the compile command
  * tells: under an -isystem directory, or outside both the project and the
  * directory the file is compiled in (the compiler's own include directories).

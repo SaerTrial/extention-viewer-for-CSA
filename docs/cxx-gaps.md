@@ -43,7 +43,7 @@ reason, see [Calls that were not inlined](features.md#calls-that-were-not-inline
 
 ## Bugs found, then not reported
 
-The node carries the report (red), but there is no warning. The header and the
+The node carries the report (red when its checker is the focus checker), but there is no warning. The header and the
 exploded graph's toolbar count them (*reports not emitted*), the node says why
 under *Report not emitted*, and the Reports tab lists them.
 

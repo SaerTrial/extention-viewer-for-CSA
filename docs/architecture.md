@@ -340,6 +340,17 @@ warning could be its own. `systemHeaderTest()` takes a file for a system header
 when it is under an `-isystem` directory or outside the workspace and the
 compile directory.
 
+**Whose report.** The dump marks a node `has_report` without naming the checker.
+`reportOwners()` gives each report node its names: the checker of the warning
+on the node's line (for a leak, whose warning is where the path ends, the
+warning no node's line accounts for), then the checker in the node's tag. They
+differ when a modeling part makes the node: `unix.Malloc` reports on nodes
+tagged `unix.DynamicMemoryModeling` and `MallocChecker : DeadSymbolsLeak`. The
+panel paints a report red only under one of its names as the focus checker,
+with a CSS class and not in the dot, so another focus needs no new layout. The
+bold source text in a node label is made the same way, from the label's `text`
+elements after the layout.
+
 ### Large exploded graphs
 
 With clang's default `max-nodes` one function can dump more than a gigabyte of

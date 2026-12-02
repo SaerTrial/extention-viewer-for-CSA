@@ -111,6 +111,8 @@ export interface InspectorModel {
     nodes: EGraphNode[];
     edges: [string, string][];
     actors: CheckerActor[];
+    /** Report node id → its checkers: the one clang names in the warning first, then the one in the node's tag. */
+    reportBy: Record<string, string[]>;
     trimmed: boolean;
     /** Stack frames: 0 is the inspected function, the others are inlined calls. */
     frames: EGraphFrame[];

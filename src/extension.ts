@@ -25,7 +25,7 @@ import { installStamp, staleInstall, Stale } from './install';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
-import { blockCoverage, droppedReports, pathEnds, systemHeaderTest } from './pathEnds';
+import { blockCoverage, droppedReports, pathEnds, reportOwners, systemHeaderTest } from './pathEnds';
 import { controlMap, deriveDataDeps } from './dataDeps';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
@@ -1007,7 +1007,7 @@ async function inspect(
                 fs.rmSync(eg.dotPath, { force: true });
                 return undefined;
               }
-              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
+              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], reportBy: {}, trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
             } else {
               if (bytes > (4 << 20)) {
                 // Parsing holds this thread for a moment: say so first, and let the message leave.
@@ -1027,6 +1027,7 @@ async function inspect(
                 nodes: g.nodes,
                 edges: g.edges,
                 actors: checkerActivity(g),
+                reportBy: reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) }),
                 trimmed: trim,
                 frames: calls.frames,
                 nodeFrame: calls.nodeFrame,

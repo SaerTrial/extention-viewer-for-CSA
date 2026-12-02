@@ -271,21 +271,39 @@ dynamic types, checker data) as a collapsible tree. A row in the node list
 selects its node and centers it; double-clicking a node in the graph also jumps
 to the source location, and so does each program point's location in the side
 panel. *Path from root* highlights how the analyzer got there. *only paths to
-reports* re-runs with `-trim-egraph`. *Report nodes* lists the nodes with a bug
-report: choosing one selects it and highlights its path from the root.
+reports* re-runs with `-trim-egraph`. The statement's own text is bold, in the
+node labels, the node list and the side panel: `PostStmt CXXNewExpr:` **`new Derived`**.
 
 A node's fill says what it is, also when the graph is zoomed out. The side
 panel has the key while no node is selected:
 
 | Fill | The node |
 | --- | --- |
-| red | carries a bug report |
 | grey | is a sink: the path ends there |
 | green | is inside an inlined call |
 | amber | is a call that was not inlined |
+| red | carries a bug report of the focus checker |
 
 Green and amber are the colours of the *inlined* and *not inlined* tags in the
 Calls list. A shaded green box around nodes is one inlined call, see below.
+
+#### Focus checker
+
+With many checkers on, a graph has reports of all of them. So no node is red
+until you pick a *Focus checker*, and then only that checker's reports are:
+
+* The list has every checker that acted in this graph, the ones with reports
+  first: `unix.Malloc (2⚠)`, `unix.DynamicMemoryModeling (1⚠ 4● 4◆)`.
+  A checker's report nodes are red, the nodes where it made a transition have a
+  blue border (●), and the ones where its own state changed are purple (◆).
+* A report is under the name clang prints in the warning and under the name in
+  the node's tag. For a checker with a modeling part these differ:
+  `unix.Malloc` reports on nodes that `unix.DynamicMemoryModeling` made.
+* *Report nodes* lists every node with a bug report, the focus checker's first.
+  Choosing one makes its checker the focus, selects the node and highlights its
+  path from the root. *Show in exploded graph* in the Reports tab does the same.
+* *only focused*, next to the node list's filter, keeps the nodes the focus
+  checker marked.
 
 #### Inlined calls
 
@@ -362,7 +380,7 @@ report), a checker's own sink.
 
 #### Reports found but not emitted
 
-A red node carries a report. When clang printed no warning for it, the header
+When clang printed no warning for a node's report, the header
 and the toolbar say so (*1 report not emitted*), the node says why under
 *Report not emitted*, and the Reports tab lists it under *Found but not
 emitted*:
@@ -422,8 +440,8 @@ terminal. The same goes to the *CSA Inspector* output channel.
   gets the same path as related information. Below the reports are the
   `debug.Stats` numbers and any `clang_analyzer_printState()` output as a state
   tree.
-* **Exploded graph tab.** *Focus checker* colors the nodes where a checker acted
-  (blue) or changed its state (purple).
+* **Exploded graph tab.** [*Focus checker*](#focus-checker) colors the nodes
+  where a checker reported (red), acted (blue) or changed its state (purple).
 * **Header.** `debug.Stats` for the function: CFG blocks, blocks not reached, and
   whether the node budget (`max-nodes`) or the block visit limit
   (`-analyzer-max-loop`) cut exploration short.
