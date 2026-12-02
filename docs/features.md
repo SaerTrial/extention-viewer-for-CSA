@@ -33,6 +33,9 @@ Options tab says so.
 | **CSA Inspector: Use an Existing compile_commands.json…** | pick one: a transformed one, CMake's, CI's, another machine's |
 | **CSA Inspector: Export Option Setup…** / **Import Option Setup…** | [share analyzer options](#sharing-a-setup) between projects and people |
 
+The panel opens beside the code. Drag its tab to another editor group and it
+stays there: another function, a re-run or a new option never moves it.
+
 ### Making compile_commands.json
 
 Make it where the project builds, the way it builds:

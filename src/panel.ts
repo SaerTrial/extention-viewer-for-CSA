@@ -186,7 +186,7 @@ export class InspectorPanel {
 
   static show(onMessage: Handler): InspectorPanel {
     if (InspectorPanel.current) {
-      InspectorPanel.current.panel.reveal(vscode.ViewColumn.Beside, true);
+      InspectorPanel.current.toFront(true);
       return InspectorPanel.current;
     }
     const media = vscode.Uri.joinPath(InspectorPanel.ctx.extensionUri, 'media');
@@ -267,8 +267,21 @@ export class InspectorPanel {
   }
 
   showTab(tab: string) {
-    this.panel.reveal(vscode.ViewColumn.Beside, false);
+    this.toFront(false);
     this.post({ type: 'tab', tab });
+  }
+
+  /**
+   * Bring the open panel to the front of the editor group the user has it in.
+   * Only a new panel opens `Beside`: that means beside the active editor, and
+   * after a click in the panel that is the panel itself, so every pick moved
+   * it to a new group on its right.
+   */
+  private toFront(preserveFocus: boolean) {
+    if (this.panel.visible && preserveFocus) {
+      return;
+    }
+    this.panel.reveal(this.panel.viewColumn, preserveFocus);
   }
 
   setModel(model: InspectorModel) {
