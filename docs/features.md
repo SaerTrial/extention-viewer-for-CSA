@@ -308,6 +308,8 @@ analyzer inlined:
   checker or the engine evaluated it). The filter keeps the inlined ones, the
   ones that were not, or the ones CTU brought in.
 
+![Exploded graph of delete_without_virtual_dtor: operator new is not inlined, Square::Square() is, with Polygon::Polygon() inside it](images/inlined-calls.png)
+
 One call can be both. With CTU, a callee in another file that is larger than
 `ipa-always-inline-size` is evaluated conservatively in the first phase and
 inlined in the second (`ctu-phase1-inlining`), so the graph has both paths. A

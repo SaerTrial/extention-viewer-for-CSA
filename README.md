@@ -86,6 +86,12 @@ own rules, cross builds.
 
    ![Exploded graph of updatewindow with node #1472 selected](docs/images/exploded-graph.png)
 
+   A call the analyzer inlined is a green box, and a call it did not inline is
+   an amber node, with the reason under **Calls**. This one is
+   `delete_without_virtual_dtor` from the [C++ examples](examples/demo/README.md):
+
+   ![Exploded graph of delete_without_virtual_dtor: Square::Square() is inlined, with Polygon::Polygon() inside it](docs/images/inlined-calls.png)
+
 6. The **Options** tab shows the `compile_commands.json` in use and sets
    analyzer options for the file or the project. *Export setup…* and *Import
    setup…* carry them to another project:

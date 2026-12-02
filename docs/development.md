@@ -109,7 +109,7 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `scripts/package.js` | `npm run package`: compile and pack `csa-inspector.vsix`, with the commit count as the version's last part |
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
-| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`, clang 18) |
+| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`; clang 18) |
 | `docs/` | these documents |
 
 ## Adding a view or a debug checker
