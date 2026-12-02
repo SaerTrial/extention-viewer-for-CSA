@@ -251,6 +251,11 @@
           const g = ev.target.closest('g.node');
           if (g && opts.onClick) opts.onClick(g.id, g, view);
         });
+        // A click on empty space (not on a node, not the end of a drag) takes the selection away.
+        wrap.addEventListener('click', (ev) => {
+          if (dragged || ev.target.closest('g.node') || ev.target.closest('.graph-tools')) return;
+          if (opts.onBlank) opts.onBlank(view);
+        });
         view.svg.addEventListener('dblclick', (ev) => {
           const g = ev.target.closest('g.node');
           if (g && opts.onDblClick) opts.onDblClick(g.id, g, view);
@@ -263,6 +268,8 @@
 
     // Pan / zoom. The window listeners exist only while a drag is on.
     let drag = null;
+    // True from the end of a drag until its click has gone by.
+    let dragged = false;
     const onMove = (ev) => {
       if (!drag) return;
       const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
@@ -275,6 +282,8 @@
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       if (drag && drag.moved) {
+        dragged = true;
+        setTimeout(() => { dragged = false; }, 0);
         // Swallow the click that ends a drag.
         const stop = (e) => { e.stopPropagation(); wrap.removeEventListener('click', stop, true); };
         wrap.addEventListener('click', stop, true);
@@ -656,12 +665,14 @@
           post({ type: 'drill', name, functions: m.functions, tab: 'cfg' });
         }
       },
+      // '' = the selection was cleared: the open function is not selected again on the next draw.
+      onBlank: () => { S.selected.callgraph = ''; highlight(view, '', true); showInfo(null); },
       onReady: () => {
         markNotes(view, 'callgraph');
         const current = m.functionName ? m.functionName.replace(/\(.*$/, '') : null;
         const g = current && view.node('cg-' + current);
         if (g) g.classList.add('current');
-        const sel = S.selected.callgraph || current;
+        const sel = S.selected.callgraph === '' ? null : S.selected.callgraph || current;
         if (sel) select(sel, true);
       },
     });
@@ -794,6 +805,7 @@
     const view = graphView(S.cfgLiveness ? m.cfg.dotWithLiveness : m.cfg.dot, {
       layoutKey: 'cfg',
       onClick: (id) => select(Number(id.replace(/^cfg-B/, ''))),
+      onBlank: () => { S.selected.cfg = undefined; highlight(view, '', false); showInfo(undefined); },
       onReady: () => {
         markNotes(view, 'cfg');
         for (const id of missed) { const g = view.node('cfg-B' + id); if (g) g.classList.add('unreached'); }
@@ -926,12 +938,17 @@
           info ? [el('h4', {}, 'Elements'), el('pre', {}, info.b.stmts.join('\n') || '—'), info.b.terminator ? el('pre', {}, 'T: ' + info.b.terminator) : null] : null,
         );
       },
+      onBlank: () => { highlight(view, '', false); showLegend(); },
     });
-    add(side,
-      el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
-      el('p', { class: 'note' }, 'Click a block for its elements.'),
-      t.incomplete ? el('p', { class: 'warn' }, 'clang crashed while printing this tree: it is incomplete. See the Raw tab.') : null,
-      treeLegend(/post dom/i.test(t.title) ? 'post' : /control/i.test(t.title) ? 'control' : 'dom'));
+    const showLegend = () => {
+      side.innerHTML = '';
+      add(side,
+        el('h3', { class: 'mono' }, m.cfg ? m.cfg.signature : m.functionName),
+        el('p', { class: 'note' }, 'Click a block for its elements.'),
+        t.incomplete ? el('p', { class: 'warn' }, 'clang crashed while printing this tree: it is incomplete. See the Raw tab.') : null,
+        treeLegend(/post dom/i.test(t.title) ? 'post' : /control/i.test(t.title) ? 'control' : 'dom'));
+    };
+    showLegend();
     return splitView('dominators', el('div', { class: 'col' }, sub, view.wrap), side, true);
   }
   /** What an edge of a dominator tree, or of the control dependencies, says. */
@@ -1100,6 +1117,8 @@
       view = graphView(dot, {
         layoutKey: 'dominators',
         onClick: (id) => select(id.replace(/^dd-/, '')),
+        // In a function too big to draw whole, the drawn slice stays: "All statements" leaves it.
+        onBlank: () => { if (whole && chosen()) select(null); },
         onReady: () => { mark(); const g = chosen() && view.node('dd-' + chosen()); if (g && !sliceOnly) view.focus(g); },
       });
       main = view.wrap;
@@ -1216,6 +1235,8 @@
       side.innerHTML = '';
       const n = byId.get(id);
       if (!n) {
+        if (view && view.svg) highlight(view, '', false);
+        table.querySelectorAll('tr.sel').forEach((tr) => tr.classList.remove('sel'));
         add(side,
           el('p', { class: 'note' }, `${eg.nodeCount} nodes. Click a node for its program points and program state.`),
           legend([
@@ -1405,6 +1426,13 @@
         layoutKey: 'egraph',
         onClick: (id) => select(id.replace(/^eg-/, ''), false),
         onDblClick: (id) => select(id.replace(/^eg-/, ''), true, true),
+        // The selection goes, and with it the path drawn to it.
+        onBlank: () => {
+          if (!S.selected.egraph && !S.egPathFor) return;
+          S.egPathFor = null;
+          view.nodes().forEach((g) => g.classList.remove('onpath'));
+          showNode(null);
+        },
         onReady: () => {
           applyFocus();
           markNotes(view, 'egraph');

@@ -94,8 +94,11 @@ The Options tab shows what was left out or added.
 
 ## Views
 
-Every graph pans by dragging and zooms with the mouse wheel. Graph layout runs in
-the panel (Graphviz WebAssembly), not on the machine that runs clang.
+Every graph pans by dragging and zooms with the mouse wheel. A click on a node
+selects it, and the side panel shows it; a click on empty space clears the
+selection, and the side panel goes back to its description and colour key.
+Graph layout runs in the panel (Graphviz WebAssembly), not on the machine that
+runs clang.
 
 Drag the bar between a graph and its side panel, or above the exploded graph's
 node list, to resize them; double-click the bar to hide or show the panel. ⤢ in
