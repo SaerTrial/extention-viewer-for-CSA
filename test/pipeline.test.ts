@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
+import * as zlib from 'node:zlib';
 import { execSync, spawnSync } from 'node:child_process';
 import {
   ClangRunner,
@@ -61,6 +62,8 @@ import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
 import { controlMap, deriveDataDeps, type DataDeps } from '../src/dataDeps';
 import { bugPath, bugPathOrder, crosscheckModel, crosscheckWalk, stateRanges } from '../src/z3walk';
 import { checkWithZ3, Z3_EQCLASS, Z3_LIFTED, Z3_RLIMIT, Z3_TIMEOUT, type Z3CheckInput } from '../src/z3verdict';
+import { negateFormula, solverDiff, solverOf, stateConstraints, withSolver, type Solver, type SolverCut } from '../src/solverDiff';
+import { compareSolverRuns, compareSolvers, NO_Z3_TEXT, type CompareSolversInput } from '../src/solverCompare';
 import { cfgBlockFingerprint, egraphNodeFingerprint, loadNotes, newNote, notesPath, resolveNote, saveNotes, type NoteContext } from '../src/notes';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -2299,6 +2302,377 @@ describe('Z3 crosscheck', () => {
     // The warnings of a report node, for telling the runs apart.
     assert.deepEqual(reportWarnings(g, { reports: [warning(), warning(9)] }).n.map((r) => r.line), [4]);
     assert.deepEqual(reportWarnings(g, { reports: [{ ...warning(9), checker: 'core.DivideZero' }] }).n, [], 'another checker on another line');
+  });
+});
+
+describe('Z3 as the solver', () => {
+  // Exploded graphs of Homebrew clang 19.1.7, which is built with Z3: each function explored with the
+  // range solver and with -analyzer-constraints=z3 (scripts/z3-solver-fixtures.js).
+  const dumps = path.join(root, 'test', 'fixtures', 'z3solver', 'clang-19.1.7');
+  const FUNCTIONS = ['z3_refuted', 'z3_refined', 'z3_kept', 'z3s_call', 'z3s_merge', 'z3s_fold', 'z3s_loop', 'z3s_switch', 'z3s_split', 'z3s_method'];
+  const dump = (solver: Solver, fn: string) =>
+    parseExplodedGraphDot(zlib.gunzipSync(fs.readFileSync(path.join(dumps, `${solver}-${fn}.dot.gz`))).toString('utf8'));
+  /** What clang printed in a recorded run: its warnings and its time. */
+  const printed = (solver: Solver, fn: string) => {
+    const lines = fs.readFileSync(path.join(dumps, 'runs.txt'), 'utf8').split('\n');
+    const at = lines.indexOf(`${solver}-${fn}.dot exit=0`);
+    assert.ok(at >= 0, `${solver} ${fn}`);
+    const out: string[] = [];
+    for (let i = at + 1; i < lines.length && lines[i].startsWith('  '); i++) {
+      out.push(lines[i].trim());
+    }
+    return out.join('\n') + '\n';
+  };
+  const real = (fn: string) => solverDiff(dump('range', fn), dump('z3', fn));
+  const one = (fn: string): SolverCut => {
+    const d = real(fn);
+    assert.equal(d.cuts.length, 1, fn);
+    assert.equal(d.ambiguous, 0, fn);
+    assert.deepEqual(d.only.z3, [], fn);
+    return d.cuts[0];
+  };
+
+  it('reads the solver off the flags, and a state\'s constraints off the dump', () => {
+    assert.equal(solverOf([]), 'range');
+    assert.equal(solverOf(['-analyzer-constraints=z3']), 'z3');
+    assert.equal(solverOf(['-analyzer-constraints=unsupported-z3']), 'z3', 'the name from clang 23 on');
+    assert.equal(solverOf(['-analyzer-constraints', 'z3']), 'z3');
+    assert.equal(solverOf(['-analyzer-constraints=z3', '-x', '-analyzer-constraints=range']), 'range', 'the last one wins');
+    assert.deepEqual(withSolver(['-a', '-analyzer-constraints=z3', '-analyzer-constraints', 'range', '-b']), ['-a', '-b']);
+    assert.deepEqual(withSolver(['-a', '-analyzer-constraints=range'], 'unsupported-z3'), ['-a', '-analyzer-constraints=unsupported-z3']);
+    assert.equal(negateFormula('(not (= (bvadd a a) #x00000032))'), '(= (bvadd a a) #x00000032)');
+    assert.equal(negateFormula('(bvsgt x #x0000000a)'), '(not (bvsgt x #x0000000a))');
+    assert.equal(negateFormula('(not p)'), 'p');
+    assert.equal(negateFormula('(not (a b)) (c)'), '(not (not (a b)) (c))', 'not one term: left as it is');
+    // Z3 breaks a long formula over lines.
+    assert.deepEqual(stateConstraints({ constraints: [{ symbol: 's', range: '(or (bvslt c #x41)\n    (bvsgt c #x5a))' }, { symbol: 7, range: 'x' }] }), [
+      { symbol: 's', value: '(or (bvslt c #x41) (bvsgt c #x5a))' },
+    ]);
+    assert.deepEqual(stateConstraints({ constraints: null }), []);
+    assert.deepEqual(stateConstraints(undefined), []);
+  });
+
+  it('finds no difference between a graph and itself', () => {
+    for (const fn of FUNCTIONS) {
+      for (const solver of ['range', 'z3'] as const) {
+        const g = dump(solver, fn);
+        const d = solverDiff(g, g);
+        assert.deepEqual([d.cuts, d.only.range, d.only.z3, d.onlyBoxes.range, d.ambiguous], [[], [], [], [], 0], `${solver} ${fn}`);
+        assert.equal(d.nodes.range, g.nodes.reduce((n, b) => n + b.points.length, 0));
+      }
+    }
+  });
+
+  it('finds the branch Z3 does not take, and what Z3 was asked there', () => {
+    // if (x > 10) if (x < 20) if (x + x == 50): the range solver has a range for x and one for x + x.
+    const d = real('z3_refined');
+    assert.deepEqual(d.nodes, { range: 64, z3: 54 });
+    assert.equal(d.only.range.length, 10);
+    assert.equal(d.onlyBoxes.range.length, 5);
+    const c = one('z3_refined');
+    assert.deepEqual([c.by, c.head, c.parent, c.at, c.nodes, c.boxes, c.reports], ['range', 52, 51, 51, 10, 5, 1]);
+    assert.deepEqual([c.point.kind, c.point.pretty, c.point.tag, c.point.location?.line], ['Statement', 'x + x == 50', 'ExprEngine : Eagerly Assume True', 30]);
+    assert.equal(c.point.pointer, undefined, 'what differs from run to run is left out');
+    assert.deepEqual(c.has, [
+      { symbol: '(reg_$1<int x>) > 10', value: '(bvsgt reg_$1 #x0000000a)' },
+      { symbol: '(reg_$1<int x>) < 20', value: '(bvslt reg_$1 #x00000014)' },
+    ]);
+    assert.deepEqual(c.asked, { symbol: '((reg_$1<int x>) + (reg_$1<int x>)) == 50', value: '(= (bvadd reg_$1 reg_$1) #x00000032)' });
+    assert.deepEqual(c.adds, [{ symbol: '(reg_$1<int x>) + (reg_$1<int x>)', value: '{ [50, 50] }' }], 'what the range solver holds instead');
+    // The head is the first of the nodes only the range solver has, and the report is among them.
+    const range = dump('range', 'z3_refined');
+    const own = new Set(d.only.range);
+    assert.ok(own.has(c.head) && !own.has(c.parent));
+    const reportNode = range.nodes.flatMap((n) => n.points).find((p) => p.has_report)!;
+    assert.ok(own.has(reportNode.node_id!));
+    assert.ok(d.onlyBoxes.range.includes(c.box));
+    assert.equal(range.nodes.find((n) => n.id === c.box)!.points[0].node_id, 52);
+    assert.equal(dump('z3', 'z3_refined').nodes.find((n) => n.id === c.atBox)!.points.some((p) => p.node_id === 51), true);
+
+    // The condition of an if, without a comparison to assume eagerly: the cut is at the block edge.
+    const e = one('z3_refuted');
+    assert.deepEqual([e.head, e.parent, e.at, e.nodes, e.reports], [38, 37, 37, 9, 1]);
+    assert.deepEqual([e.point.kind, e.point.term_kind, e.point.value], ['Edge', 'Condition', true]);
+    assert.deepEqual(e.has, [{ symbol: '(reg_$1<unsigned int x>) & 1U', value: '(not (= (bvand reg_$1 #x00000001) #x00000000))' }]);
+    assert.equal(e.asked?.value, '(not (= (bvxor (bvand reg_$1 #x00000001) #x00000001) #x00000000))');
+
+    // A real division by zero: both solvers explore the same.
+    const kept = real('z3_kept');
+    assert.deepEqual([kept.nodes, kept.cuts, kept.only.range, kept.only.z3, kept.ambiguous], [{ range: 29, z3: 29 }, [], [], [], 0]);
+  });
+
+  it('finds it inside an inlined call, in a loop and in C++', () => {
+    const call = one('z3s_call');
+    assert.deepEqual([call.head, call.nodes, call.reports, call.point.pretty, call.point.location?.line], [32, 21, 1, 'v + v == 7', 5]);
+    assert.equal(call.asked?.value, '(= (bvadd reg_$1 reg_$1) #x00000007)');
+    assert.deepEqual(call.has, [], 'nothing was assumed before it');
+
+    // One per iteration. The second one's path condition has what the first iteration left.
+    const loop = real('z3s_loop');
+    assert.deepEqual(loop.nodes, { range: 274, z3: 116 });
+    assert.equal(loop.only.range.length, 158);
+    assert.deepEqual(loop.cuts.map((c) => [c.head, c.at, c.nodes, c.point.pretty]), [[44, 43, 125, 'n + i == n + 5'], [108, 84, 42, 'n + i == n + 5']]);
+    assert.deepEqual(loop.cuts[0].has, []);
+    assert.deepEqual(loop.cuts[1].has, [{ symbol: '(reg_$1<unsigned int n>) == ((reg_$1<unsigned int n>) + 5U)', value: '(not (= reg_$1 (bvadd reg_$1 #x00000005)))' }]);
+    assert.equal(loop.cuts[1].asked?.value, '(= (bvadd reg_$1 #x00000001) (bvadd reg_$1 #x00000005))');
+    // The two share the nodes after the loop, where their states are the same again.
+    assert.ok(loop.cuts[0].nodes! + loop.cuts[1].nodes! > loop.only.range.length);
+
+    const method = one('z3s_method');
+    assert.deepEqual([method.head, method.nodes, method.reports, method.point.pretty], [37, 10, 1, 'c.twice() == 7']);
+    assert.equal(method.asked?.value, '(= (bvadd reg_$2 reg_$2) #x00000007)');
+    assert.match(method.asked!.symbol, /struct Counter\}\.n>\)\) == 7$/);
+  });
+
+  it('tells a condition Z3 folds from one it refutes', () => {
+    // After x * 3 == 15, Z3 has one value for x: "x == 5" is a constant in its run, and nothing is assumed.
+    const c = one('z3s_fold');
+    assert.deepEqual([c.head, c.parent, c.at, c.nodes, c.reports, c.decided], [33, 31, 31, 8, 0, true]);
+    assert.equal(c.point.tag, 'ExprEngine : Eagerly Assume False');
+    assert.equal(c.asked, undefined);
+    assert.deepEqual(c.has, [{ symbol: '((reg_$1<int x>) * 3) == 15', value: '(= (bvmul reg_$1 #x00000003) #x0000000f)' }]);
+    assert.deepEqual(c.adds, [{ symbol: 'reg_$1<int x>', value: '{ [-2147483648, 4], [6, 2147483647] }' }]);
+    assert.equal(one('z3_refined').decided, undefined);
+  });
+
+  it('reads the formula of a switch case off the other cases', () => {
+    // switch (n * 2) { case 3: ... case 4: ... default: ... }: the cases Z3 keeps carry "not 3".
+    const c = one('z3s_switch');
+    assert.deepEqual([c.head, c.parent, c.at, c.nodes, c.reports], [16, 15, 15, 9, 1]);
+    assert.deepEqual([c.point.term_kind, c.point.case], ['SwitchStmt', { lhs: '3', rhs: null }]);
+    assert.deepEqual(c.asked, { symbol: '(reg_$1<unsigned int n>) * 2U', value: '(= (bvmul reg_$1 #x00000002) #x00000003)' });
+    assert.deepEqual(c.has, []);
+    assert.deepEqual(c.adds, [{ symbol: '(reg_$1<unsigned int n>) * 2U', value: '{ [3, 3] }' }]);
+  });
+
+  it('finds the state a checker split off that Z3 has no values for', () => {
+    // isalpha(c) after c + c == 200: unix.StdCLibraryFunctions makes three states at one program point, a letter,
+    // 128..255 and the rest. Nothing but their constraints differs, and Z3 has two of them.
+    const d = real('z3s_split');
+    assert.deepEqual(d.nodes, { range: 52, z3: 47 });
+    const c = one('z3s_split');
+    assert.deepEqual([c.head, c.parent, c.at, c.nodes, c.boxes, c.reports], [39, 37, 37, 5, 3, 0]);
+    assert.deepEqual([c.point.pretty, c.point.tag], ['isalpha(c)', 'unix.StdCLibraryFunctions']);
+    assert.deepEqual(c.adds, [{ symbol: 'reg_$1<int c>', value: '{ [128, 255] }' }]);
+    assert.deepEqual(c.has, [{ symbol: '((reg_$1<int c>) + (reg_$1<int c>)) == 200', value: '(= (bvadd reg_$1 reg_$1) #x000000c8)' }]);
+    assert.equal(c.asked, undefined);
+    assert.equal(c.decided, undefined);
+  });
+
+  it('finds no cut where Z3 only keeps paths apart', () => {
+    // x > 5 after x > 10 changes nothing for the range solver and adds a formula for Z3.
+    const d = real('z3s_merge');
+    assert.deepEqual([d.cuts, d.only.range, d.only.z3, d.ambiguous], [[], [], [], 0]);
+    assert.deepEqual(d.nodes, { range: 83, z3: 107 });
+  });
+
+  // Handmade graphs. A node: [id, program point]; an edge list; states by node.
+  type P = { kind: string; [k: string]: unknown };
+  const graph = (nodes: [number, P, Record<string, unknown>?][], edges: [number, number][]) => ({
+    nodes: nodes.map(([id, p, state]) => ({ id: `N${id}`, points: [{ ...p, node_id: id }], state: state ?? { store: 's' }, isSink: false, hasReport: !!p.has_report })),
+    edges: edges.map(([a, b]) => [`N${a}`, `N${b}`] as [string, string]),
+  });
+  const edge = (src: number, dst: number, more: Record<string, unknown> = {}): P => ({ kind: 'Edge', src_id: src, dst_id: dst, terminator: null, term_kind: null, tag: null, ...more });
+  const stmt = (pretty: string, tag: string | null = null, more: Record<string, unknown> = {}): P => ({ kind: 'Statement', stmt_kind: 'CallExpr', stmt_point_kind: 'PostStmt', pretty, tag, ...more });
+  const cs = (...list: [string, string][]) => ({ store: 's', constraints: list.map(([symbol, range]) => ({ symbol, range })) });
+
+  it('matches states a checker split by the checker nodes before them', () => {
+    // After f(): three states with one store, tagged Note, Plain, Note, all on their way to the same block edge.
+    const split = (tags: string[]) => {
+      const nodes: [number, P, Record<string, unknown>?][] = [[1, edge(3, 2)], [2, stmt('f()', 'chk')]];
+      const edges: [number, number][] = [[1, 2]];
+      tags.forEach((tag, i) => {
+        const a = 10 + i * 10;
+        nodes.push([a, stmt('f()', tag), cs(['c', `{ ${tag}${i} }`])], [a + 1, edge(2, 1)], [a + 2, stmt('after', null, { stmt_kind: 'ReturnStmt' })]);
+        edges.push([2, a], [a, a + 1], [a + 1, a + 2]);
+      });
+      return graph(nodes, edges);
+    };
+    // Z3 lacks the one with the other tag: that state is the range solver's only.
+    const d = solverDiff(split(['Note', 'chk', 'Note']), split(['Note', 'Note']));
+    assert.equal(d.ambiguous, 0);
+    assert.deepEqual(d.cuts.map((c) => [c.by, c.head, c.parent, c.at, c.nodes, c.unsure]), [['range', 20, 2, 2, 3, undefined]]);
+    assert.deepEqual(d.cuts[0].adds, [{ symbol: 'c', value: '{ chk1 }' }]);
+    assert.deepEqual(d.only.range, [20, 21, 22]);
+    // Z3 lacks one of two that nothing tells apart: all are taken as explored by both, and the place is counted.
+    const same = solverDiff(split(['Note', 'chk', 'Note']), split(['chk', 'Note']));
+    assert.equal(same.ambiguous, 1);
+    assert.deepEqual([same.cuts, same.only.range, same.only.z3], [[], [], []]);
+    // The other way round: the range solver lacks the state.
+    const z = solverDiff(split(['Note', 'Note']), split(['Note', 'chk', 'Note']));
+    assert.deepEqual(z.cuts.map((c) => [c.by, c.head, c.parent, c.at]), [['z3', 20, 2, 2]]);
+    assert.deepEqual(z.only.z3, [20, 21, 22]);
+    assert.equal(z.cuts[0].asked, undefined, 'only Z3 is asked');
+  });
+
+  it('does not explain a cut behind states it could not tell apart', () => {
+    // Two states with the same tag in the range solver's graph, one in Z3's; then a branch only the first one's path takes.
+    const build = (n: number, withTrue: boolean) => {
+      const nodes: [number, P, Record<string, unknown>?][] = [[1, edge(3, 2)], [2, stmt('f()', 'chk')]];
+      const edges: [number, number][] = [[1, 2]];
+      for (let i = 0; i < n; i++) {
+        const a = 10 + i * 10;
+        nodes.push([a, stmt('f()', 'Note'), cs(['c', `{ ${i} }`])], [a + 1, edge(2, 1)], [a + 2, stmt('r != 0', null, { stmt_kind: 'BinaryOperator' })]);
+        edges.push([2, a], [a, a + 1], [a + 1, a + 2]);
+        nodes.push([a + 3, edge(1, 0, { term_kind: 'Condition', terminator: 'if (r)', value: false })]);
+        edges.push([a + 2, a + 3]);
+        if (withTrue && i === 0) {
+          nodes.push([a + 4, edge(1, 5, { term_kind: 'Condition', terminator: 'if (r)', value: true })], [a + 5, stmt('then')]);
+          edges.push([a + 2, a + 4], [a + 4, a + 5]);
+        }
+      }
+      return graph(nodes, edges);
+    };
+    const d = solverDiff(build(2, true), build(1, false));
+    assert.equal(d.ambiguous, 1);
+    assert.deepEqual(d.cuts.map((c) => [c.by, c.head, c.unsure, c.at, c.has, c.asked]), [['range', 14, true, undefined, undefined, undefined]]);
+    // With one state on each side there is nothing unsure about the same branch.
+    const sure = solverDiff(build(1, true), build(1, false));
+    assert.equal(sure.ambiguous, 0);
+    assert.deepEqual(sure.cuts.map((c) => [c.head, c.unsure, c.at]), [[14, undefined, 12]]);
+  });
+
+  it('takes a path that ends early in one graph as explored by both up to its end', () => {
+    // The range solver goes on after a node where Z3's path ends (a sink there).
+    const r = graph([[1, edge(2, 1)], [2, stmt('a')], [3, stmt('b')], [4, edge(1, 0)]], [[1, 2], [2, 3], [3, 4]]);
+    const z = graph([[1, edge(2, 1)], [2, stmt('a')]], [[1, 2]]);
+    const d = solverDiff(r, z);
+    assert.deepEqual(d.only.range, [3, 4]);
+    assert.deepEqual(d.only.z3, []);
+    assert.deepEqual(d.cuts.map((c) => [c.by, c.head, c.parent, c.at]), [['range', 3, 2, 2]]);
+  });
+
+  it('reads case values and ranges in two\'s complement', () => {
+    // A case: what the dump has for it, the block it leads to, and the formulas of its state.
+    const build = (cases: [unknown, number, [string, string][]][]) => {
+      const nodes: [number, P, Record<string, unknown>?][] = [[1, edge(2, 1)], [2, stmt('x')]];
+      const edges: [number, number][] = [[1, 2]];
+      for (const [c, block, formulas] of cases) {
+        nodes.push([10 + block, edge(1, block, { term_kind: 'SwitchStmt', terminator: 'switch (x)', case: c }), cs(...formulas)], [20 + block, stmt(`body${block}`)]);
+        edges.push([2, 10 + block], [10 + block, 20 + block]);
+      }
+      return graph(nodes, edges);
+    };
+    const not1 = '(not (= x #xffffffff))';
+    const notRange = '(or (bvslt x #x00000001) (bvsgt x #x00000005))';
+    const notBit = '(not (= b #b1))';
+    const r = build([[{ lhs: '-1', rhs: null }, 3, []], [{ lhs: '1', rhs: '5' }, 4, []], [{ lhs: '1', rhs: null }, 5, []], [{ lhs: '7', rhs: null }, 6, []], ['default', 7, []]]);
+    const z = build([['default', 7, [['x', not1], ['x', notRange], ['b', notBit], ['x', '(not (= x #x00000008))']]]]);
+    const d = solverDiff(r, z);
+    const asked = (lhs: string) => d.cuts.find((c) => (c.point.case as { lhs: string }).lhs === lhs && (lhs !== '1' || (c.point.case as { rhs: unknown }).rhs === null))?.asked;
+    assert.equal(d.cuts.length, 4);
+    assert.deepEqual(asked('-1'), { symbol: 'x', value: '(= x #xffffffff)' });
+    assert.deepEqual(asked('1'), { symbol: 'b', value: '(= b #b1)' }, 'a one-bit literal');
+    assert.deepEqual(d.cuts.find((c) => (c.point.case as { rhs: unknown }).rhs === '5')?.asked, { symbol: 'x', value: '(and (bvsge x #x00000001) (bvsle x #x00000005))' });
+    assert.equal(asked('7'), undefined, 'no case carries "not 7"');
+    assert.ok(d.cuts.every((c) => c.at === 2));
+  });
+
+  it('refuses graphs of different functions', () => {
+    const a = graph([[1, edge(2, 1)], [2, stmt('a')]], [[1, 2]]);
+    const b = graph([[1, edge(7, 6)], [2, stmt('a')]], [[1, 2]]);
+    assert.throws(() => solverDiff(a, b), /do not start at the same program point/);
+  });
+
+  it('puts the two runs side by side, named as the Exploded graph tab names nodes', () => {
+    const fn = 'z3_refined';
+    const range = { graph: dump('range', fn), stderr: printed('range', fn) };
+    const z3 = { graph: dump('z3', fn), stderr: printed('z3', fn) };
+    const c = compareSolverRuns(fn, 'range', range, z3);
+    assert.deepEqual([c.shown, c.ambiguous, c.slow], ['range', 0, false]);
+    assert.deepEqual(c.runs.range, {
+      nodes: 29, own: 5, reports: [{ key: 'core.DivideZero|z3.c:31|Division by zero', label: 'Division by zero (z3.c:31)' }],
+      ownReports: ['Division by zero (z3.c:31)'], ms: 0.3, limits: [],
+    });
+    assert.deepEqual(c.runs.z3, { nodes: 25, own: 0, reports: [], ownReports: [], ms: 6.8, limits: [] });
+    assert.equal(c.own.length, 5);
+    assert.ok(c.own.every((id) => range.graph.nodes.some((n) => n.id === id)), 'ids of the graph on screen');
+    assert.equal(c.parts.length, 1);
+    const p = c.parts[0];
+    assert.deepEqual([p.by, p.head, p.at, p.nodes, p.reports, p.atId], ['range', '#52', '#51', 5, 1, undefined]);
+    assert.equal(range.graph.nodes.find((n) => n.id === p.headId)!.points[0].node_id, 52);
+    assert.equal(p.asked?.value, '(= (bvadd reg_$1 reg_$1) #x00000032)');
+    assert.equal((p as unknown as Record<string, unknown>).box, undefined);
+    // With Z3's graph on screen the same place is a node of that graph: where the range solver goes on.
+    const onZ3 = compareSolverRuns(fn, 'z3', range, z3);
+    assert.deepEqual(onZ3.own, []);
+    assert.deepEqual([onZ3.parts[0].head, onZ3.parts[0].headId, onZ3.parts[0].at], ['#52', undefined, '#51']);
+    assert.ok(z3.graph.nodes.find((n) => n.id === onZ3.parts[0].atId)!.points.some((q) => q.node_id === 51));
+    // A run of 15 s or more may hold a query that ran out of time.
+    const slow = compareSolverRuns(fn, 'range', range, { ...z3, stderr: z3.stderr.replace('0.0068 ( 97.1%)', '15.2000 ( 97.1%)') });
+    assert.deepEqual([slow.runs.z3.ms, slow.slow], [15200, true]);
+    // Same paths, more nodes: Z3 keeps apart what the range solver merges.
+    const merge = compareSolverRuns('z3s_merge', 'range', { graph: dump('range', 'z3s_merge'), stderr: printed('range', 'z3s_merge') }, { graph: dump('z3', 'z3s_merge'), stderr: printed('z3', 'z3s_merge') });
+    assert.deepEqual([merge.parts, merge.runs.range.nodes, merge.runs.z3.nodes, merge.runs.range.own, merge.runs.z3.own], [[], 40, 52, 0, 0]);
+  });
+
+  /** A runner whose "other" run writes a recorded dump. */
+  const fakeRunner = (other: { dot?: string; stderr?: string; code?: number; aborted?: boolean; ms?: number }) => {
+    const calls: { fn: string | undefined; trim: boolean; cc1Args: string[]; extra: string[] }[] = [];
+    const runner: CompareSolversInput['runner'] = {
+      async runExplodedGraph(_file, fn, trim, fo, extra = []) {
+        calls.push({ fn, trim, cc1Args: fo?.cc1Args ?? [], extra });
+        if (other.ms) {
+          await new Promise((done) => setTimeout(done, other.ms));
+        }
+        const dotPath = path.join(work, `other-${calls.length}-${Math.random().toString(36).slice(2)}.dot`);
+        if (other.dot !== undefined) {
+          fs.writeFileSync(dotPath, other.dot);
+        }
+        return { args: ['clang'], cwd: work, stdout: '', stderr: other.stderr ?? '', code: other.code ?? 0, aborted: other.aborted, dotPath };
+      },
+    };
+    return { runner, calls };
+  };
+  const raw = (solver: Solver, fn: string) => zlib.gunzipSync(fs.readFileSync(path.join(dumps, `${solver}-${fn}.dot.gz`))).toString('utf8');
+  const input = (shown: Solver, fn: string, runner: CompareSolversInput['runner'], more: Partial<CompareSolversInput> = {}): CompareSolversInput => {
+    const dotPath = path.join(work, `shown-${shown}-${fn}.dot`);
+    fs.writeFileSync(dotPath, raw(shown, fn));
+    return {
+      runner, file: 'z3.c', functionName: fn, extraCheckers: ['debug.Stats'],
+      fileOptions: { analyzerConfig: { 'max-nodes': '1000' }, cc1Args: shown === 'z3' ? ['-x', '-analyzer-constraints=z3'] : ['-x'], extraArgs: [] },
+      shown: { dotPath, stderr: printed(shown, fn) }, z3Flag: 'z3', maxBytes: 1 << 30, ...more,
+    };
+  };
+
+  it('runs the other solver with the options of the run on screen', async () => {
+    const fn = 'z3_refuted';
+    const z = fakeRunner({ dot: raw('z3', fn), stderr: printed('z3', fn) });
+    const c = await compareSolvers(input('range', fn, z.runner, { z3Flag: 'unsupported-z3' }));
+    assert.deepEqual(z.calls, [{ fn, trim: false, cc1Args: ['-x', '-analyzer-constraints=unsupported-z3', '-analyzer-display-progress'], extra: ['debug.Stats'] }]);
+    assert.deepEqual([c.shown, c.runs.range.nodes, c.runs.z3.nodes, c.parts.map((p) => p.head)], ['range', 26, 21, ['#38']]);
+    assert.deepEqual(c.runs.range.ownReports, ["Dereference of null pointer (loaded from variable 'p') (z3.c:19)"]);
+    assert.deepEqual(fs.readdirSync(work).filter((f) => f.startsWith('other-')), [], 'the dump of the other run is removed');
+    // From Z3's graph: the range solver runs, with the flag taken out.
+    const r = fakeRunner({ dot: raw('range', fn), stderr: printed('range', fn) });
+    const back = await compareSolvers(input('z3', fn, r.runner));
+    assert.deepEqual(r.calls[0].cc1Args, ['-x', '-analyzer-display-progress']);
+    assert.deepEqual([back.shown, back.own, back.parts.map((p) => [p.by, p.head, p.headId, p.at])], ['z3', [], [['range', '#38', undefined, '#37']]]);
+    assert.ok(back.parts[0].atId);
+  });
+
+  it('says why there is nothing to compare', async () => {
+    const fn = 'z3_kept';
+    const fails = async (other: Parameters<typeof fakeRunner>[0], more: Partial<CompareSolversInput> = {}) => {
+      try {
+        await compareSolvers(input('range', fn, fakeRunner(other).runner, more));
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return 'no error';
+    };
+    assert.equal(await fails({ stderr: "error: analyzer constraint manager 'z3' is only available if LLVM was built with -DLLVM_ENABLE_Z3_SOLVER=ON\n", code: 1 }), NO_Z3_TEXT);
+    assert.match(await fails({ stderr: "error: invalid value 'z3' in '-analyzer-constraints=z3'\n", code: 1 }), /invalid value 'z3'/);
+    assert.equal(await fails({ aborted: true, code: 1 }), 'cancelled');
+    assert.match(await fails({ code: 1 }), /wrote no exploded graph \(exit 1\)/);
+    // The runner kills clang at its time limit: no message, and the time is up.
+    assert.match(await fails({ code: 1, ms: 40 }, { timeoutMs: 20 }), /did not finish with the Z3 solver within/);
+    assert.match(await fails({ dot: raw('z3', fn) }, { maxBytes: 1000 }), /too large to compare/);
+    const gone = input('range', fn, fakeRunner({ dot: raw('z3', fn) }).runner);
+    fs.rmSync(gone.shown.dotPath);
+    await assert.rejects(compareSolvers(gone), /not on disk any more/);
+    // Another function's graph is not this one's.
+    assert.match(await fails({ dot: raw('z3', 'z3s_switch') }), /do not start at the same program point|too different/);
   });
 });
 

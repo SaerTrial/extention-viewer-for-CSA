@@ -280,6 +280,8 @@ class Side {
   readonly sure: Uint8Array;
   /** For a matched landmark: the matched landmarks after it. */
   readonly edges = new Map<number, Set<number>>();
+  /** For a matched landmark: the nodes before its next landmarks where a path of the other graph ends. */
+  readonly ends = new Map<number, Set<number>>();
   /** A matched landmark's partner in the other graph: the first sure one, else the first. */
   readonly partner = new Map<number, number>();
   private readonly after = new Map<number, number[]>();
@@ -407,14 +409,20 @@ class Side {
     return out;
   }
 
-  /** The nodes both solvers explore: matched landmarks, and what lies between one and a matched one after it. */
+  /**
+   * The nodes both solvers explore: matched landmarks, and what lies between one
+   * and a matched one after it, or a node the other graph's path ends at.
+   */
   common(): Uint8Array {
     const { n, succ, pred, mark } = this.f;
     const common = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
       common[i] = this.matched[i];
     }
-    for (const [s, ts] of this.edges) {
+    const none = new Set<number>();
+    for (const s of new Set([...this.edges.keys(), ...this.ends.keys()])) {
+      const ts = this.edges.get(s) ?? none;
+      const ends = this.ends.get(s) ?? none;
       const inside = new Set<number>();
       const queue = [...succ[s]];
       for (let h = 0; h < queue.length; h++) {
@@ -425,10 +433,10 @@ class Side {
         inside.add(y);
         queue.push(...succ[y]);
       }
-      // Back from the matched landmarks: the nodes of this stretch that lead to one.
+      // Back from the matched landmarks and the ends: the nodes of this stretch that lead to one.
       const back: number[] = [];
       for (const y of inside) {
-        if (succ[y].some((t) => mark[t] && ts.has(t))) {
+        if (ends.has(y) || succ[y].some((t) => mark[t] && ts.has(t))) {
           back.push(y);
         }
       }
@@ -569,7 +577,12 @@ function literalIs(literal: string, n: string): boolean {
   const hex = literal.startsWith('#x');
   const bits = (literal.length - 2) * (hex ? 4 : 1);
   try {
-    return BigInt((hex ? '0x' : '0b') + literal.slice(2)) === BigInt.asUintN(bits, BigInt(n));
+    const v = BigInt(n);
+    // A value the width has no room for is not this literal, whatever is left of it.
+    if (v >= 1n << BigInt(bits) || v < -(1n << BigInt(bits - 1))) {
+      return false;
+    }
+    return BigInt((hex ? '0x' : '0b') + literal.slice(2)) === BigInt.asUintN(bits, v);
   } catch {
     return false;
   }
@@ -641,12 +654,28 @@ export function solverDiff(range: EGraph, z3: EGraph): SolverDiff {
     Z.pairWith(y, x, !weak);
     queue.push(x, y, weak ? WEAK : SURE);
   };
-  const edge = (s: Side, from: number, to: number) => {
-    const set = s.edges.get(from);
+  const add = (m: Map<number, Set<number>>, from: number, to: number) => {
+    const set = m.get(from);
     if (set) {
       set.add(to);
     } else {
-      s.edges.set(from, new Set([to]));
+      m.set(from, new Set([to]));
+    }
+  };
+  const edge = (s: Side, from: number, to: number) => add(s.edges, from, to);
+  // A path that ends in `mine` at `leaf`, a landmark after `x`, where the other graph goes on after `y`:
+  // both explore the node it ends at, in both graphs.
+  const pathEnd = (mine: Side, x: number, leaf: number, other: Side, y: number) => {
+    const key = mine.f.key[leaf];
+    if (mine.f.succ[leaf].length || !other.keysAfter(y).has(key)) {
+      return;
+    }
+    mine.matched[leaf] = 1;
+    edge(mine, x, leaf);
+    for (const w of other.stretch(y)) {
+      if (!other.f.mark[w] && other.f.key[w] === key) {
+        add(other.ends, y, w);
+      }
     }
   };
   const roots = matchLandmarks(R, R.f.roots, undefined, Z, Z.f.roots, undefined);
@@ -678,17 +707,14 @@ export function solverDiff(range: EGraph, z3: EGraph): SolverDiff {
       hitY.add(v);
       pair(u, v, weak || weakHere);
     }
-    // A path that ends in one graph where the other goes on: both explore the node it ends at.
     for (const u of ax) {
-      if (!hitX.has(u) && !R.f.succ[u].length && Z.keysAfter(y).has(R.f.key[u])) {
-        R.matched[u] = 1;
-        edge(R, x, u);
+      if (!hitX.has(u)) {
+        pathEnd(R, x, u, Z, y);
       }
     }
     for (const v of ay) {
-      if (!hitY.has(v) && !Z.f.succ[v].length && R.keysAfter(x).has(Z.f.key[v])) {
-        Z.matched[v] = 1;
-        edge(Z, y, v);
+      if (!hitY.has(v)) {
+        pathEnd(Z, y, v, R, x);
       }
     }
   }
