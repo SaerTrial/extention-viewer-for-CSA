@@ -1,0 +1,88 @@
+Homebrew clang version 19.1.7
+range-z3_refuted.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_refuted : 7.7 ms
+  z3.c:16:5: warning: z3_refuted -> Total CFGBlocks: 6 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3.c:19:12: warning: Dereference of null pointer (loaded from variable 'p') [core.NullDereference]
+  0.0002 ( 56.3%)   0.0019 ( 47.1%)   0.0022 ( 48.0%)   0.0077 ( 40.4%)    9164883  Path exploration time
+z3-z3_refuted.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_refuted : 27.7 ms
+  z3.c:16:5: warning: z3_refuted -> Total CFGBlocks: 6 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0028 ( 96.3%)   0.0048 ( 98.0%)   0.0076 ( 97.4%)   0.0277 ( 99.3%)   53442284  Path exploration time
+range-z3_refined.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_refined : 0.3 ms
+  z3.c:26:5: warning: z3_refined -> Total CFGBlocks: 7 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3.c:31:20: warning: Division by zero [core.DivideZero]
+  0.0002 ( 54.3%)   0.0001 ( 49.6%)   0.0003 ( 52.3%)   0.0003 ( 52.3%)    2026540  Path exploration time
+z3-z3_refined.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_refined : 6.8 ms
+  z3.c:26:5: warning: z3_refined -> Total CFGBlocks: 7 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0060 ( 98.4%)   0.0007 ( 87.3%)   0.0067 ( 97.0%)   0.0068 ( 97.1%)   76595296  Path exploration time
+range-z3_kept.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_kept : 0.3 ms
+  z3.c:38:5: warning: z3_kept -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3.c:40:15: warning: Division by zero [core.DivideZero]
+  0.0002 ( 55.2%)   0.0001 ( 48.7%)   0.0003 ( 52.1%)   0.0003 ( 52.2%)    1695767  Path exploration time
+z3-z3_kept.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3.c z3_kept : 1.8 ms
+  z3.c:38:5: warning: z3_kept -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3.c:40:15: warning: Division by zero [core.DivideZero]
+  0.0014 ( 60.7%)   0.0004 ( 74.0%)   0.0018 ( 63.4%)   0.0018 ( 63.4%)   16314244  Path exploration time
+range-z3s_call.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_call : 1.7 ms
+  z3solver.c:10:5: warning: z3s_call -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3solver.c:13:15: warning: Division by zero [core.DivideZero]
+  0.0003 ( 71.9%)   0.0004 ( 77.1%)   0.0008 ( 74.7%)   0.0017 ( 87.2%)    4857849  Path exploration time
+z3-z3s_call.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_call : 3.3 ms
+  z3solver.c:10:5: warning: z3s_call -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0028 ( 97.0%)   0.0005 ( 83.4%)   0.0033 ( 94.5%)   0.0033 ( 94.4%)   33669015  Path exploration time
+range-z3s_merge.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_merge : 7.5 ms
+  z3solver.c:19:5: warning: z3s_merge -> Total CFGBlocks: 8 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0003 ( 62.9%)   0.0015 ( 44.4%)   0.0018 ( 46.4%)   0.0075 ( 40.0%)    8248235  Path exploration time
+z3-z3s_merge.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_merge : 30.1 ms
+  z3solver.c:19:5: warning: z3s_merge -> Total CFGBlocks: 8 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0064 ( 98.2%)   0.0045 ( 97.4%)   0.0109 ( 97.9%)   0.0301 ( 99.2%)  101755947  Path exploration time
+range-z3s_fold.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_fold : 0.3 ms
+  z3solver.c:32:5: warning: z3s_fold -> Total CFGBlocks: 7 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0002 ( 64.1%)   0.0001 ( 50.6%)   0.0003 ( 57.4%)   0.0003 ( 57.3%)    1809233  Path exploration time
+z3-z3s_fold.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_fold : 2.2 ms
+  z3solver.c:32:5: warning: z3s_fold -> Total CFGBlocks: 7 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0018 ( 95.7%)   0.0005 ( 80.8%)   0.0022 ( 92.2%)   0.0022 ( 92.0%)   20642422  Path exploration time
+range-z3s_loop.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_loop : 0.7 ms
+  z3solver.c:42:5: warning: z3s_loop -> Total CFGBlocks: 8 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0004 ( 77.9%)   0.0002 ( 65.9%)   0.0006 ( 73.3%)   0.0007 ( 77.9%)    4051063  Path exploration time
+z3-z3s_loop.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_loop : 4.5 ms
+  z3solver.c:42:5: warning: z3s_loop -> Total CFGBlocks: 8 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0040 ( 97.5%)   0.0006 ( 84.7%)   0.0046 ( 95.7%)   0.0045 ( 95.5%)   49603540  Path exploration time
+range-z3s_switch.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_switch : 0.5 ms
+  z3solver.c:51:5: warning: z3s_switch -> Total CFGBlocks: 6 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3solver.c:55:15: warning: Division by zero [core.DivideZero]
+  0.0002 ( 55.2%)   0.0001 ( 46.4%)   0.0003 ( 50.7%)   0.0005 ( 48.1%)    1965192  Path exploration time
+z3-z3s_switch.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_switch : 2.2 ms
+  z3solver.c:51:5: warning: z3s_switch -> Total CFGBlocks: 6 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0018 ( 95.5%)   0.0004 ( 79.7%)   0.0022 ( 92.0%)   0.0022 ( 92.0%)   22675838  Path exploration time
+range-z3s_split.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_split : 2.7 ms
+  z3solver.c:67:5: warning: z3s_split -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0003 ( 77.5%)   0.0006 ( 80.9%)   0.0009 ( 79.5%)   0.0027 ( 91.9%)    5376384  Path exploration time
+z3-z3s_split.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.c z3s_split : 11.1 ms
+  z3solver.c:67:5: warning: z3s_split -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0102 ( 99.1%)   0.0009 ( 89.4%)   0.0110 ( 98.3%)   0.0111 ( 98.3%)  143043885  Path exploration time
+range-z3s_method.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.cpp z3s_method(const Counter &) : 1.7 ms
+  z3solver.cpp:9:5: warning: z3s_method -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 0 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  z3solver.cpp:12:15: warning: Division by zero [core.DivideZero]
+  0.0003 ( 71.9%)   0.0003 ( 69.7%)   0.0007 ( 70.8%)   0.0017 ( 85.5%)    4361884  Path exploration time
+z3-z3s_method.dot exit=0
+  ANALYZE (Path,  Inline_Regular): z3solver.cpp z3s_method(const Counter &) : 3.1 ms
+  z3solver.cpp:9:5: warning: z3s_method -> Total CFGBlocks: 5 | Unreachable CFGBlocks: 1 | Exhausted Block: no | Empty WorkList: yes [debug.Stats]
+  0.0026 ( 96.9%)   0.0005 ( 82.8%)   0.0031 ( 94.2%)   0.0031 ( 94.2%)   31630312  Path exploration time

@@ -65,7 +65,8 @@ export interface CompareInput {
   onProgress?: (done: number, total: number) => void;
 }
 
-function reportKey(r: { checker?: string; file: string; line: number; message: string }) {
+/** A report as two runs of one function can be compared by: checker, place and message. */
+export function reportKey(r: { checker?: string; file: string; line: number; message: string }) {
   const base = r.file.split(/[\\/]/).pop();
   return { key: `${r.checker ?? ''}|${base}:${r.line}|${r.message}`, label: `${r.message} (${base}:${r.line})` };
 }
