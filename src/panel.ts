@@ -19,6 +19,7 @@ import type {
 import type { RunChanges } from './runDiff';
 import type { DataDeps } from './dataDeps';
 import type { CrosscheckModel } from './z3walk';
+import type { Solver } from './solverDiff';
 import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
@@ -114,8 +115,10 @@ export interface InspectorModel {
     actors: CheckerActor[];
     /** Report node id → its checkers: the one clang names in the warning first, then the one in the node's tag. */
     reportBy: Record<string, string[]>;
-    /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. */
+    /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. Not with Z3 as the solver: the visitor reads ranges, and that run has none. */
     crosscheck?: CrosscheckModel;
+    /** The solver of this run: the range solver, or Z3 (-analyzer-constraints=z3). Its states list ranges, or formulas. */
+    solver: Solver;
     trimmed: boolean;
     /** Stack frames: 0 is the inspected function, the others are inlined calls. */
     frames: EGraphFrame[];

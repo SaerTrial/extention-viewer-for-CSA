@@ -1,6 +1,6 @@
-/* Z3 as the constraint solver (-analyzer-constraints=z3): where it explores other paths than the range solver. */
+/* Z3 as the solver (-analyzer-constraints=z3). To watch: Exploded graph, "Z3 solver", Compare. Needs a clang built with Z3. */
 
-/* 2 * v is never 7, which the range solver cannot tell: the cut is inside the inlined call. */
+/* 2 * v is never 7, which the range solver cannot tell: Z3 stops inside the inlined call. */
 static int odd_double(int v) {
   if (v + v == 7)
     return 1;
@@ -14,7 +14,7 @@ int z3s_call(int a) {
   return 0;
 }
 
-/* No cut. x > 5 follows from x > 10: the range solver's state stays as it is, Z3's set of
+/* Same paths. x > 5 follows from x > 10: the range solver's state stays as it is, Z3's set of
  * formulas grows. So the two paths around "if (flag)" meet again for the range solver only. */
 int z3s_merge(int x, int flag) {
   int r = 0;
@@ -38,7 +38,7 @@ int z3s_fold(int x) {
   return 0;
 }
 
-/* n + i is never n + 5 for i < 2: one cut per iteration. */
+/* n + i is never n + 5 for i < 2: one infeasible side per iteration. */
 int z3s_loop(unsigned n) {
   int hits = 0;
   for (unsigned i = 0; i < 2; i++)

@@ -150,8 +150,8 @@ export interface CompareSolversInput {
   /** The options and the extra checkers of the run on screen. */
   fileOptions: FileOptions;
   extraCheckers: string[];
-  /** The run on screen: its dump, untrimmed and still on disk, and what clang printed. */
-  shown: { dotPath: string; stderr: string };
+  /** The run on screen: its dump, untrimmed and still on disk, what clang printed, and its solver (when not given: as `fileOptions.cc1Args` say). */
+  shown: { dotPath: string; stderr: string; solver?: Solver };
   /** What -analyzer-constraints takes for Z3 with this clang: "z3", or "unsupported-z3" from clang 23. */
   z3Flag: string;
   /** Larger dumps are not compared. */
@@ -161,6 +161,8 @@ export interface CompareSolversInput {
   signal?: AbortSignal;
   onRun?: (solver: Solver, res: RunResult) => void;
 }
+
+const SHOW_TIME = '-analyzer-display-progress';
 
 /** What a clang without Z3 says to -analyzer-constraints=z3, and to the crosscheck. */
 export const NO_Z3 = /only available if LLVM was built with -DLLVM_ENABLE_Z3_SOLVER|not compiled with Z3 support/;
@@ -174,7 +176,7 @@ export const NO_Z3_TEXT = 'This clang was built without Z3 (LLVM_ENABLE_Z3_SOLVE
  */
 export async function compareSolvers(input: CompareSolversInput): Promise<SolverComparison> {
   const { runner, file, functionName: fn, fileOptions: fo } = input;
-  const shown = solverOf(fo.cc1Args);
+  const shown = input.shown.solver ?? solverOf(fo.cc1Args);
   const other: Solver = shown === 'z3' ? 'range' : 'z3';
   const size = (p: string) => (fs.existsSync(p) ? fs.statSync(p).size : -1);
   const tooLarge = (bytes: number) => new Error(`an exploded graph of ${Math.round(bytes / (1 << 20))} MB is too large to compare: lower max-nodes for this file`);
@@ -184,7 +186,9 @@ export async function compareSolvers(input: CompareSolversInput): Promise<Solver
   if (size(input.shown.dotPath) > input.maxBytes) {
     throw tooLarge(size(input.shown.dotPath));
   }
-  const cc1Args = [...new Set([...withSolver(fo.cc1Args, other === 'z3' ? input.z3Flag : undefined), '-analyzer-display-progress'])];
+  // The file's flags come last in the command, so this is the solver whatever the other flags name. The time: for the table.
+  const flags = withSolver(fo.cc1Args, other === 'z3' ? input.z3Flag : 'range');
+  const cc1Args = flags.includes(SHOW_TIME) ? flags : [...flags, SHOW_TIME];
   const started = Date.now();
   const res = await runner.runExplodedGraph(file, fn, false, { ...fo, cc1Args }, input.extraCheckers, input.signal);
   input.onRun?.(other, res);

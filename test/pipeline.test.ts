@@ -2459,7 +2459,7 @@ describe('Z3 as the solver', () => {
     assert.equal(c.decided, undefined);
   });
 
-  it('finds no cut where Z3 only keeps paths apart', () => {
+  it('finds the same paths where Z3 only keeps them apart', () => {
     // x > 5 after x > 10 changes nothing for the range solver and adds a formula for Z3.
     const d = real('z3s_merge');
     assert.deepEqual([d.cuts, d.only.range, d.only.z3, d.ambiguous], [[], [], [], 0]);
@@ -2505,7 +2505,7 @@ describe('Z3 as the solver', () => {
     assert.equal(z.cuts[0].asked, undefined, 'only Z3 is asked');
   });
 
-  it('does not explain a cut behind states it could not tell apart', () => {
+  it('does not explain a place behind states it could not tell apart', () => {
     // Two states with the same tag in the range solver's graph, one in Z3's; then a branch only the first one's path takes.
     const build = (n: number, withTrue: boolean) => {
       const nodes: [number, P, Record<string, unknown>?][] = [[1, edge(3, 2)], [2, stmt('f()', 'chk')]];
@@ -2646,7 +2646,16 @@ describe('Z3 as the solver', () => {
     // From Z3's graph: the range solver runs, with the flag taken out.
     const r = fakeRunner({ dot: raw('range', fn), stderr: printed('range', fn) });
     const back = await compareSolvers(input('z3', fn, r.runner));
-    assert.deepEqual(r.calls[0].cc1Args, ['-x', '-analyzer-display-progress']);
+    assert.deepEqual(r.calls[0].cc1Args, ['-x', '-analyzer-constraints=range', '-analyzer-display-progress'], 'named: a flag elsewhere in the command may say z3');
+    // The solver of the run on screen can come from elsewhere than the file's flags (the driver flags): then it is given.
+    const given = fakeRunner({ dot: raw('range', fn), stderr: printed('range', fn) });
+    const viaDriver = await compareSolvers({ ...input('range', fn, given.runner), shown: { ...input('z3', fn, given.runner).shown, solver: 'z3' } });
+    assert.deepEqual([viaDriver.shown, given.calls[0].cc1Args], ['z3', ['-x', '-analyzer-constraints=range', '-analyzer-display-progress']]);
+    // A flag that is there twice with one value each stays twice.
+    const twice = fakeRunner({ dot: raw('z3', fn), stderr: printed('z3', fn) });
+    const two = input('range', fn, twice.runner);
+    await compareSolvers({ ...two, fileOptions: { ...two.fileOptions, cc1Args: ['-analyzer-max-loop', '8', '-analyzer-inline-max-stack-depth', '8', '-analyzer-display-progress'] } });
+    assert.deepEqual(twice.calls[0].cc1Args, ['-analyzer-max-loop', '8', '-analyzer-inline-max-stack-depth', '8', '-analyzer-display-progress', '-analyzer-constraints=z3']);
     assert.deepEqual([back.shown, back.own, back.parts.map((p) => [p.by, p.head, p.headId, p.at])], ['z3', [], [['range', '#38', undefined, '#37']]]);
     assert.ok(back.parts[0].atId);
   });
@@ -2673,6 +2682,111 @@ describe('Z3 as the solver', () => {
     await assert.rejects(compareSolvers(gone), /not on disk any more/);
     // Another function's graph is not this one's.
     assert.match(await fails({ dot: raw('z3', 'z3s_switch') }), /do not start at the same program point|too different/);
+  });
+
+  it('has dumps of the demo sources as they are', () => {
+    // A line added to an example moves what the dumps point at: then scripts/z3-solver-fixtures.js makes them again.
+    const lines = (f: string) => fs.readFileSync(path.join(root, 'examples', 'demo', 'src', f), 'utf8').split('\n');
+    for (const [fn, file, code] of [
+      ['z3_refuted', 'z3.c', '(x & 1) ^ 1'], ['z3_refined', 'z3.c', 'x + x == 50'], ['z3s_call', 'z3solver.c', 'v + v == 7'], ['z3s_fold', 'z3solver.c', 'x == 5'],
+      ['z3s_loop', 'z3solver.c', 'n + i == n + 5'], ['z3s_switch', 'z3solver.c', 'switch (n * 2)'], ['z3s_split', 'z3solver.c', 'isalpha(c)'], ['z3s_method', 'z3solver.cpp', 'c.twice() == 7'],
+    ]) {
+      const at = real(fn).cuts[0].point.location!;
+      assert.equal(at.file, file, fn);
+      assert.ok(lines(file)[at.line - 1].includes(code), `${fn}: line ${at.line} of ${file} is "${lines(file)[at.line - 1]}"`);
+    }
+  });
+
+  it('finds the name this clang has for the Z3 solver', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('the stand-in clangs are shell scripts');
+      return;
+    }
+    // Stand-ins that take one name for the solver, as a clang built with Z3 does: "z3" up to clang 22, "unsupported-z3" from clang 23.
+    const standIn = (name: string, takes: string) => {
+      const p = path.join(work, name);
+      const script = [
+        '#!/bin/sh',
+        'for a in "$@"; do case "$a" in',
+        `  -analyzer-constraints=${takes}) exit 0;;`,
+        `  -analyzer-constraints=*) echo "error: invalid value '\${a#*=}' in '$a'" >&2; exit 1;;`,
+        'esac; done',
+        `exec "${CLANG}" "$@"`,
+      ];
+      fs.writeFileSync(p, script.join('\n') + '\n', { mode: 0o755 });
+      return p;
+    };
+    const old = await checkToolchain(standIn('clang-z3-old', 'z3'), EXTDEF);
+    assert.deepEqual([old.z3, old.z3Solver], [true, 'z3']);
+    const renamed = await checkToolchain(standIn('clang-z3-renamed', 'unsupported-z3'), EXTDEF);
+    assert.deepEqual([renamed.z3, renamed.z3Solver], [true, 'unsupported-z3']);
+    assert.match(toolchainSummary(renamed), /Z3: yes \(-analyzer-constraints=unsupported-z3\)/);
+    const none = await checkToolchain(standIn('clang-z3-none', 'neither'), EXTDEF);
+    assert.deepEqual([none.z3, none.z3Solver], [false, undefined]);
+    assert.match(toolchainSummary(none), /Z3: no/);
+    const mine = await checkToolchain(CLANG, EXTDEF);
+    assert.equal(mine.z3, mine.z3Solver !== undefined);
+  });
+
+  it('compares the two solvers of this clang, or says that it has no Z3', async (t) => {
+    const tc = await checkToolchain(CLANG, EXTDEF);
+    const demo = (f: string) => path.join(root, 'examples', 'demo', 'src', f);
+    /** The function explored as the extension does it for the graph on screen, then compared with the other solver's run. */
+    const compare = async (file: string, fn: string, shown: Solver) => {
+      const fo = { analyzerConfig: {}, cc1Args: [...(shown === 'z3' ? [`-analyzer-constraints=${tc.z3Solver}`] : []), '-analyzer-display-progress'], extraArgs: [] };
+      const r = await runner.runExplodedGraph(demo(file), fn, false, fo, ['debug.Stats']);
+      if (egraphOrSkip(t, r) === undefined) {
+        return undefined;
+      }
+      try {
+        return await compareSolvers({
+          runner, file: demo(file), functionName: fn, fileOptions: fo, extraCheckers: ['debug.Stats'],
+          shown: { dotPath: r.dotPath, stderr: r.stderr }, z3Flag: tc.z3Solver ?? 'z3', maxBytes: 1 << 30, timeoutMs: 60_000,
+        });
+      } finally {
+        fs.rmSync(r.dotPath, { force: true });
+      }
+    };
+    if (!tc.z3Solver) {
+      let said = 'no error';
+      try {
+        if ((await compare('z3.c', 'z3_refined', 'range')) === undefined) {
+          return;
+        }
+      } catch (e) {
+        said = (e as Error).message;
+      }
+      assert.equal(said, NO_Z3_TEXT);
+      return;
+    }
+    const refined = await compare('z3.c', 'z3_refined', 'range');
+    if (!refined) {
+      return;
+    }
+    assert.deepEqual([refined.shown, refined.ambiguous, refined.parts.length], ['range', 0, 1], JSON.stringify(refined.parts));
+    const p = refined.parts[0];
+    assert.deepEqual([p.by, p.point.pretty, p.reports, p.decided], ['range', 'x + x == 50', 1, undefined]);
+    assert.match(p.asked?.value ?? '', /^\(= \(bvadd (reg_\$\d+) \1\) #x00000032\)$/);
+    assert.deepEqual(p.has?.map((c) => c.symbol.replace(/\$\d+/, '$')), ['(reg_$<int x>) > 10', '(reg_$<int x>) < 20']);
+    assert.ok(p.headId && refined.own.includes(p.headId));
+    assert.deepEqual([refined.runs.z3.reports, refined.runs.range.ownReports.length, refined.runs.z3.own], [[], 1, 0]);
+    assert.ok(refined.runs.range.ms !== undefined && refined.runs.z3.ms !== undefined, 'both runs say how long the exploration took');
+    // From Z3's graph the same place is the node the range solver takes one more side from.
+    const back = (await compare('z3.c', 'z3_refined', 'z3'))!;
+    assert.deepEqual([back.shown, back.own, back.parts.map((q) => [q.by, q.point.pretty, !!q.atId, q.headId])], ['z3', [], [['range', 'x + x == 50', true, undefined]]]);
+    assert.deepEqual([back.runs.range.nodes, back.runs.z3.nodes], [refined.runs.range.nodes, refined.runs.z3.nodes]);
+    // A real bug: the same paths, and the same report.
+    const kept = (await compare('z3.c', 'z3_kept', 'range'))!;
+    assert.deepEqual([kept.parts, kept.runs.range.ownReports, kept.runs.z3.ownReports, kept.runs.z3.reports.length], [[], [], [], 1]);
+    // A condition Z3 folds, a case of a switch, a state a checker splits off, an inlined call, a loop, and C++.
+    const first = async (file: string, fn: string) => (await compare(file, fn, 'range'))!.parts.map((q) => [q.by, q.point.pretty ?? q.point.terminator, q.decided, !!q.asked]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_fold'), [['range', 'x == 5', true, false]]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_switch'), [['range', 'switch n * 2', undefined, true]]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_split'), [['range', 'isalpha(c)', undefined, false]]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_call'), [['range', 'v + v == 7', undefined, true]]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_loop'), [['range', 'n + i == n + 5', undefined, true], ['range', 'n + i == n + 5', undefined, true]]);
+    assert.deepEqual(await first('z3solver.c', 'z3s_merge'), []);
+    assert.deepEqual(await first('z3solver.cpp', 'z3s_method(const Counter &)'), [['range', 'c.twice() == 7', undefined, true]]);
   });
 });
 

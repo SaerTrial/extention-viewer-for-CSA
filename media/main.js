@@ -34,6 +34,10 @@
     egWalk: null, // the Z3 crosscheck being walked: { report, at } (node ids)
     z3: { results: {}, running: {} }, // "Check with Z3" per report node
     z3Refresh: null, // set by the exploded graph tab: redraws the walk when a result arrives
+    // Exploded graph, "Z3 solver": the range solver and Z3 as the solver compared on the function on screen.
+    // open: the comparison is on (its panel when no node is selected, its marks in the graph); sel: the place chosen.
+    solver: { open: false, running: null, result: null, error: null, sel: -1, toFocus: false },
+    solverRefresh: null, // set by the exploded graph tab: redraws the panel and the marks
     egFocusPending: false,
     egCycle: {},
     report: { idx: 0, step: -1 }, // selected report and path step
@@ -1283,6 +1287,7 @@
       if (!n) {
         if (view && view.svg) highlight(view, '', false);
         table.querySelectorAll('tr.sel').forEach((tr) => tr.classList.remove('sel'));
+        if (S.solver.open) return showSolver();
         add(side,
           el('p', { class: 'note' }, `${eg.nodeCount} nodes. Click a node for its program points and program state.`),
           legend([
@@ -1308,10 +1313,12 @@
       }
       const nav = (ids, title) => [el('h4', {}, title), el('div', { class: 'mono' }, ids.length ? ids.map((x) => [link(label(byId.get(x) || { points: [] }), () => select(x, true)), el('br')]) : '—')];
       add(side, 
-        el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, ['report', (reportBy[id] || [])[0]].filter(Boolean).join(': '))] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
+        el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, ['report', (reportBy[id] || [])[0]].filter(Boolean).join(': '))] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null,
+          solverOwn().has(id) ? [' ', el('span', { class: 'badge sv', title: `The ${SOLVER[other]} does not explore this node` }, `${SOLVER[shown]} only`)] : null),
         el('div', { class: 'actions' },
           btn('Path from root', () => { S.egPathFor = id; markPath(id); }),
           cc.walks[id] ? btn('Z3 crosscheck', () => startWalk(id), '', 'Replay clang\'s Z3 crosscheck of this report: back to the root keeping ranges, then one query') : null),
+        solverSection(id),
         notesSection('egraph', id),
         endSection(n),
         notInlinedSection(n),
@@ -1344,7 +1351,10 @@
       const text = p.pretty || (p.kind === 'Edge' && p.terminator) || '';
       // Where a range comes from: the engine splits the state at a comparison (eagerly-assume), or at the branch.
       const assumed = /Eagerly Assume (True|False)/.exec(p.tag || '');
-      const side = assumed ? ` assumed ${assumed[1].toLowerCase()}` : p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}` : '';
+      // The case a switch leaves by: one value, a range of them (case 1 ... 5), or default.
+      const sw = p.kind === 'Edge' && p.term_kind === 'SwitchStmt' ? p.case : null;
+      const side = assumed ? ` assumed ${assumed[1].toLowerCase()}` : p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}`
+        : sw && typeof sw === 'object' ? ` case ${sw.lhs}${sw.rhs === null || sw.rhs === undefined ? '' : ' ... ' + sw.rhs}` : sw ? ` ${sw}` : '';
       return text ? [el('b', {}, String(text).replace(/\s+/g, ' ').slice(0, 60)), side] : null;
     };
     const pointText = (p) => [
@@ -1490,7 +1500,151 @@
             'Set ' + Object.entries(LIFTED).map(([o, v]) => `${o}=${v}`).join(', ') + ' for this file and re-run (the defaults of clang 20)') : null),
       ];
     };
-    // The walk when one is on, else the node.
+    // The range solver and Z3 as the solver on this function (src/solverCompare.ts). While S.solver.open the side
+    // panel is the comparison when no node is selected, and the graph marks what only this graph's solver explores.
+    const shown = eg.solver === 'z3' ? 'z3' : 'range';
+    const other = shown === 'z3' ? 'range' : 'z3';
+    const SOLVER = { range: 'range solver', z3: 'Z3 solver' };
+    const solverResult = () => (S.solver.open ? S.solver.result : null);
+    const solverOwn = () => new Set((solverResult() || { own: [] }).own);
+    // A place where the two part, as a node of this graph: the first node only this graph's solver has, or the node the other one goes on from.
+    const partHere = (p) => (p.by === shown ? { name: p.head, id: p.headId } : { name: p.at, id: p.atId });
+    const markSolver = () => {
+      if (!view) return;
+      const r = solverResult();
+      const own = solverOwn();
+      const firsts = new Set(r ? r.parts.map((p) => partHere(p).id).filter(Boolean) : []);
+      view.nodes().forEach((g) => {
+        const id = g.id.replace(/^eg-/, '');
+        g.classList.toggle('sv-own', own.has(id));
+        g.classList.toggle('sv-first', firsts.has(id));
+      });
+      view.edges().forEach((e) => e.classList.toggle('sv-own', own.has(view.edgeEnds(e)[1])));
+    };
+    const constraintRows = (list) => list.map((c) => el('div', { class: 'z3-range' }, el('div', { class: 'sym mono' }, c.symbol), el('div', { class: 'mono' }, c.value)));
+    // Why a place is one solver's only: what the other one holds there, what it was asked, and what this one adds.
+    const partDetails = (p) => {
+      if (p.unsure) return el('p', { class: 'note' }, 'States before this node could not be told apart, so where the two runs part is not known.');
+      const z3Stops = p.by === 'range';
+      const noAnswer = S.solver.result && S.solver.result.slow;
+      return [
+        p.has ? [
+          el('h4', {}, z3Stops ? 'Z3\'s path condition' : 'The range solver\'s ranges'),
+          p.has.length ? constraintRows(p.has) : el('p', { class: 'note' }, z3Stops ? 'Empty: nothing was assumed before.' : 'None.')] : null,
+        p.asked ? [
+          el('h4', {}, 'This side adds ', el('span', { class: 'badge bad', title: 'Z3 finds no values for which the path condition and this hold together, so the side is not explored' },
+            noAnswer ? 'unsat, or no answer in 15 s' : 'unsat')),
+          constraintRows([p.asked])] : null,
+        p.decided ? el('p', { class: 'note' }, 'Z3 assumes nothing here: its path condition leaves this condition one value.') : null,
+        z3Stops && !p.asked && !p.decided && p.has ? el('p', { class: 'note' }, 'Z3 has no such state: what the range solver adds here cannot hold with its path condition' + (noAnswer ? ', or Z3 had no answer in 15 s.' : '.')) : null,
+        p.adds && p.adds.length ? [el('h4', {}, `The ${SOLVER[p.by]} adds`), constraintRows(p.adds)] : null,
+      ];
+    };
+    const partTitle = (p) => (p.by === 'range' ? 'Infeasible for Z3' : 'Infeasible for the range solver');
+    // In a node's own view: what the comparison says of it.
+    const solverSection = (id) => {
+      const r = solverResult();
+      return (r ? r.parts : []).filter((p) => partHere(p).id === id).map((p) => [
+        el('h4', {}, p.by === shown ? partTitle(p) : `The ${SOLVER[p.by]} takes one more side from here`),
+        el('div', { class: 'mono z3-point' }, pointText(p.point)),
+        partDetails(p)]);
+    };
+    const showSolver = () => {
+      const sv = S.solver;
+      const r = sv.result;
+      const noZ3 = m.toolchain && m.toolchain.z3 === false;
+      const cant = noZ3 ? 'This clang was built without Z3 (LLVM_ENABLE_Z3_SOLVER), so it has no Z3 solver.'
+        : eg.trimmed ? ['Only the paths to reports are on screen. Turn off ', el('b', {}, 'only paths to reports'), ' to compare the whole graphs.'] : null;
+      const compare = () => { sv.running = other; sv.error = null; post({ type: 'compareSolvers' }); showSolver(); };
+      const swap = () => post({ type: 'setSolver', solver: other, compare: !!r });
+      const close = () => {
+        if (sv.running) post({ type: 'cancelSolvers' });
+        sv.open = false;
+        solverBtn.classList.remove('active');
+        markSolver();
+        showNode(null);
+      };
+      const go = (i) => {
+        sv.sel = i;
+        sv.toFocus = true;
+        showSolver();
+      };
+      const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+      const time = (ms) => (ms === undefined || ms === null ? '?' : ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`);
+      const col = (s) => el('th', {}, s === 'z3' ? 'Z3 solver' : 'Range solver', s === shown ? el('div', { class: 'how' }, 'this graph') : null);
+      const row = (name, f, title) => el('tr', { title }, el('td', {}, name), el('td', {}, f(r.runs.range)), el('td', {}, f(r.runs.z3)));
+      const places = (by) => {
+        const list = r.parts.map((p, i) => [p, i]).filter(([p]) => p.by === by);
+        if (!list.length) return null;
+        return [
+          el('h4', {}, `${partTitle(list[0][0])} (${list.length})`),
+          el('ol', { class: 'steps mono sv-parts' }, list.map(([p, i]) => el('li', { class: i === sv.sel ? 'cur' : '', onclick: () => go(i) },
+            partHere(p).name || '?', '  ', pointCode(p.point) || p.point.kind,
+            el('div', { class: 'how' }, [p.point.location ? `line ${p.point.location.line}` : null, p.nodes !== undefined ? count(p.nodes, 'node') : null,
+              p.reports ? count(p.reports, 'report') : null].filter(Boolean).join(' · '))))),
+        ];
+      };
+      const sel = r && r.parts[sv.sel];
+      const here = sel ? partHere(sel) : null;
+      S.selected.egraph = null;
+      side.innerHTML = '';
+      add(side,
+        el('h3', {}, 'Range solver and Z3 solver'),
+        legend([
+          [el('b', {}, 'Range solver'), 'one range per symbol'],
+          [el('b', {}, 'Z3 solver'), ['every assumption is a question to Z3, and a state keeps its path condition as formulas (', el('code', {}, '-analyzer-constraints=z3'), ')']],
+        ]),
+        r ? null : el('p', { class: 'note' }, 'This graph: ', el('b', {}, SOLVER[shown]), '.'),
+        cant ? el('p', { class: 'note' }, cant) : null,
+        el('div', { class: 'actions' },
+          sv.running
+            ? [el('span', { class: 'badge running' }, `clang is running with the ${SOLVER[sv.running]}`), btn('Cancel', () => post({ type: 'cancelSolvers' }))]
+            : [
+                cant ? null : btn(r ? 'Compare again' : 'Compare', compare, r ? '' : 'primary', `Explore ${m.functionName || 'this function'} once more, with the ${SOLVER[other]}, and line up the two graphs`),
+                noZ3 ? null : btn(`Use the ${SOLVER[other]}`, swap, '', shown === 'z3'
+                  ? 'Set the range solver for this file and re-run: the graph and its states are then the range solver\'s'
+                  : 'Add -analyzer-constraints=z3 to this file\'s -cc1 flags and re-run: the graph and its states are then Z3\'s'),
+              ],
+          btn('Close', close, '', 'Take the marks off the graph')),
+        sv.error ? el('p', { class: 'warn' }, sv.error) : null,
+        r ? [
+          el('table', { class: 'sv-table' },
+            el('tr', {}, el('th', {}), col('range'), col('z3')),
+            row('Nodes', (x) => x.nodes),
+            row('Only this solver', (x) => x.own, 'Nodes the other solver does not explore'),
+            row('Reports', (x) => x.reports.length),
+            r.runs.range.limits.length || r.runs.z3.limits.length ? row('Budget', (x) => (x.limits.length ? el('span', { class: 'warn' }, 'hit ' + x.limits.join(', ')) : 'within')) : null,
+            row('Exploration', (x) => time(x.ms), 'Path exploration time, as clang measures it')),
+          ['range', 'z3'].map((s) => (r.runs[s].ownReports.length
+            ? el('div', { class: 'sv-reports' }, `Only with the ${SOLVER[s]}:`, r.runs[s].ownReports.map((t) => el('div', { class: 'mono' }, t))) : null)),
+          r.runs.range.limits.length || r.runs.z3.limits.length ? el('p', { class: 'note' }, 'A run that stops at its budget stops elsewhere with the other solver: part of the difference is that.') : null,
+          r.slow ? el('p', { class: 'note' }, 'Z3\'s run took 15 s or more. A question Z3 does not answer in 15 s counts as unsatisfiable.') : null,
+          r.ambiguous ? el('p', { class: 'note' }, `${count(r.ambiguous, 'place')} where states could not be told apart: more may differ there.`) : null,
+          r.parts.length
+            ? [
+                view ? legend([
+                  'Graph',
+                  r.own.length ? [lgBox('sv-own', 'Dashed'), `only the ${SOLVER[shown]} explores it`] : null,
+                  [lgBox('sv-first', 'Thick border'), r.parts.some((p) => p.by === shown) ? 'the first such node' : `the ${SOLVER[other]} takes one more side from here`],
+                ].filter(Boolean)) : null,
+                places('range'), places('z3'),
+              ]
+            : el('p', { class: 'note' }, 'Both solvers explore the same paths.',
+                r.runs.range.nodes !== r.runs.z3.nodes ? ' The node counts differ because the states do: a condition adds a formula to Z3\'s state where it changes no range, so two paths that meet again for the range solver stay apart for Z3.' : ''),
+          sel ? [
+            el('h4', {}, 'At ', here.id ? el('span', { class: 'link', title: 'Open this node: its program points and program state', onclick: () => select(here.id, true) }, here.name) : here.name || '?'),
+            el('div', { class: 'mono z3-point' }, pointText(sel.point)),
+            partDetails(sel)] : null,
+        ] : null,
+      );
+      if (view && view.svg) {
+        highlight(view, here && here.id ? 'eg-' + here.id : '', false);
+        if (sv.toFocus && here && here.id) view.focus(view.node('eg-' + here.id));
+        sv.toFocus = false;
+      }
+      table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', !!here && tr.dataset.id === here.id));
+    };
+    // The walk when one is on, else the node (with none selected: the comparison of the solvers when it is on, else the legend).
     const showCurrent = () => (walkOf() ? showWalk() : showNode(S.selected.egraph));
     // focus: center the node in the graph; toSource: also show its statement in the editor.
     function select(id, focus, toSource) {
@@ -1625,6 +1779,13 @@
     const cut = Object.keys(pathEnds).filter((id) => !pathEnds[id].info);
     const cutLabels = [...new Set(cut.map((id) => pathEnds[id].label))];
     const lost = droppedReports(m);
+    const solverBtn = btn('Z3 solver', () => {
+      S.solver.open = true;
+      solverBtn.classList.add('active');
+      if (walkOf()) leaveWalk();
+      markSolver();
+      showNode(null);
+    }, S.solver.open ? 'active' : '', 'Compare the range solver with Z3 as the solver (-analyzer-constraints=z3) on this function');
     const toolbar = el('div', { class: 'subtabs' },
       el('label', { title: 'Color the nodes where this checker reported a bug (⚠, red), made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
         el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
@@ -1639,6 +1800,8 @@
         `Paths the analyzer gave up on: ${cutLabels.join(', ')}. Click to go through their last nodes.`, cut) : null,
       lost.length ? chip('lost', 'warn', lost.length === 1 ? 'report not emitted' : 'reports not emitted',
         'Found on a path, but clang printed no warning. Click for the node and the reason.', lost.map((g) => g[0].node), (id) => toReport(id, false)) : null,
+      eg.unloadedBytes ? null : solverBtn,
+      shown === 'z3' ? el('span', { class: 'badge set', title: 'This run had -analyzer-constraints=z3: every assumption was a question to Z3, and the states list formulas where the range solver has ranges' }, 'explored with Z3') : null,
     );
 
     let graphArea;
@@ -1668,8 +1831,9 @@
           applyFocus();
           boldCode();
           markNotes(view, 'egraph');
+          markSolver();
           if (S.egPathFor) markPath(S.egPathFor);
-          if (walkOf() || S.selected.egraph) showCurrent();
+          if (walkOf() || S.selected.egraph || S.solver.open) showCurrent();
           const target = S.egFocusPending && (S.selected.egraph || S.egPathFor);
           if (target) view.focus(view.node('eg-' + target));
           S.egFocusPending = false;
@@ -1679,6 +1843,7 @@
     }
     S.notesRefresh = () => { markNotes(view, 'egraph'); fillTable(); showCurrent(); };
     S.z3Refresh = () => { if (walkOf()) showWalk(); };
+    S.solverRefresh = () => { markSolver(); if (!walkOf()) showCurrent(); };
     showCurrent();
     if (eg.unloadedBytes) {
       return el('div', { class: 'col' }, toolbar, graphArea);
@@ -2552,7 +2717,7 @@
           mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
           mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
           mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`),
-          mark(tc.z3, `Z3 solver: ${tc.z3 ? 'built in' : 'not built in (crosscheck-with-z3 and "Check with Z3" need it)'}`, true)) : null,
+          mark(tc.z3, `Z3: ${tc.z3 ? `built in${tc.z3Solver && tc.z3Solver !== 'z3' ? ` (as the solver: -analyzer-constraints=${tc.z3Solver})` : ''}` : 'not built in (crosscheck-with-z3, "Check with Z3" and the Z3 solver need it)'}`, true)) : null,
         tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
       ], { open: tc.problems.length > 0, cls: 'toolchain' });
   }
@@ -2780,6 +2945,8 @@
       // Another run has other nodes: a walk and its verdicts belong to the graph they were made on.
       S.egWalk = null;
       S.z3 = { results: {}, running: {} };
+      // So does a comparison of the solvers. Its panel stays for another run of the same function.
+      S.solver = { open: S.solver.open && !!sameFn, running: null, result: null, error: null, sel: -1, toFocus: false };
       S.checkerDraft = null;
       S.model = msg.model;
       // A completing model leaves the tab alone: the user may have moved on to another one.
@@ -2863,6 +3030,14 @@
       delete S.z3.running[msg.result.node];
       S.z3.results[msg.result.node] = msg.result;
       if (S.tab === 'egraph' && S.z3Refresh) S.z3Refresh();
+    } else if (msg.type === 'solverRunning') {
+      Object.assign(S.solver, { running: msg.solver, error: null });
+      if (S.tab === 'egraph' && S.solverRefresh) S.solverRefresh();
+    } else if (msg.type === 'solverResult') {
+      const first = msg.result && msg.result.parts.length ? 0 : -1;
+      Object.assign(S.solver, { running: null, error: msg.error || null },
+        msg.result ? { result: msg.result, sel: first, toFocus: first === 0 } : {});
+      if (S.tab === 'egraph' && S.solverRefresh) S.solverRefresh();
     } else if (msg.type === 'compareProgress') {
       Object.assign(S.cmp, { running: msg.done < msg.total, done: msg.done, total: msg.total });
       if (S.tab === 'options') render();

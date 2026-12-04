@@ -18,8 +18,8 @@ const zlib = require('zlib');
 const root = path.join(__dirname, '..');
 const SOURCES = {
   'z3.c': 'examples/demo/src/z3.c',
-  'z3solver.c': 'test/fixtures/src/z3solver.c',
-  'z3solver.cpp': 'test/fixtures/src/z3solver.cpp',
+  'z3solver.c': 'examples/demo/src/z3solver.c',
+  'z3solver.cpp': 'examples/demo/src/z3solver.cpp',
 };
 const FUNCTIONS = [
   ['z3.c', 'z3_refuted'],

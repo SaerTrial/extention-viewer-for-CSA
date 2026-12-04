@@ -1,4 +1,4 @@
-// Z3 as the constraint solver, C++: the cut comes after an inlined member call.
+// Z3 as the solver, C++: the side Z3 finds infeasible comes after an inlined member call.
 
 struct Counter {
   int n;
