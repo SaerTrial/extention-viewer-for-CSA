@@ -1,7 +1,7 @@
 # Plain build of the demo (the analysis does not need it). inspect.c is left
 # out because it calls clang_analyzer_* functions that only exist for the analyzer,
 # gaps.cpp and gaps_lib.cpp because they need C++20 and are only for the analyzer,
-# containers.cpp, stl.cpp, inheritance.cpp and z3.c because they are only for the analyzer too.
+# containers.cpp, stl.cpp, inheritance.cpp, z3.c, z3solver.c and z3solver.cpp because they are only for the analyzer too.
 CC ?= cc
 CXX ?= c++
 CFLAGS ?= -std=c11 -Iinclude -Wall -O0 -g

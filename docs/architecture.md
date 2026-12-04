@@ -52,10 +52,12 @@ binary.
 | `src/pathEnds.ts` | Where the analysis stopped short: why a path ends at a sink, which CFG blocks no path entered and what kept it out, and report nodes clang printed no warning for |
 | `src/z3walk.ts` | The replay of clang's Z3 crosscheck on the exploded graph: the bug path of a report node, and the ranges the visitor keeps on its way back to the root |
 | `src/z3verdict.ts` | The verdict of the crosscheck for one report, from clang: the function analyzed without and with `crosscheck-with-z3`, and the warnings compared |
+| `src/solverDiff.ts` | Z3 as the solver: lines up the exploded graphs of one function explored with the range solver and with `-analyzer-constraints=z3`, and finds where one solver goes on and the other does not, with the constraints of both there |
+| `src/solverCompare.ts` | Runs the function with the other solver, and puts the two runs side by side for the Exploded graph tab: nodes, reports, time, and each place named as the tab names nodes |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
-| `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools, Z3) |
+| `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools, Z3 and the name its solver has) |
 | `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH, in the usual install places and in LLVM folders unpacked by hand (home directory, `/opt`, `/usr/local`), each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
@@ -395,8 +397,71 @@ warning with Z3 is *unsat*, unless a third run with the limits of clang 20
 dropped for its budget. No warning without Z3 means another visitor dropped the
 report first. A run that printed clang's *not compiled with Z3 support* is no
 answer, and neither is one that failed: an aborted run has no warnings either.
-`checkToolchain()` finds out ahead whether clang has Z3, with
-`-analyzer-constraints=z3` on an empty file.
+`checkToolchain()` finds out ahead whether clang has Z3: it analyzes an empty
+file with `-analyzer-constraints=z3` and with
+`-analyzer-constraints=unsupported-z3`, the name from clang 23 on. The one
+clang takes is the report's `z3Solver`.
+
+### Z3 as the solver
+
+With `-analyzer-constraints=z3` (`SMTConstraintManager.h`) a state's
+constraints are conditions with their SMT formulas, where the range solver has
+symbols with their ranges. The dump prints both under `constraints`, as
+`symbol` and `range`. Every `assume()` adds the condition's formula and asks Z3
+whether the whole set can hold. A side that cannot, or that Z3 has no answer
+for in its 15 s (`Z3Config`), gets no node. `getSymVal()` asks too: a condition
+the path condition leaves one value is a constant, and nothing is assumed.
+
+What that changes only shows next to the range solver's run of the same
+function, so `src/solverCompare.ts` makes the other run and `src/solverDiff.ts`
+lines the two graphs up. Node ids, state ids and addresses differ from run to
+run, and so can the nodes within a block: an assumption that changes no range
+still adds a formula, and with it a node; a condition Z3 folds is assumed by
+the range solver only; two paths that meet again for one solver stay apart for
+the other. What both runs have wherever both go are the block edges and the
+calls. So `solverDiff()`:
+
+1. unfolds the boxes of each dump into exploded nodes (a box is a chain of
+   nodes with one state);
+2. takes as landmarks the block edges, the call entries and exits, the root
+   and the nodes where a path ends;
+3. pairs landmarks from the roots on. After a pair, the next landmarks of each
+   graph are matched by program point. Several states at one point (a checker
+   split the state) are told apart by the state without its constraints, with
+   the numbers that differ between runs taken out, and by the checker nodes on
+   the way to them, then matched in order;
+4. takes a node as explored by both solvers when it lies between a matched
+   landmark and a matched landmark after it. A path that ends in one graph
+   where the other goes on is common up to its end;
+5. gives a `SolverCut` for the first node on a path that only one solver
+   explores, with the node before it in the other graph (`at`).
+
+States that cannot be told apart are all matched with each other, so the
+result errs towards *both explore it*: `ambiguous` counts those places, and a
+cut behind one is `unsure` and comes without an explanation.
+
+The explanation of a cut is read off the states. `has` is the other solver's
+constraints at `at` (for a side Z3 does not take: its path condition), `adds`
+is what the solver that goes on gains at the first node, and `asked` is the
+formula Z3 was asked about. Z3's graph has no node for that side, so the
+formula is the opposite of what the other side of the branch added
+(`negateFormula()`); for a `case` it is read off the *not this case* formulas
+of the cases Z3 kept. `decided` marks a branch where Z3's run assumes nothing
+at all.
+
+`compareSolvers()` runs the other solver with the file's options and the
+checkers of the run on screen. `withSolver()` puts `-analyzer-constraints=`
+last in the file's `-cc1` flags, where it wins over any other, and
+`-analyzer-display-progress` gives the exploration time. The dump of the run
+on screen is read from disk again: the host keeps the dot file of a whole
+(not trimmed) graph until another graph takes its place
+(`shownGraph.dotPath`), and reads its solver off the whole command line
+(`solverOfRun()`), since the flag can also come from `csaInspector.extraArgs`.
+`compareSolverRuns()` names every node as the tab does, by the first node id
+of its box, and gives box ids only for the graph on screen: the other run's
+ids mean nothing there. For the same reason *Use the Z3 solver* (`setSolver`),
+which saves the flag in the file's `cc1Args` and re-runs, compares again when
+a comparison was on screen.
 
 ### Large exploded graphs
 
@@ -406,7 +471,9 @@ dot, more than a JavaScript string holds. A dump over `EGRAPH_MAX_BYTES`
 *Compare values* uses too), and the model carries `unloadedBytes` instead of
 nodes; the webview offers *Re-run with max-nodes=N* through `setFileOption`.
 The count reports the bytes read, which `loading` carries as `percent`.
-The dot file is deleted as soon as it is parsed or counted.
+The dot file is deleted as soon as it is parsed or counted, except the one of
+a whole graph on screen: [the comparison of the solvers](#z3-as-the-solver)
+reads it again, and it goes when another graph takes its place.
 
 ## Files the extension writes
 
@@ -416,7 +483,7 @@ The dot file is deleted as soon as it is parsed or counted.
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
-| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed) and throwaway plists, removed on deactivate |
+| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed; the one of the graph on screen is kept until the next) and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab, and which sections of the Options tab are open |
 
 ## Messages
@@ -437,6 +504,7 @@ Host → webview:
 | `configDump` | `debug.ConfigDumper` output |
 | `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
 | `z3Running`, `z3Result` | *Check with Z3* on a report node: clang is running, then the `Z3Check` (verdict, and the warning in each run) |
+| `solverRunning`, `solverResult` | *Compare* in the *Z3 solver* panel: clang is running with the other solver, then the `SolverComparison`, or `error`, or `cancelled` |
 | `notes` | every note, placed on the views on screen, after a change |
 | `focus` | select a node on a tab (opening a note) |
 
@@ -446,7 +514,9 @@ tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
-`compareOption` (option and values to compare), `z3check` (the report node to ask clang's Z3 about), `setFileOption` (save one value
+`compareOption` (option and values to compare), `z3check` (the report node to ask clang's Z3 about),
+`compareSolvers` (explore the function on screen with the other solver), `cancelSolvers`, `setSolver` (the solver to save for this file
+and re-run with; `compare`: compare again after it), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes and the open sections of the Options tab, kept in the

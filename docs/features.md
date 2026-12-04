@@ -477,15 +477,97 @@ The replay can differ from clang in two places:
 * in an equivalence class. clang sends one range for the whole class; the dump
   prints it on every member, and the query lists all of them (`a = b`).
 
-Homebrew's llvm is built with Z3; the Linux release of LLVM 19.1.7 from
-llvm.org and Ubuntu's clang 18 are not. The Options tab's *Toolchain* says
-which it is (*Z3 solver*), and without Z3 the walk is still shown, without a
-verdict.
+Homebrew's `llvm` is built with Z3 (on Linux, and on macOS 14 or newer); its
+versioned formulas (`llvm@19`), the Linux release of LLVM 19.1.7 from llvm.org
+and Ubuntu's clang 18 are not. The Options tab's *Toolchain* says which it is
+(*Z3: built in*), and without Z3 the walk is still shown, without a verdict.
 
 `examples/demo/src/z3.c` has two functions Z3 refutes and one it keeps. With
 `crosscheck-with-z3=true` and `crosscheck-with-z3-rlimit-threshold=1` Z3 gives
 up at once, and the one it keeps, a real division by zero, is *Out of budget*
 (clang 19.1.7).
+
+#### Z3 as the solver
+
+`-analyzer-constraints=z3` makes Z3 the solver of the exploration itself, in
+place of the range solver. A state then keeps its path condition as formulas,
+and every assumption is a question to Z3: can the path condition and the new
+condition hold together? A side Z3 finds no values for is not explored, so
+there is no node to report on. (The [crosscheck](#z3-crosscheck) explores with
+the range solver and asks Z3 once, for a finished report.)
+
+*Z3 solver* in the toolbar puts the two side by side. *Compare* explores the
+function once more with the other solver, with the checkers and options of the
+run on screen, and lines up the two graphs:
+
+![The range solver's graph of z3_refined compared with Z3's: five dashed nodes only the range solver explores, from the node where x + x == 50 is assumed true down to the division by zero](images/z3-solver.png)
+
+* The table has one column per run: its nodes as the tab draws them, the
+  exploded nodes in them (a node of the graph is a chain of exploded nodes with
+  one state: `#52-57`), the nodes only that solver explores, its reports, and
+  the path exploration time clang measured. Under it are the reports only one
+  of the two gives.
+* *Infeasible for Z3* lists the places where the range solver goes on and Z3
+  does not: the first node only the range solver explores, what is assumed
+  there, and the nodes and reports that follow. (*Infeasible for the range
+  solver* is the same the other way round.)
+* The selected place says why. *Z3's path condition* is what Z3 holds just
+  before, each condition with its formula. *This side adds* is the formula Z3
+  was asked about, with its answer (*unsat*). *The range solver adds* is what
+  that solver holds instead: in `z3_refined`, `[50, 50]` for `x + x` next to
+  `[11, 19]` for `x`. It has one range per symbol and nothing that relates the
+  two.
+* In the graph, the nodes only this graph's solver explores are dashed, and the
+  first of them has a thick border. Its side panel has the same explanation,
+  and each of the dashed nodes says *range solver only*.
+
+*Use the Z3 solver* adds the flag to this file's `-cc1` flags and re-runs, so
+the graph and its states are Z3's (*explored with Z3* in the toolbar), then
+compares again. *Use the range solver* takes the flag off.
+
+![Z3's graph of z3_refined: the node the range solver goes on from has a thick border, and the selected node lists its path condition with the formula added there](images/z3-solver-graph.png)
+
+* The thick border is now on the node where the range solver takes one more
+  side.
+* A node has its *Path condition*: every condition assumed so far, as the
+  analyzer prints it and as the formula Z3 holds, with *added here* on what is
+  new at this node. `x + x == 50` assumed false is
+  `(not (= (bvadd reg_$1 reg_$1) #x00000032))`.
+* A report node has no *Z3 crosscheck*: the path's conditions were Z3's all
+  along.
+
+What Z3 does differently, each with a function in `examples/demo/src/`:
+
+| Z3 | The place says | Function |
+| --- | --- | --- |
+| finds a branch infeasible | the condition *assumed true* or *assumed false*, or the edge of its branch (*if … is true*), and *This side adds* | `z3_refined`, `z3_refuted` (`z3.c`). In `z3solver.c`: `z3s_call`, inside an inlined call, and `z3s_loop`, once per iteration. `z3s_method` (`z3solver.cpp`), after an inlined member call |
+| finds a `case` infeasible | *case 3*, with the formula read off the cases Z3 keeps | `z3s_switch` |
+| folds a condition to a constant | *Z3 assumes nothing here: its path condition leaves this condition one value* | `z3s_fold`: after `x * 3 == 15`, `x == 5` is true |
+| has no values for a state a checker made | *Z3 has no such state* | `z3s_split`: `unix.StdCLibraryFunctions` splits the state in three at `isalpha(c)`, and Z3 has two of them |
+| explores the same paths with more exploded nodes | *Both solvers explore the same paths. Z3 has more exploded nodes on them* | `z3s_merge`: `x > 5` after `x > 10` changes no range and adds a formula, so two paths that meet again for the range solver stay apart for Z3 |
+
+What to know about it:
+
+* The node counts of the two graphs differ a little even where the exploded
+  nodes are the same (`z3_kept`: 29 exploded nodes in 13 nodes and in 14).
+  The solvers' states change in other places, and a node ends where the state
+  changes.
+* Z3 has 15 s for a question, and no answer counts as unsatisfiable. That is
+  not an option. When Z3's run took that long the badge reads *unsat, or no
+  answer in 15 s*.
+* The comparison needs the whole graph (*only paths to reports* off) and a
+  clang built with Z3, see [Z3 crosscheck](#z3-crosscheck). The flag is
+  `-analyzer-constraints=z3` up to clang 22 and
+  `-analyzer-constraints=unsupported-z3` from clang 23; the extension uses the
+  one your clang takes. Homebrew's formula says it will build `llvm` without
+  Z3 from LLVM 24.
+* The graphs are lined up by their block edges and calls. States at the same
+  program point are told apart by everything but their constraints, and by
+  the checker nodes before them. Where two are still alike, the panel counts
+  the place (*1 place where states could not be told apart*) and a difference
+  found behind it has no explanation.
+* A run that stops at its budget stops elsewhere with the other solver. The
+  table then has a *Budget* row, and part of the difference is that.
 
 #### Large graphs
 
@@ -814,12 +896,12 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
   Exploded graph and Checkers tabs then say so, and the other views work.
 * CTU needs the `clang-extdef-mapping` of the same version. Ubuntu ships it in
   `clang-tools-<version>`; the LLVM release archives have it in `bin/`.
-* `crosscheck-with-z3=true` and the verdict of the
-  [Z3 crosscheck](#z3-crosscheck) need a clang built with Z3
-  (`LLVM_ENABLE_Z3_SOLVER`). The Toolchain section says *Z3 solver: built in* or
-  *not built in*. Without Z3, clang stops at the first report it would check
-  (*LLVM was not compiled with Z3 support*), and the panel says so above the
-  tabs.
+* `crosscheck-with-z3=true`, the verdict of the
+  [Z3 crosscheck](#z3-crosscheck) and [Z3 as the solver](#z3-as-the-solver)
+  need a clang built with Z3 (`LLVM_ENABLE_Z3_SOLVER`). The Toolchain section
+  says *Z3: built in* or *not built in*. Without Z3, clang stops at the first
+  report it would check (*LLVM was not compiled with Z3 support*), and the
+  panel says so above the tabs.
 
 ## Settings
 

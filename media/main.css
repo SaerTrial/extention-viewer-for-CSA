@@ -393,3 +393,20 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .z3-code { padding-left: 2px; }
 .z3-verdict { font-weight: 600; margin: 4px 0 2px; }
 .z3-runs td { padding: 1px 12px 1px 0; }
+/* The range solver and Z3 as the solver compared (exploded graph, side panel) */
+/* What only this graph's solver explores, and the first such node on a path (or the node the other solver goes on from). */
+.graph-wrap g.node.sv-own polygon { stroke: #8e24aa !important; stroke-width: 1.8px; stroke-dasharray: 6 4; }
+.graph-wrap g.edge.sv-own path { stroke: #8e24aa; stroke-dasharray: 6 4; }
+.graph-wrap g.edge.sv-own polygon { stroke: #8e24aa; fill: #8e24aa; }
+.graph-wrap g.node.sv-first polygon { stroke: #8e24aa !important; stroke-width: 4.5px; stroke-dasharray: none; }
+.lg-box.sv-own { background: #f4f6fa; border: 2px dashed #8e24aa; }
+.lg-box.sv-first { background: #f4f6fa; border: 3px solid #8e24aa; }
+.badge.sv { background: #8e24aa55; color: inherit; }
+.sv-table { border-collapse: collapse; margin: 8px 0 6px; }
+.sv-table th, .sv-table td { text-align: right; padding: 2px 0 2px 16px; vertical-align: top; }
+.sv-table th { font-weight: 600; }
+.sv-table th .how { font-weight: normal; font-size: 90%; }
+.sv-table td:first-child, .sv-table th:first-child { text-align: left; padding-left: 0; color: var(--muted); }
+.sv-reports { margin: 4px 0 8px; }
+ol.sv-parts li .how { white-space: normal; }
+ol.sv-parts li.cur .how { color: inherit; opacity: .8; }

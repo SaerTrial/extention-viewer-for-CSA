@@ -77,7 +77,9 @@ import {
 } from './parsers';
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
 import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
-import { crosscheckModel } from './z3walk';
+import { bugPathPreds, crosscheckModel } from './z3walk';
+import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
+import { Solver, solverOf, withSolver } from './solverDiff';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -90,9 +92,10 @@ let output: vscode.OutputChannel;
 /** cwd: the directory of the file's compile command; clang names other files relative to it. */
 let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
 /**
- * The exploded-graph run on screen: what "Check with Z3" asks clang about again.
- * Of the graph only the report nodes, without their states: the rest can be
- * hundreds of megabytes, and is in the page.
+ * The exploded-graph run on screen: what "Check with Z3" asks clang about again,
+ * and what the other solver's run is compared with. Of the graph only the report
+ * nodes, without their states: the rest can be hundreds of megabytes, and is in
+ * the page, and in the dump.
  */
 let shownGraph:
   | {
@@ -104,8 +107,29 @@ let shownGraph:
       result: Pick<RunResult, 'stdout' | 'stderr' | 'code' | 'aborted'>;
       fileOptions: FileOptions;
       extraCheckers: string[];
+      solver: Solver;
+      /** The dump, kept while this graph is on screen. Not of a trimmed graph: that one is not compared. */
+      dotPath?: string;
     }
   | undefined;
+/** The run of the other solver, while a comparison is on. */
+let solverRun: AbortController | undefined;
+
+/** The graph on screen goes: its dump, and a comparison with it. */
+function dropShownGraph() {
+  // The comparison's run is stopped and answers no one: the next graph can be compared at once.
+  solverRun?.abort();
+  solverRun = undefined;
+  if (shownGraph?.dotPath) {
+    fs.rmSync(shownGraph.dotPath, { force: true });
+  }
+  shownGraph = undefined;
+}
+
+/** The solver clang was told to use (the last -analyzer-constraints of the command; none: the range solver). */
+function solverOfRun(args: string[]): Solver {
+  return solverOf(args.filter((a) => a !== '-Xclang'));
+}
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
@@ -506,6 +530,13 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
       action: 'options',
     };
   }
+  if (/invalid value '[^']*z3' in '-analyzer-constraints/.test(message)) {
+    return {
+      level: 'error',
+      text: `${text} This clang has another name for the Z3 solver: z3 up to clang 22, unsupported-z3 from clang 23. Change -analyzer-constraints in Options.`,
+      action: 'options',
+    };
+  }
   if (/analyzer-config|has no option called/.test(message)) {
     return { level: 'error', text: `${text} Fix or clear that option in Options: clang refuses to analyze while it is set.`, action: 'options' };
   }
@@ -884,6 +915,8 @@ function notifyWhenSlow(run: Inspection) {
 
 const GRAPH_RUN = 'exploded graph + path checkers';
 const FILE_RUN = 'whole file, default checkers (CTU imports)';
+/** Has clang print the time it spent on each function it analyzes. */
+const SHOW_TIME = '-analyzer-display-progress';
 const megabytes = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
 
 async function inspect(
@@ -897,11 +930,13 @@ async function inspect(
   const pathCheckers = pathCheckersFor(file);
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const fo = fileOptionsFor(file);
+  // The exploded-graph run also says how long the exploration took (for the comparison of the two solvers).
   // With CTU, have the analyzer name the ASTs it loads: that tells which inlined calls it imported.
-  const egFo: FileOptions =
-    fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true'
-      ? { ...fo, analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } }
-      : fo;
+  const egFo: FileOptions = {
+    ...fo,
+    cc1Args: fo.cc1Args.includes(SHOW_TIME) ? fo.cc1Args : [...fo.cc1Args, SHOW_TIME],
+    ...(fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true' ? { analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } } : {}),
+  };
   // A re-run of what the panel shows keeps those views until the new ones are complete.
   const onScreen = InspectorPanel.isOpen() && last?.uri.fsPath === file && last.fn === fn;
   last = { uri, fn };
@@ -1020,8 +1055,14 @@ async function inspect(
 
           let egraphModel: InspectorModel['egraph'];
           let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
+          if (!pending) {
+            // This model replaces the views of the last run.
+            dropShownGraph();
+          }
           if (eg.dotPath && fs.existsSync(eg.dotPath)) {
             const bytes = fs.statSync(eg.dotPath).size;
+            const solver = solverOfRun(eg.args);
+            let keep = false;
             if (bytes > EGRAPH_MAX_BYTES) {
               // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
               const size = megabytes(bytes);
@@ -1034,7 +1075,7 @@ async function inspect(
                 fs.rmSync(eg.dotPath, { force: true });
                 return undefined;
               }
-              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], reportBy: {}, trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
+              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], reportBy: {}, solver, trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
             } else {
               if (bytes > (4 << 20)) {
                 // Parsing holds this thread for a moment: say so first, and let the message leave.
@@ -1048,6 +1089,8 @@ async function inspect(
               const root = rootFor(file);
               const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
               if (fn && !pending) {
+                // The whole graph stays on disk while it is on screen: the other solver's graph is compared with it.
+                keep = !trim;
                 shownGraph = {
                   file,
                   fn,
@@ -1057,6 +1100,8 @@ async function inspect(
                   result: { stdout: eg.stdout, stderr: eg.stderr, code: eg.code, aborted: eg.aborted },
                   fileOptions: egFo,
                   extraCheckers: pathCheckers.extra,
+                  solver,
+                  ...(keep ? { dotPath: eg.dotPath } : {}),
                 };
               }
               egraphModel = {
@@ -1068,7 +1113,9 @@ async function inspect(
                 edges: g.edges,
                 actors: checkerActivity(g),
                 reportBy,
-                crosscheck: crosscheckModel(g, reportBy),
+                // The crosscheck's visitor reads ranges: with Z3 as the solver the states have none, and only the bug path is kept.
+                crosscheck: solver === 'range' ? crosscheckModel(g, reportBy) : { pred: bugPathPreds(g), walks: {}, bugs: [] },
+                solver,
                 trimmed: trim,
                 frames: calls.frames,
                 nodeFrame: calls.nodeFrame,
@@ -1088,7 +1135,9 @@ async function inspect(
               };
             }
             // Everything the views need is in the model now, and a dump can be large.
-            fs.rmSync(eg.dotPath, { force: true });
+            if (!keep) {
+              fs.rmSync(eg.dotPath, { force: true });
+            }
           }
 
           if (fn && !pending) {
@@ -1637,6 +1686,116 @@ async function z3Check(node: string) {
   }
 }
 
+/**
+ * Exploded graph tab, "Z3 solver": explore the function on screen once more with
+ * the other solver (Z3 as the solver for a range solver's graph, and the other
+ * way round), and show where the two runs part.
+ */
+async function compareSolversOnScreen() {
+  const panel = InspectorPanel.current;
+  const run = shownGraph;
+  if (!panel || solverRun) {
+    return;
+  }
+  const failed = (error: string) => panel.send({ type: 'solverResult', error });
+  if (!run || run.file !== last?.uri.fsPath || run.fn !== last.fn) {
+    // The page asks about a graph that is not the last one built (a run in between failed, or gave no graph).
+    failed('this graph is not the latest run: re-run, then compare again');
+    return;
+  }
+  if (!run.dotPath) {
+    failed('only the paths to reports are on screen: turn that off, then compare again');
+    return;
+  }
+  const tc = await getToolchain(run.file);
+  if (!tc.z3Solver) {
+    failed(NO_Z3_TEXT);
+    return;
+  }
+  if (solverRun || shownGraph !== run) {
+    return;
+  }
+  const abort = new AbortController();
+  solverRun = abort;
+  const name = (s: Solver) => (s === 'z3' ? 'Z3 solver' : 'range solver');
+  const tag = `[solvers ${path.basename(run.file)} :: ${run.fn}]`;
+  panel.send({ type: 'solverRunning', solver: run.solver === 'z3' ? 'range' : 'z3' });
+  try {
+    const result = await compareSolvers({
+      runner: getRunner(run.file),
+      file: run.file,
+      functionName: run.fn,
+      fileOptions: run.fileOptions,
+      extraCheckers: run.extraCheckers,
+      shown: { dotPath: run.dotPath, stderr: run.result.stderr, solver: run.solver },
+      z3Flag: tc.z3Solver,
+      maxBytes: EGRAPH_MAX_BYTES,
+      timeoutMs: readConfig(run.file).timeoutMs,
+      signal: abort.signal,
+      onRun: (solver, res) => output.appendLine(`${tag} ${name(solver)} (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`),
+    });
+    for (const s of ['range', 'z3'] as const) {
+      const r = result.runs[s];
+      output.appendLine(
+        `${tag} ${name(s)}${s === result.shown ? ' (on screen)' : ''}: ${r.nodes} nodes, ${r.own} only this solver's, ` +
+          `${r.reports.length} report${r.reports.length === 1 ? '' : 's'}, ${r.ms ?? '?'} ms` +
+          (r.limits.length ? `, hit ${r.limits.join(', ')}` : ''),
+      );
+    }
+    for (const p of result.parts) {
+      output.appendLine(`${tag} only the ${name(p.by)} goes on at ${p.head}${p.point.location ? ` (line ${p.point.location.line})` : ''}${p.asked ? `: Z3 was asked ${p.asked.value}` : ''}`);
+    }
+    if (shownGraph === run) {
+      panel.send({ type: 'solverResult', result });
+    }
+  } catch (e) {
+    const message = String((e as Error)?.message ?? e);
+    output.appendLine(`${tag} ${message}`);
+    // A graph that was replaced has a new page state: nothing there waits for this run.
+    if (shownGraph === run) {
+      panel.send(message === 'cancelled' ? { type: 'solverResult', cancelled: true } : { type: 'solverResult', error: message });
+    }
+  } finally {
+    if (solverRun === abort) {
+      solverRun = undefined;
+    }
+  }
+}
+
+/**
+ * Explore the current file with this solver from now on (its -cc1 flags get or
+ * lose -analyzer-constraints), and re-run. `compare`: then compare the new graph
+ * with the other solver's, as the one before was.
+ */
+async function setSolver(solver: Solver, compare: boolean) {
+  const panel = InspectorPanel.current;
+  if (!last || !panel) {
+    return;
+  }
+  const { uri, fn } = last;
+  const file = uri.fsPath;
+  const root = rootFor(file);
+  const tc = await getToolchain(file);
+  if (solver === 'z3' && !tc.z3Solver) {
+    panel.send({ type: 'solverResult', error: NO_Z3_TEXT });
+    return;
+  }
+  const opts = root ? safeLoadOptions(root) : {};
+  const own = (root && opts.files?.[fileKey(root, file)]?.cc1Args) || [];
+  const rest = withSolver(own);
+  // What the run's other flags leave the solver at: the project defaults', and the driver flags'.
+  const base = solverOfRun([...readConfig(file).extraArgs, ...fileOptionsFor(file).extraArgs, ...(opts.defaults?.cc1Args ?? []), ...rest]);
+  const cc1Args = base === solver ? rest : withSolver(own, solver === 'z3' ? tc.z3Solver : 'range');
+  await patchFileOptions(file, { cc1Args: cc1Args.length ? cc1Args : undefined });
+  if (!root) {
+    return; // nowhere to save options: patchFileOptions said so
+  }
+  await inspect(uri, fn, { rerun: true, tab: 'egraph' });
+  if (compare && shownGraph?.file === file && shownGraph.fn === fn && shownGraph.solver === solver) {
+    await compareSolversOnScreen();
+  }
+}
+
 /** debug.ConfigDumper: the effective -analyzer-config clang uses for this file. */
 async function dumpEffectiveConfig() {
   const panel = InspectorPanel.current;
@@ -2051,6 +2210,18 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
   // Cancel in the page, or the panel was closed ('closed' comes from InspectorPanel): stop clang first.
   if (msg.type === 'cancel' || msg.type === 'closed') {
     cancelInspection();
+    if (msg.type === 'closed') {
+      solverRun?.abort();
+    }
+    return;
+  }
+  if (msg.type === 'cancelSolvers') {
+    if (solverRun) {
+      solverRun.abort();
+    } else {
+      // Nothing is running any more: the page must not go on waiting for it.
+      InspectorPanel.current?.send({ type: 'solverResult', cancelled: true });
+    }
     return;
   }
   warnIfStale();
@@ -2203,6 +2374,14 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'z3check':
       if (typeof msg.node === 'string') {
         await z3Check(msg.node);
+      }
+      break;
+    case 'compareSolvers':
+      await compareSolversOnScreen();
+      break;
+    case 'setSolver':
+      if (msg.solver === 'z3' || msg.solver === 'range') {
+        await setSolver(msg.solver, msg.compare === true);
       }
       break;
     case 'setFileOption':
