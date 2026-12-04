@@ -408,7 +408,6 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .sv-table th .how { font-weight: normal; font-size: 90%; }
 .sv-table td:first-child, .sv-table th:first-child { text-align: left; padding-left: 0; color: var(--muted); }
 .sv-table th:not(:first-child), .sv-table td:not(:first-child) { width: 1%; white-space: nowrap; }
-.sv-table tr.sv-what td { text-align: left; padding: 0 0 4px; font-size: 90%; white-space: normal; }
 .sv-reports { margin: 4px 0 8px; }
 .sv-answer { margin: 2px 0 8px; }
 ol.sv-parts li .how { white-space: normal; }
