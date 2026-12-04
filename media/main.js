@@ -1195,7 +1195,10 @@
       });
     };
     // The replay of clang's Z3 crosscheck (src/z3walk.ts): the predecessor a bug path takes, and what the visitor keeps per report.
-    const cc = eg.crosscheck || { pred: {}, walks: {} };
+    const cc = eg.crosscheck || { pred: {}, walks: {}, bugs: [] };
+    // The report nodes clang tries for one bug, shortest path first: only bugs with several are listed.
+    const bugOf = new Map();
+    for (const b of cc.bugs || []) for (const id of b) bugOf.set(id, b);
     const walkOf = () => (S.egWalk && cc.walks[S.egWalk.report] ? S.egWalk : null);
     const markPath = (id) => {
       if (!view) return;
@@ -1362,8 +1365,9 @@
       const w = walkOf();
       const data = cc.walks[w.report];
       const path = pathToRoot(w.report);
-      const at = path.includes(w.at) ? w.at : w.report;
-      const pos = path.indexOf(at);
+      const index = new Map(path.map((x, i) => [x, i]));
+      const at = index.has(w.at) ? w.at : w.report;
+      const pos = index.get(at);
       const root = path[path.length - 1];
       const keptBy = new Map(data.kept.map((k) => [k.symbol, k]));
       const keptAt = new Set(data.kept.map((k) => k.at));
@@ -1375,8 +1379,8 @@
         showWalk();
         if (view) view.focus(view.node('eg-' + id));
       };
-      const before = stops.filter((x) => path.indexOf(x) < pos).pop();
-      const after = stops.find((x) => path.indexOf(x) > pos);
+      const before = stops.filter((x) => index.get(x) < pos).pop();
+      const after = stops.find((x) => index.get(x) > pos);
       const n = byId.get(at);
       const here = (n && n.state && Array.isArray(n.state.constraints) ? n.state.constraints : []).filter((r) => r && typeof r.symbol === 'string');
       const sym = (r) => el('div', { class: 'sym mono' }, r.symbol, r.equal ? el('span', { class: 'how' }, ' = ' + r.equal.join(' = ')) : null);
@@ -1406,9 +1410,9 @@
         const q = x === root ? null : pointOf(x);
         return q && pointCode(q) ? el('div', { class: 'z3-code' }, pointCode(q)) : null;
       };
-      const tried = data.tried || [];
+      const tried = bugOf.get(w.report) || [w.report];
       const total = data.kept.length;
-      const got = data.kept.filter((k) => path.indexOf(k.at) <= pos);
+      const got = new Set(data.kept.filter((k) => index.get(k.at) <= pos));
       const ranges = (k) => `${k} range${k === 1 ? '' : 's'}`;
       S.selected.egraph = at;
       side.innerHTML = '';
@@ -1431,10 +1435,10 @@
         p ? el('div', { class: 'mono z3-point' }, pointText(p)) : null,
         here.length ? here.map(rangeRow) : el('p', { class: 'note' }, at === root && pos > 0 ? 'No ranges at the root.' : 'No ranges in this state.'),
         // The query grows as the walk goes back: what is kept further on is still to come.
-        el('h4', {}, at === root || !total ? `Query (${ranges(total)}${total > 1 ? ', all must hold' : ''})` : `Query so far (${got.length} of ${ranges(total)})`),
+        el('h4', {}, at === root || !total ? `Query (${ranges(total)}${total > 1 ? ', all must hold' : ''})` : `Query so far (${got.size} of ${ranges(total)})`),
         total
-          ? data.kept.map((k) => el('div', { class: 'z3-range' + (got.includes(k) ? '' : ' later') }, sym(k), el('div', {}, el('span', { class: 'mono' }, k.range), ' ',
-            el('span', { class: 'how' }, got.includes(k) ? 'from ' : 'further back, at ', link(num(k.at), () => go(k.at))))))
+          ? data.kept.map((k) => el('div', { class: 'z3-range' + (got.has(k) ? '' : ' later') }, sym(k), el('div', {}, el('span', { class: 'mono' }, k.range), ' ',
+            el('span', { class: 'how' }, got.has(k) ? 'from ' : 'further back, at ', link(num(k.at), () => go(k.at))))))
           : el('p', { class: 'note' }, 'No ranges on the path: the query is empty, and satisfiable.'),
         el('h4', {}, 'Verdict'),
         verdictView(w.report, tried.length),
@@ -2510,7 +2514,8 @@
   // What the clang on this machine can do; it runs where the extension runs.
   function toolchainView(tc) {
     if (!tc) return null;
-    const mark = (ok, text) => el('tr', {}, el('td', { class: ok ? 'ok' : 'no' }, ok ? '✓' : '✗'), el('td', {}, text));
+    // optional: something most clangs come without (Z3), so its absence is no fault.
+    const mark = (ok, text, optional) => el('tr', {}, el('td', { class: ok ? 'ok' : optional ? 'opt' : 'no' }, ok ? '✓' : optional ? '–' : '✗'), el('td', {}, text));
     // The clang field: a path typed, browsed to, or one of the clangs found here.
     // The extension checks it and saves it in csaInspector.clangPath.
     const c = S.clang || {};
@@ -2547,7 +2552,7 @@
           mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
           mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
           mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`),
-          mark(tc.z3, `Z3 solver: ${tc.z3 ? 'built in' : 'not built in (crosscheck-with-z3 and "Check with Z3" need it)'}`)) : null,
+          mark(tc.z3, `Z3 solver: ${tc.z3 ? 'built in' : 'not built in (crosscheck-with-z3 and "Check with Z3" need it)'}`, true)) : null,
         tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
       ], { open: tc.problems.length > 0, cls: 'toolchain' });
   }

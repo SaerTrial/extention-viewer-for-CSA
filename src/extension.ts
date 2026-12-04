@@ -52,6 +52,7 @@ import {
   BugReport,
   CallGraphEdge,
   CtuImportError,
+  EGraph,
   checkerActivity,
   compileErrors,
   countExplodedGraphFile,
@@ -88,9 +89,22 @@ let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
 /** cwd: the directory of the file's compile command; clang names other files relative to it. */
 let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
-/** The exploded-graph run on screen: what "Check with Z3" asks clang about again. */
+/**
+ * The exploded-graph run on screen: what "Check with Z3" asks clang about again.
+ * Of the graph only the report nodes, without their states: the rest can be
+ * hundreds of megabytes, and is in the page.
+ */
 let shownGraph:
-  | { file: string; fn: string; cwd: string; graph: ReturnType<typeof parseExplodedGraphDot>; reports: BugReport[]; result: RunResult; fileOptions: FileOptions; extraCheckers: string[] }
+  | {
+      file: string;
+      fn: string;
+      cwd: string;
+      reportNodes: EGraph;
+      reports: BugReport[];
+      result: Pick<RunResult, 'stdout' | 'stderr' | 'code' | 'aborted'>;
+      fileOptions: FileOptions;
+      extraCheckers: string[];
+    }
   | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
@@ -1034,7 +1048,16 @@ async function inspect(
               const root = rootFor(file);
               const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
               if (fn && !pending) {
-                shownGraph = { file, fn, cwd: eg.cwd, graph: g, reports, result: eg, fileOptions: egFo, extraCheckers: pathCheckers.extra };
+                shownGraph = {
+                  file,
+                  fn,
+                  cwd: eg.cwd,
+                  reportNodes: { nodes: g.nodes.filter((n) => n.hasReport).map((n) => ({ ...n, state: undefined, raw: undefined })), edges: [] },
+                  reports,
+                  result: { stdout: eg.stdout, stderr: eg.stderr, code: eg.code, aborted: eg.aborted },
+                  fileOptions: egFo,
+                  extraCheckers: pathCheckers.extra,
+                };
               }
               egraphModel = {
                 nodeCount: g.nodes.length,
@@ -1585,7 +1608,7 @@ async function z3Check(node: string) {
     return;
   }
   const failed = (error: string) => panel.send({ type: 'z3Result', result: { node, verdict: 'failed', runs: [{ name: 'z3', config: {}, error }] } });
-  if (!run || !run.graph.nodes.some((n) => n.id === node)) {
+  if (!run || !run.reportNodes.nodes.some((n) => n.id === node)) {
     // The page asks about a graph that is not the last one built (a run in between failed, or gave no graph).
     failed('this graph is not the latest run: re-run, then check again');
     return;
@@ -1600,7 +1623,7 @@ async function z3Check(node: string) {
       functionName: run.fn,
       fileOptions: run.fileOptions,
       extraCheckers: run.extraCheckers,
-      graph: run.graph,
+      graph: run.reportNodes,
       node,
       reports: run.reports,
       shown: run.result,

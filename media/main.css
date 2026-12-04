@@ -200,6 +200,7 @@ nav.tabs .dot { color: var(--vscode-editorWarning-foreground, #cca700); margin-l
 details.toolchain table { width: auto; margin: 4px 0; }
 details.toolchain td.ok { color: #4caf50; }
 details.toolchain td.no { color: #ef5350; }
+details.toolchain td.opt { color: var(--muted); }
 details.toolchain li.err { color: var(--vscode-errorForeground, #f48771); }
 
 /* ---- liveness ---- */

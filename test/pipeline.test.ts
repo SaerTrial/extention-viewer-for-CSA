@@ -2046,10 +2046,77 @@ describe('Z3 crosscheck', () => {
       edges: [['root', 'long'], ['long', 'far'], ['root', 'near'], ['root', 'other']] as [string, string][],
     };
     const m = crosscheckModel(g, { far: ['core.DivideZero'], near: ['core.DivideZero'], other: ['core.DivideZero'] });
-    assert.deepEqual(m.walks.far.tried, ['near', 'far'], 'the shortest path first');
-    assert.deepEqual(m.walks.near.tried, ['near', 'far']);
-    assert.deepEqual(m.walks.other.tried, ['other'], 'another place is another bug');
+    assert.deepEqual(m.bugs, [['near', 'far']], 'the shortest path first; another place is another bug, and one node alone is not listed');
+    assert.deepEqual(Object.keys(m.walks).sort(), ['far', 'near', 'other']);
     assert.deepEqual(m.pred, {});
+  });
+
+  it('keeps the same ranges however the path is read', () => {
+    // The walk skips stretches of the path whose states have the same ranges. Here it is against
+    // the plain reading, node by node and range by range, on graphs made at random.
+    let seed = 7;
+    // mulberry32: the same graphs on every run.
+    const rnd = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const plain = (g: { nodes: Box[]; edges: [string, string][] }, order: ReturnType<typeof bugPathOrder>, id: string) => {
+      const byId = new Map(g.nodes.map((n) => [n.id, n]));
+      const path = bugPath(order, id);
+      const ranges = path.map((x) => stateRanges(byId.get(x)!.state));
+      const root = path.length - 1;
+      const rootOnly = !order.pred.has(path[root]) && byId.get(path[root])!.points.length <= 1;
+      const kept: unknown[] = [];
+      const have = new Set<string>();
+      for (let i = 0; i < path.length; i++) {
+        if (i === root && i > 0 && rootOnly) break;
+        for (const r of ranges[i]) {
+          if (have.has(r.symbol)) continue;
+          have.add(r.symbol);
+          let since = i;
+          while (since + 1 < path.length && ranges[since + 1].some((x) => x.symbol === r.symbol && x.range === r.range)) since++;
+          const classes = ((byId.get(path[i])!.state as { equivalence_classes?: string[][] }).equivalence_classes ?? []) as string[][];
+          const equal = classes.find((c) => c.includes(r.symbol))?.filter((x) => x !== r.symbol);
+          const before = since + 1 < path.length ? ranges[since + 1].find((x) => x.symbol === r.symbol) : undefined;
+          kept.push({ ...r, at: path[i], since: path[since], ...(equal?.length ? { equal } : {}), ...(before ? { older: { range: before.range, at: path[since + 1] } } : {}) });
+        }
+      }
+      return { path, kept };
+    };
+    for (let round = 0; round < 40; round++) {
+      const count = 5 + rnd(40);
+      const nodes: Box[] = [];
+      const edges: [string, string][] = [];
+      // A root with a range, now and then: it only counts when the root's box holds more nodes.
+      let ranges: [string, string][] = [['s0', '{ [0, 9] }']];
+      for (let i = 0; i < count; i++) {
+        // Mostly the ranges of the node before; now and then one comes, goes or changes.
+        if (rnd(3) === 0) {
+          const symbol = 's' + rnd(5);
+          ranges = ranges.filter(([x]) => x !== symbol);
+          if (rnd(4)) ranges = [...ranges, [symbol, `{ [${rnd(3)}, 9] }`]];
+        }
+        const classes = ranges.length > 1 && rnd(4) === 0 ? { equivalence_classes: [[ranges[0][0], ranges[1][0]]] } : {};
+        nodes.push(box('n' + i, 1 + rnd(3), i === 0 && rnd(2) ? [] : ranges, classes));
+        if (i) {
+          edges.push(['n' + rnd(i), 'n' + i]);
+          if (rnd(3) === 0) edges.push(['n' + rnd(i), 'n' + i]);
+        }
+      }
+      const g = { nodes, edges };
+      const order = bugPathOrder(g);
+      const model = crosscheckModel({ ...g, nodes: nodes.map((b) => report(b)) }, {});
+      for (const n of nodes) {
+        const want = plain(g, order, n.id);
+        const got = crosscheckWalk(g, order, n.id)!;
+        assert.deepEqual(got.path, want.path, `round ${round}, ${n.id}`);
+        assert.deepEqual(got.kept, want.kept, `round ${round}, ${n.id}`);
+        // One replay for all the report nodes of a graph gives each the walk it has alone.
+        assert.deepEqual(model.walks[n.id].kept, want.kept, `round ${round}, ${n.id}, in the model`);
+      }
+    }
   });
 
   it('replays the walk on what clang explored', async (t) => {

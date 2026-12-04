@@ -443,6 +443,9 @@ option on or off:
   the report node has none at all, and the walk finds both further back.
 * *Query so far* fills up as the walk goes back. At the root it is what Z3
   gets: one range per symbol, and all must hold.
+* A bug can have several report nodes: the same checker at the same place,
+  reached with different states. The walk says which one this is. clang tries
+  them shortest path first, and stops at the first one Z3 accepts.
 
 *Check with Z3* asks clang for the verdict. It analyzes the function again
 without and with the crosscheck (the run on screen is one of the two) and

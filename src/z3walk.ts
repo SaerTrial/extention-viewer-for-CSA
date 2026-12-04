@@ -69,6 +69,26 @@ export function stateRanges(state: unknown): RangeEntry[] {
     .map((c) => ({ symbol: c.symbol as string, range: c.range as string }));
 }
 
+/** Whether two states list the same ranges in the same order, without reading them: as the dump has them. */
+function sameConstraints(a: unknown, b: unknown): boolean {
+  const x = (a as { constraints?: unknown } | null | undefined)?.constraints;
+  const y = (b as { constraints?: unknown } | null | undefined)?.constraints;
+  if (!Array.isArray(x) || !Array.isArray(y)) {
+    return (Array.isArray(x) ? x.length : 0) === (Array.isArray(y) ? y.length : 0);
+  }
+  if (x.length !== y.length) {
+    return false;
+  }
+  for (let i = 0; i < x.length; i++) {
+    const p = x[i] as { symbol?: unknown; range?: unknown } | null;
+    const q = y[i] as { symbol?: unknown; range?: unknown } | null;
+    if (p !== q && (!p || !q || typeof p !== 'object' || typeof q !== 'object' || p.symbol !== q.symbol || p.range !== q.range)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** The equivalence classes of a state with more than one member. */
 function equivalenceClasses(state: unknown): string[][] {
   const list = (state as { equivalence_classes?: unknown } | null | undefined)?.equivalence_classes;
@@ -84,9 +104,17 @@ function equivalenceClasses(state: unknown): string[][] {
 export function bugPathOrder(g: EGraph): BugPathOrder {
   const succs = new Map<string, string[]>();
   const preds = new Map<string, string[]>();
+  const add = (m: Map<string, string[]>, k: string, v: string) => {
+    const list = m.get(k);
+    if (list) {
+      list.push(v);
+    } else {
+      m.set(k, [v]);
+    }
+  };
   for (const [a, b] of g.edges) {
-    succs.set(a, [...(succs.get(a) ?? []), b]);
-    preds.set(b, [...(preds.get(b) ?? []), a]);
+    add(succs, a, b);
+    add(preds, b, a);
   }
   const size = new Map(g.nodes.map((n) => [n.id, Math.max(1, n.points.length)]));
   const numbers = new Map<string, number[]>();
@@ -96,10 +124,15 @@ export function bugPathOrder(g: EGraph): BugPathOrder {
     const [id, i] = queue[head];
     // clang counts every node it takes off the queue, also one it has numbered already.
     const mine = number++;
-    if (i === 0 && numbers.has(id)) {
+    const had = numbers.get(id);
+    if (i === 0 && had) {
       continue;
     }
-    numbers.set(id, [...(numbers.get(id) ?? []), mine]);
+    if (had) {
+      had.push(mine);
+    } else {
+      numbers.set(id, [mine]);
+    }
     if (i + 1 < (size.get(id) ?? 1)) {
       queue.push([id, i + 1]);
     } else {
@@ -134,6 +167,208 @@ function reportPoint(n: EGraphNode): number {
   return i < 0 ? n.points.length - 1 : i;
 }
 
+/** A list of ranges with its symbols and ranges as numbers, in the order of the dump and by symbol. */
+interface RangeList {
+  symbols: Int32Array;
+  ranges: Int32Array;
+  /** Positions in the list, ordered by symbol number. */
+  bySymbol: Int32Array;
+}
+
+/** What differs between the ranges of two states: a symbol's range in each (-1: it has none there). */
+interface Change {
+  symbol: number;
+  near: number;
+  far: number;
+  /** Where the far state lists it; -1 if it does not. */
+  farPos: number;
+}
+
+/**
+ * What the walks of one graph share. A graph can have hundreds of report nodes
+ * behind paths of thousands of nodes, and most nodes of a path have the ranges
+ * of the node before them. So a path is followed by node number, every distinct
+ * list of ranges is read once, with its symbols and ranges as numbers, and a
+ * walk only looks at what changes between one state and the next.
+ */
+class Replay {
+  private readonly ids: string[];
+  private readonly index = new Map<string, number>();
+  /** The node a bug path takes from each node; -1 at a root. */
+  private readonly pred: Int32Array;
+  /** The nodes behind each box. */
+  private readonly size: Int32Array;
+  /** Which list of ranges each state has (an index into `lists`); -1 until it is read. */
+  private readonly key: Int32Array;
+  private readonly keyOfText = new Map<string, number>();
+  private readonly lists: RangeList[] = [];
+  private readonly symbolNumber = new Map<string, number>();
+  private readonly symbols: string[] = [];
+  private readonly rangeNumber = new Map<string, number>();
+  private readonly ranges: string[] = [];
+  private readonly changes = new Map<number, Change[]>();
+  /** The walk that last passed each node: ends a path that comes round (a graph cut off from its root). */
+  private readonly passed: Int32Array;
+  /** Per symbol: the walk that last kept it, and where in that walk's list while it still has the kept range (-1 after). */
+  private keptIn = new Int32Array(0);
+  private open = new Int32Array(0);
+  private walks = 0;
+
+  constructor(private readonly g: EGraph, order: BugPathOrder) {
+    this.ids = g.nodes.map((n) => n.id);
+    this.ids.forEach((id, i) => this.index.set(id, i));
+    this.pred = Int32Array.from(this.ids, (id) => {
+      const p = order.pred.get(id);
+      return (p === undefined ? undefined : this.index.get(p)) ?? -1;
+    });
+    this.size = Int32Array.from(g.nodes, (n) => Math.max(1, n.points.length));
+    this.key = new Int32Array(this.ids.length).fill(-1);
+    this.passed = new Int32Array(this.ids.length);
+  }
+
+  private static number(of: Map<string, number>, texts: string[], text: string): number {
+    let n = of.get(text);
+    if (n === undefined) {
+      n = texts.push(text) - 1;
+      of.set(text, n);
+    }
+    return n;
+  }
+
+  private keyOf(node: number): number {
+    let k = this.key[node];
+    if (k < 0) {
+      // Most states have the ranges of the state before them on the path: then there is nothing to read.
+      const back = this.pred[node];
+      if (back >= 0 && this.key[back] >= 0 && sameConstraints(this.g.nodes[node].state, this.g.nodes[back].state)) {
+        return (this.key[node] = this.key[back]);
+      }
+      const list = stateRanges(this.g.nodes[node].state);
+      const symbols = Int32Array.from(list, (r) => Replay.number(this.symbolNumber, this.symbols, r.symbol));
+      const ranges = Int32Array.from(list, (r) => Replay.number(this.rangeNumber, this.ranges, r.range));
+      const text = `${symbols.join()}|${ranges.join()}`;
+      k = this.keyOfText.get(text) ?? -1;
+      if (k < 0) {
+        k = this.lists.push({ symbols, ranges, bySymbol: Int32Array.from(symbols.keys()).sort((a, b) => symbols[a] - symbols[b]) }) - 1;
+        this.keyOfText.set(text, k);
+      }
+      this.key[node] = k;
+    }
+    return k;
+  }
+
+  /** What differs between two lists of ranges, in the order the far one lists it: the order a walk keeps ranges in. */
+  private changed(near: number, far: number): Change[] {
+    const pair = near * 0x4000000 + far;
+    let out = this.changes.get(pair);
+    if (!out) {
+      out = [];
+      const a = this.lists[near];
+      const b = this.lists[far];
+      for (let i = 0, j = 0; i < a.bySymbol.length || j < b.bySymbol.length; ) {
+        const pa = i < a.bySymbol.length ? a.bySymbol[i] : -1;
+        const pb = j < b.bySymbol.length ? b.bySymbol[j] : -1;
+        const sa = pa < 0 ? Infinity : a.symbols[pa];
+        const sb = pb < 0 ? Infinity : b.symbols[pb];
+        if (sa === sb) {
+          if (a.ranges[pa] !== b.ranges[pb]) {
+            out.push({ symbol: sa, near: a.ranges[pa], far: b.ranges[pb], farPos: pb });
+          }
+          i++;
+          j++;
+        } else if (sa < sb) {
+          out.push({ symbol: sa, near: a.ranges[pa], far: -1, farPos: -1 });
+          i++;
+        } else {
+          out.push({ symbol: sb, near: -1, far: b.ranges[pb], farPos: pb });
+          j++;
+        }
+      }
+      out.sort((x, y) => x.farPos - y.farPos);
+      this.changes.set(pair, out);
+    }
+    return out;
+  }
+
+  /** The walk from a report node: the path as node ids on request only (the panel follows `pred` itself). */
+  walk(id: string): { path: () => string[]; visited: number; kept: KeptRange[] } | undefined {
+    const report = this.index.get(id);
+    if (report === undefined) {
+      return undefined;
+    }
+    const mine = ++this.walks;
+    const path: number[] = [];
+    for (let cur = report; cur >= 0 && this.passed[cur] !== mine; cur = this.pred[cur]) {
+      this.passed[cur] = mine;
+      path.push(cur);
+    }
+    const n = path.length;
+    // From the root: a state is then compared with the one before it, which has been read.
+    const keys = new Int32Array(n);
+    for (let i = n - 1; i >= 0; i--) {
+      keys[i] = this.keyOf(path[i]);
+    }
+    if (this.keptIn.length < this.symbols.length) {
+      this.keptIn = new Int32Array(this.symbols.length * 2);
+      this.open = new Int32Array(this.symbols.length * 2);
+    }
+    const root = n - 1;
+    const rootOnly = this.pred[path[root]] < 0 && this.size[path[root]] <= 1;
+    const lastVisited = root > 0 && rootOnly ? root - 1 : root;
+    const kept: KeptRange[] = [];
+    let classesAt = -1;
+    let classes: string[][] = [];
+    const keep = (symbol: number, range: number, at: number) => {
+      if (classesAt !== at) {
+        classes = equivalenceClasses(this.g.nodes[path[at]].state);
+        classesAt = at;
+      }
+      const text = this.symbols[symbol];
+      const equal = classes.find((c) => c.includes(text))?.filter((x) => x !== text);
+      this.keptIn[symbol] = mine;
+      this.open[symbol] = kept.length;
+      // `since` is set where the range is seen to end; what is left has it since the root.
+      kept.push({ symbol: text, range: this.ranges[range], at: this.ids[path[at]], since: '', ...(equal?.length ? { equal } : {}) });
+    };
+    // The report node's own ranges.
+    const own = this.lists[keys[0]];
+    for (let p = 0; p < own.symbols.length; p++) {
+      keep(own.symbols[p], own.ranges[p], 0);
+    }
+    // Back along the path, where the ranges change.
+    for (let j = 1; j < n; j++) {
+      if (keys[j] === keys[j - 1]) {
+        continue;
+      }
+      for (const c of this.changed(keys[j - 1], keys[j])) {
+        const mineStill = this.keptIn[c.symbol] === mine;
+        if (c.near >= 0 && mineStill && this.open[c.symbol] >= 0) {
+          // A kept range ends here: further back the symbol has another one, or none.
+          const k = kept[this.open[c.symbol]];
+          k.since = this.ids[path[j - 1]];
+          if (c.far >= 0) {
+            k.older = { range: this.ranges[c.far], at: this.ids[path[j]] };
+          }
+          this.open[c.symbol] = -1;
+        }
+        // A symbol the walk has not met yet: its range here is the nearest to the report.
+        if (c.far >= 0 && !mineStill && j <= lastVisited) {
+          keep(c.symbol, c.far, j);
+        }
+      }
+    }
+    for (const k of kept) {
+      k.since ||= this.ids[path[root]];
+    }
+    // The points of the report's box after the report are its successors, not on the path.
+    let visited = reportPoint(this.g.nodes[report]) + 1;
+    for (let i = 1; i < n; i++) {
+      visited += this.size[path[i]];
+    }
+    return { path: () => path.map((x) => this.ids[x]), visited, kept };
+  }
+}
+
 /**
  * What Z3CrosscheckVisitor collects for the report at a node. Every program
  * point of a box has the box's state, so the walk goes box by box. The root
@@ -142,47 +377,8 @@ function reportPoint(n: EGraphNode): number {
  * nodes than the root.
  */
 export function crosscheckWalk(g: EGraph, order: BugPathOrder, id: string): CrosscheckWalk | undefined {
-  const byId = new Map(g.nodes.map((n) => [n.id, n]));
-  const error = byId.get(id);
-  if (!error) {
-    return undefined;
-  }
-  const path = bugPath(order, id);
-  const ranges = path.map((x) => stateRanges(byId.get(x)?.state));
-  const root = path.length - 1;
-  const rootOnly = !order.pred.has(path[root]) && (byId.get(path[root])?.points.length ?? 1) <= 1;
-  const kept: KeptRange[] = [];
-  const have = new Set<string>();
-  for (let i = 0; i < path.length; i++) {
-    if (i === root && i > 0 && rootOnly) {
-      break;
-    }
-    for (const r of ranges[i]) {
-      if (have.has(r.symbol)) {
-        continue;
-      }
-      have.add(r.symbol);
-      // Further back, as long as the symbol keeps this very range.
-      let since = i;
-      while (since + 1 < path.length && ranges[since + 1].some((x) => x.symbol === r.symbol && x.range === r.range)) {
-        since++;
-      }
-      const equal = equivalenceClasses(byId.get(path[i])?.state)
-        .find((c) => c.includes(r.symbol))
-        ?.filter((s) => s !== r.symbol);
-      const before = since + 1 < path.length ? ranges[since + 1].find((x) => x.symbol === r.symbol) : undefined;
-      kept.push({
-        ...r,
-        at: path[i],
-        since: path[since],
-        ...(equal?.length ? { equal } : {}),
-        ...(before ? { older: { range: before.range, at: path[since + 1] } } : {}),
-      });
-    }
-  }
-  // The points of the report's box after the report are its successors, not on the path.
-  const visited = reportPoint(error) + 1 + path.slice(1).reduce((n, x) => n + Math.max(1, byId.get(x)?.points.length ?? 1), 0);
-  return { path, visited, kept };
+  const w = new Replay(g, order).walk(id);
+  return w && { path: w.path(), visited: w.visited, kept: w.kept };
 }
 
 /** Where a report is, for telling the reports of one bug together: the report point's place, or the last place before it. */
@@ -197,36 +393,40 @@ export interface CrosscheckModel {
   /** For the nodes with several predecessors: the one a bug path takes (the others have one or none). */
   pred: Record<string, string>;
   /** Per report node: what the visitor keeps. The path is `pred` followed from the node. */
-  walks: Record<string, { visited: number; kept: KeptRange[]; tried: string[] }>;
+  walks: Record<string, { visited: number; kept: KeptRange[] }>;
+  /** The report nodes clang takes for one bug, in the order it tries them. Only the bugs with several. */
+  bugs: string[][];
 }
 
 /**
- * The replay for every report node. `tried` are the report nodes clang takes for
- * the same bug (same checker, same place), in the order it tries them: the
- * shortest path first. A node whose report has no place stands alone.
+ * The replay for every report node. A bug is the report nodes with the same
+ * checker at the same place, and clang tries them in the order of their bug
+ * paths: the shortest first. A node whose report has no place stands alone.
  */
 export function crosscheckModel(g: EGraph, reportBy: Record<string, string[]>): CrosscheckModel {
   const order = bugPathOrder(g);
+  const replay = new Replay(g, order);
   const reports = g.nodes.filter((n) => n.hasReport);
-  const number = (n: EGraphNode) => order.numbers.get(n.id)?.[reportPoint(n)] ?? Infinity;
-  const bug = (n: EGraphNode) => {
-    const place = reportPlace(n);
-    return place === undefined ? n.id : `${(reportBy[n.id] ?? [])[0] ?? ''}@${place}`;
-  };
-  const tried = new Map<string, EGraphNode[]>();
-  for (const n of reports) {
-    tried.set(bug(n), [...(tried.get(bug(n)) ?? []), n]);
-  }
-  for (const list of tried.values()) {
-    list.sort((a, b) => number(a) - number(b));
-  }
   const walks: CrosscheckModel['walks'] = {};
+  const sameBug = new Map<string, { id: string; number: number }[]>();
   for (const n of reports) {
-    const w = crosscheckWalk(g, order, n.id);
+    const w = replay.walk(n.id);
     if (w) {
-      walks[n.id] = { visited: w.visited, kept: w.kept, tried: (tried.get(bug(n)) ?? [n]).map((x) => x.id) };
+      walks[n.id] = { visited: w.visited, kept: w.kept };
+    }
+    const place = reportPlace(n);
+    if (place !== undefined) {
+      const bug = `${(reportBy[n.id] ?? [])[0] ?? ''}@${place}`;
+      const entry = { id: n.id, number: order.numbers.get(n.id)?.[reportPoint(n)] ?? Infinity };
+      const list = sameBug.get(bug);
+      if (list) {
+        list.push(entry);
+      } else {
+        sameBug.set(bug, [entry]);
+      }
     }
   }
+  const bugs = [...sameBug.values()].filter((list) => list.length > 1).map((list) => list.sort((a, b) => a.number - b.number).map((x) => x.id));
   const several = new Set<string>();
   const seen = new Set<string>();
   for (const [, b] of g.edges) {
@@ -239,5 +439,5 @@ export function crosscheckModel(g: EGraph, reportBy: Record<string, string[]>): 
       pred[id] = p;
     }
   }
-  return { pred, walks };
+  return { pred, walks, bugs };
 }

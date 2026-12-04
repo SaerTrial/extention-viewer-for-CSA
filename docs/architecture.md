@@ -377,11 +377,19 @@ node's state, so `src/z3walk.ts` replays the walk:
   The model carries the result as `egraph.crosscheck`, and *Path from root*
   follows the same predecessors.
 
+A graph can have hundreds of report nodes behind paths of thousands of nodes,
+so the walks of one graph share a `Replay`: each distinct list of ranges is
+read once, a node with the ranges of the node before it costs one comparison,
+and a walk only looks at what changes from one state to the next. A test
+compares it with the plain node-by-node reading on random graphs.
+
 Whether the query is satisfiable is clang's answer, not the extension's.
 `checkWithZ3()` in `src/z3verdict.ts` analyzes the function without and with
 the crosscheck (`runWithPathCheckers()`, no dump; the run on screen is one of
 the two) and looks for the node's warning in each, found with
-`reportWarnings()` as for the focus checker. A warning in both is *sat*. No
+`reportWarnings()` as for the focus checker. For that the extension keeps the
+report nodes of the graph on screen, without their states (`shownGraph`); the
+rest of a graph is only in the page. A warning in both is *sat*. No
 warning with Z3 is *unsat*, unless a third run with the limits of clang 20
 (15 s per query, no rlimit, no limit per bug) has it: then the report was
 dropped for its budget. No warning without Z3 means another visitor dropped the
