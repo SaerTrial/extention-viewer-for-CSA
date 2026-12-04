@@ -73,6 +73,8 @@ export interface Z3CheckInput {
   graph: EGraph;
   node: string;
   reports: BugReport[];
+  /** That run's result: a run that failed (a clang without Z3 aborts in the crosscheck) says nothing with its missing warnings. */
+  shown?: Pick<RunResult, 'stdout' | 'stderr' | 'code' | 'aborted'>;
   /** One spelling per file (see ReportContext). */
   resolve?: (file: string) => string;
   /** Defaults of the three limits, from `-analyzer-config-help`. Empty for a clang without them (18 and older). */
@@ -87,7 +89,7 @@ const key = (r: BugReport) => `${r.checker ?? ''}|${r.file.split(/[\\/]/).pop()}
  * warnings is an answer, whatever else went wrong in it (CTU's importer reports
  * what it cannot import as errors, and the analysis goes on).
  */
-function runError(res: RunResult, reports: BugReport[]): string | undefined {
+function runError(res: Pick<RunResult, 'stdout' | 'stderr' | 'code' | 'aborted'>, reports: BugReport[]): string | undefined {
   const text = res.stdout + '\n' + res.stderr;
   if (/not compiled with Z3 support|only available if LLVM was built with -DLLVM_ENABLE_Z3_SOLVER/.test(text)) {
     return 'no-z3';
@@ -113,7 +115,8 @@ export async function checkWithZ3(input: Z3CheckInput): Promise<Z3Check> {
 
   const start = async (name: Z3Run['name'], config: Record<string, string>): Promise<{ run: Z3Run; reports?: BugReport[] }> => {
     if (name === onScreen) {
-      return { run: { name, config, reused: true }, reports: input.reports };
+      const error = input.shown ? runError(input.shown, input.reports) : undefined;
+      return error ? { run: { name, config, error, reused: true } } : { run: { name, config, reused: true }, reports: input.reports };
     }
     const res = await runner.runWithPathCheckers(file, input.extraCheckers, config, fn, base);
     input.onRun?.(name, res);

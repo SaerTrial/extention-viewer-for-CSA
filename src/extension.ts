@@ -90,7 +90,7 @@ let output: vscode.OutputChannel;
 let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
 /** The exploded-graph run on screen: what "Check with Z3" asks clang about again. */
 let shownGraph:
-  | { file: string; fn: string; cwd: string; graph: ReturnType<typeof parseExplodedGraphDot>; reports: BugReport[]; fileOptions: FileOptions; extraCheckers: string[] }
+  | { file: string; fn: string; cwd: string; graph: ReturnType<typeof parseExplodedGraphDot>; reports: BugReport[]; result: RunResult; fileOptions: FileOptions; extraCheckers: string[] }
   | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
@@ -1034,7 +1034,7 @@ async function inspect(
               const root = rootFor(file);
               const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
               if (fn && !pending) {
-                shownGraph = { file, fn, cwd: eg.cwd, graph: g, reports, fileOptions: egFo, extraCheckers: pathCheckers.extra };
+                shownGraph = { file, fn, cwd: eg.cwd, graph: g, reports, result: eg, fileOptions: egFo, extraCheckers: pathCheckers.extra };
               }
               egraphModel = {
                 nodeCount: g.nodes.length,
@@ -1597,6 +1597,7 @@ async function z3Check(node: string) {
       graph: run.graph,
       node,
       reports: run.reports,
+      shown: run.result,
       resolve: (f) => path.resolve(run.cwd, f),
       defaults,
       onRun: (name, res) => output.appendLine(`[Z3 crosscheck: ${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`),

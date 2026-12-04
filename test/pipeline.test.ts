@@ -2171,6 +2171,13 @@ describe('Z3 crosscheck', () => {
     const bad = await ask(fake(() => ({ stderr: "error: unknown argument: '-fwhatever'\n", code: 1 })).run);
     assert.equal(bad.verdict, 'failed');
     assert.match(bad.runs[1].error ?? '', /unknown argument/);
+    // The run on screen had the crosscheck on and aborted there: its missing warnings are no verdict.
+    const screen = await ask(fake(() => ({ warnings: [['core.NullDereference', 4]] })).run, {
+      reports: [], shown: { stdout: '', stderr: abort, code: 1 },
+      fileOptions: { analyzerConfig: { 'crosscheck-with-z3': 'true' }, cc1Args: [], extraArgs: [] },
+    });
+    assert.equal(screen.verdict, 'no-z3');
+    assert.deepEqual(screen.runs.map((r) => [r.name, r.warning, r.error, !!r.reused]), [['range', true, undefined, false], ['z3', undefined, 'no-z3', true]]);
     // An error beside the warnings (CTU's importer) is not a failed run.
     const noisy = await ask(fake(() => ({ warnings: [['core.NullDereference', 4]], stderr: 'error: error opening externalDefMap.txt\n', code: 1 })).run);
     assert.equal(noisy.verdict, 'sat');
