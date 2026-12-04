@@ -52,6 +52,7 @@ import {
   BugReport,
   CallGraphEdge,
   CtuImportError,
+  EGraph,
   checkerActivity,
   compileErrors,
   countExplodedGraphFile,
@@ -75,6 +76,8 @@ import {
   unlocatedErrors,
 } from './parsers';
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
+import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
+import { crosscheckModel } from './z3walk';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -86,6 +89,23 @@ let diagnostics: vscode.DiagnosticCollection;
 let output: vscode.OutputChannel;
 /** cwd: the directory of the file's compile command; clang names other files relative to it. */
 let last: { uri: vscode.Uri; fn?: string; cwd?: string } | undefined;
+/**
+ * The exploded-graph run on screen: what "Check with Z3" asks clang about again.
+ * Of the graph only the report nodes, without their states: the rest can be
+ * hundreds of megabytes, and is in the page.
+ */
+let shownGraph:
+  | {
+      file: string;
+      fn: string;
+      cwd: string;
+      reportNodes: EGraph;
+      reports: BugReport[];
+      result: Pick<RunResult, 'stdout' | 'stderr' | 'code' | 'aborted'>;
+      fileOptions: FileOptions;
+      extraCheckers: string[];
+    }
+  | undefined;
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
@@ -477,6 +497,13 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
       level: 'error',
       text: `${text} Naive CTU is on, but there is no CTU index there, so clang imports nothing from other files. Build the index, or turn off experimental-enable-naive-ctu-analysis in Options.`,
       action: 'buildCtu',
+    };
+  }
+  if (/not compiled with Z3 support|built with -DLLVM_ENABLE_Z3_SOLVER/.test(message)) {
+    return {
+      level: 'error',
+      text: `${text} This clang has no Z3: turn off crosscheck-with-z3 (or take out -analyzer-constraints=z3) in Options, or pick a clang built with Z3.`,
+      action: 'options',
     };
   }
   if (/analyzer-config|has no option called/.test(message)) {
@@ -1019,6 +1046,19 @@ async function inspect(
               const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
               const ends = pathEnds(g, calls, egFo.analyzerConfig);
               const root = rootFor(file);
+              const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
+              if (fn && !pending) {
+                shownGraph = {
+                  file,
+                  fn,
+                  cwd: eg.cwd,
+                  reportNodes: { nodes: g.nodes.filter((n) => n.hasReport).map((n) => ({ ...n, state: undefined, raw: undefined })), edges: [] },
+                  reports,
+                  result: { stdout: eg.stdout, stderr: eg.stderr, code: eg.code, aborted: eg.aborted },
+                  fileOptions: egFo,
+                  extraCheckers: pathCheckers.extra,
+                };
+              }
               egraphModel = {
                 nodeCount: g.nodes.length,
                 tooLarge: g.nodes.length > maxNodes,
@@ -1027,7 +1067,8 @@ async function inspect(
                 nodes: g.nodes,
                 edges: g.edges,
                 actors: checkerActivity(g),
-                reportBy: reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) }),
+                reportBy,
+                crosscheck: crosscheckModel(g, reportBy),
                 trimmed: trim,
                 frames: calls.frames,
                 nodeFrame: calls.nodeFrame,
@@ -1554,6 +1595,46 @@ async function runDebugCheckerOnce(checker: string) {
       output: text.slice(0, 300_000),
     },
   });
+}
+
+/**
+ * What clang's Z3 crosscheck does with the report at a node of the graph on
+ * screen: the function is analyzed again without and with the crosscheck.
+ */
+async function z3Check(node: string) {
+  const panel = InspectorPanel.current;
+  const run = shownGraph;
+  if (!panel) {
+    return;
+  }
+  const failed = (error: string) => panel.send({ type: 'z3Result', result: { node, verdict: 'failed', runs: [{ name: 'z3', config: {}, error }] } });
+  if (!run || !run.reportNodes.nodes.some((n) => n.id === node)) {
+    // The page asks about a graph that is not the last one built (a run in between failed, or gave no graph).
+    failed('this graph is not the latest run: re-run, then check again');
+    return;
+  }
+  panel.send({ type: 'z3Running', node });
+  const help = await getConfigHelp();
+  const defaults = Object.fromEntries(help.filter((o) => [Z3_TIMEOUT, Z3_RLIMIT, Z3_EQCLASS].includes(o.name)).map((o) => [o.name, String(o.defaultValue ?? '').replace(/'/g, '')]));
+  try {
+    const result = await checkWithZ3({
+      runner: getRunner(run.file),
+      file: run.file,
+      functionName: run.fn,
+      fileOptions: run.fileOptions,
+      extraCheckers: run.extraCheckers,
+      graph: run.reportNodes,
+      node,
+      reports: run.reports,
+      shown: run.result,
+      resolve: (f) => path.resolve(run.cwd, f),
+      defaults,
+      onRun: (name, res) => output.appendLine(`[Z3 crosscheck: ${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`),
+    });
+    panel.send({ type: 'z3Result', result });
+  } catch (e) {
+    failed(String((e as Error)?.message ?? e));
+  }
 }
 
 /** debug.ConfigDumper: the effective -analyzer-config clang uses for this file. */
@@ -2117,6 +2198,11 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'compareOption':
       if (typeof msg.option === 'string' && Array.isArray(msg.values)) {
         await compareOption(msg.option, (msg.values as unknown[]).map(String));
+      }
+      break;
+    case 'z3check':
+      if (typeof msg.node === 'string') {
+        await z3Check(msg.node);
       }
       break;
     case 'setFileOption':

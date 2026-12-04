@@ -18,6 +18,7 @@ import type {
 } from './parsers';
 import type { RunChanges } from './runDiff';
 import type { DataDeps } from './dataDeps';
+import type { CrosscheckModel } from './z3walk';
 import type { LivenessFacts } from './liveness';
 import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
@@ -113,6 +114,8 @@ export interface InspectorModel {
     actors: CheckerActor[];
     /** Report node id → its checkers: the one clang names in the warning first, then the one in the node's tag. */
     reportBy: Record<string, string[]>;
+    /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. */
+    crosscheck?: CrosscheckModel;
     trimmed: boolean;
     /** Stack frames: 0 is the inspected function, the others are inlined calls. */
     frames: EGraphFrame[];

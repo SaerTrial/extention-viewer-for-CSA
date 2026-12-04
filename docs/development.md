@@ -77,6 +77,7 @@ Fixtures (`test/fixtures/src`):
 | `../paths/paths.cpp`, `sys/quiet.h` | one function per way the analysis stops short: `throw`, a handler without a CFG edge, `noexcept(e)`, the loop bound, a report dropped after a system-header call with a branch, one dropped inside `std::`, ordinary sinks, a pruned branch. Its own compile database, with `-isystem sys` |
 | `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
 | `strings.c` | exploded graph labels with escaped string literals |
+| `z3.c` | the Z3 crosscheck: a report Z3 refutes, one where a nearer range replaces an older one, and one Z3 keeps. The verdicts need a clang built with Z3; without one the test expects *no Z3* |
 
 To add a regression test, cut the smallest function that shows the problem into
 a fixture (a new file gets its compile command automatically) and assert on the
