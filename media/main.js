@@ -1425,7 +1425,7 @@
         el('p', { class: 'note' }, 'clang\'s visitor walks from the report node back to the root, keeps the first range it meets for each symbol, and asks Z3 once.'),
         legend([
           'Walk',
-          [lgBox('onpath', 'Red border'), `the bug path, ${data.visited} nodes back to the root`],
+          [lgBox('onpath', 'Red border'), `the bug path, ${data.nodes} nodes back to the root`],
           [lgBox('z3-ahead', 'Dashed'), 'not visited yet'],
           [lgBox('z3-keep', 'Teal border'), 'a range is kept there'],
         ]),

@@ -2016,7 +2016,7 @@ describe('Z3 crosscheck', () => {
     const w = crosscheckWalk(g, bugPathOrder(g), 'end')!;
     assert.deepEqual(w.path, ['end', 'dead', 'same', 'narrow', 'wide', 'root']);
     // The report is the box's second node: the third is after it. Then 1 + 3 + 1 + 2 + 1.
-    assert.equal(w.visited, 2 + 8);
+    assert.equal(w.nodes, 2 + 8);
     assert.deepEqual(w.kept, [
       // The report node's own range, there since `dead`.
       { symbol: 'z', range: '{ [5, 5] }', at: 'end', since: 'dead' },

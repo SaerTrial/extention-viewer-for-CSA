@@ -44,8 +44,12 @@ export interface KeptRange extends RangeEntry {
 export interface CrosscheckWalk {
   /** The bug path: report node first, root last. */
   path: string[];
-  /** Program points on the path: what the visitor visits, the report's own included. */
-  visited: number;
+  /**
+   * The nodes on the path, the report's and the root included (a box of the dump
+   * stands for several). VisitNode runs on two fewer: the report node's ranges
+   * are added at the end, in finalizeVisitor, and the root is not visited.
+   */
+  nodes: number;
   /** What the query gets: one range per symbol, in the order the walk keeps them. */
   kept: KeptRange[];
 }
@@ -291,7 +295,7 @@ class Replay {
   }
 
   /** The walk from a report node: the path as node ids on request only (the panel follows `pred` itself). */
-  walk(id: string): { path: () => string[]; visited: number; kept: KeptRange[] } | undefined {
+  walk(id: string): { path: () => string[]; nodes: number; kept: KeptRange[] } | undefined {
     const report = this.index.get(id);
     if (report === undefined) {
       return undefined;
@@ -361,11 +365,11 @@ class Replay {
       k.since ||= this.ids[path[root]];
     }
     // The points of the report's box after the report are its successors, not on the path.
-    let visited = reportPoint(this.g.nodes[report]) + 1;
+    let nodes = reportPoint(this.g.nodes[report]) + 1;
     for (let i = 1; i < n; i++) {
-      visited += this.size[path[i]];
+      nodes += this.size[path[i]];
     }
-    return { path: () => path.map((x) => this.ids[x]), visited, kept };
+    return { path: () => path.map((x) => this.ids[x]), nodes, kept };
   }
 }
 
@@ -378,7 +382,7 @@ class Replay {
  */
 export function crosscheckWalk(g: EGraph, order: BugPathOrder, id: string): CrosscheckWalk | undefined {
   const w = new Replay(g, order).walk(id);
-  return w && { path: w.path(), visited: w.visited, kept: w.kept };
+  return w && { path: w.path(), nodes: w.nodes, kept: w.kept };
 }
 
 /** Where a report is, for telling the reports of one bug together: the report point's place, or the last place before it. */
@@ -393,7 +397,7 @@ export interface CrosscheckModel {
   /** For the nodes with several predecessors: the one a bug path takes (the others have one or none). */
   pred: Record<string, string>;
   /** Per report node: what the visitor keeps. The path is `pred` followed from the node. */
-  walks: Record<string, { visited: number; kept: KeptRange[] }>;
+  walks: Record<string, { nodes: number; kept: KeptRange[] }>;
   /** The report nodes clang takes for one bug, in the order it tries them. Only the bugs with several. */
   bugs: string[][];
 }
@@ -412,7 +416,7 @@ export function crosscheckModel(g: EGraph, reportBy: Record<string, string[]>): 
   for (const n of reports) {
     const w = replay.walk(n.id);
     if (w) {
-      walks[n.id] = { visited: w.visited, kept: w.kept };
+      walks[n.id] = { nodes: w.nodes, kept: w.kept };
     }
     const place = reportPlace(n);
     if (place !== undefined) {
