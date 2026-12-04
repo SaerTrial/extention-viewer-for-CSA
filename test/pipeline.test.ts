@@ -26,7 +26,7 @@ import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
-import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, systemHeaderTest, tagChecker } from '../src/pathEnds';
+import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, reportWarnings, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, EG_FILL, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
@@ -59,6 +59,8 @@ import {
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
 import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
 import { controlMap, deriveDataDeps, type DataDeps } from '../src/dataDeps';
+import { bugPath, bugPathOrder, crosscheckModel, crosscheckWalk, stateRanges } from '../src/z3walk';
+import { checkWithZ3, Z3_EQCLASS, Z3_LIFTED, Z3_RLIMIT, Z3_TIMEOUT, type Z3CheckInput } from '../src/z3verdict';
 import { cfgBlockFingerprint, egraphNodeFingerprint, loadNotes, newNote, notesPath, resolveNote, saveNotes, type NoteContext } from '../src/notes';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -1964,6 +1966,268 @@ describe('where the analysis stops', () => {
   });
 });
 
+describe('Z3 crosscheck', () => {
+  const src = () => path.join(fixtures, 'z3.c');
+  type Box = { id: string; points: { kind: string; [k: string]: unknown }[]; state: unknown; isSink: boolean; hasReport: boolean };
+  /** A box of `n` nodes that share one state. */
+  const box = (id: string, n: number, ranges: [string, string][] = [], extra: Record<string, unknown> = {}): Box => ({
+    id,
+    points: Array.from({ length: n }, (_, i) => ({ kind: 'Statement', node_id: i })),
+    state: { constraints: ranges.length ? ranges.map(([symbol, range]) => ({ symbol, range })) : null, ...extra },
+    isSink: false,
+    hasReport: false,
+  });
+  const report = (b: Box, at = b.points.length - 1): Box => ({ ...b, hasReport: true, points: b.points.map((p, i) => (i === at ? { ...p, has_report: 1 } : p)) });
+
+  it('takes the path BugPathGetter takes: the predecessor numbered first, counting nodes', () => {
+    // root -> a -> end, and root -> b1 -> b2 -> end: two boxes one way, three the other. But `a` folds
+    // five nodes into its box, so the way through b1 and b2 is the shorter one in nodes.
+    const g = {
+      nodes: [box('root', 1), box('a', 5), box('b1', 1), box('b2', 1), report(box('end', 1))],
+      edges: [['root', 'a'], ['root', 'b1'], ['a', 'end'], ['b1', 'b2'], ['b2', 'end']] as [string, string][],
+    };
+    const order = bugPathOrder(g);
+    assert.deepEqual(bugPath(order, 'end'), ['end', 'b2', 'b1', 'root']);
+    assert.deepEqual(order.numbers.get('a'), [1, 3, 5, 7, 8], 'the nodes of a box are numbered as a chain, in turn with the other branch');
+    assert.deepEqual(order.numbers.get('end'), [6], 'reached through b2 first');
+    // Equal lengths: the predecessor the BFS numbered first, which is the first in the dump.
+    const tie = { nodes: [box('root', 1), box('l', 1), box('r', 1), report(box('end', 1))], edges: [['root', 'l'], ['root', 'r'], ['r', 'end'], ['l', 'end']] as [string, string][] };
+    assert.deepEqual(bugPath(bugPathOrder(tie), 'end'), ['end', 'l', 'root']);
+    // Only nodes with a choice are sent to the panel.
+    assert.deepEqual(crosscheckModel(g, {}).pred, { end: 'b2' });
+    // A cycle ends the walk rather than turning it round.
+    const loop = { nodes: [box('x', 1), box('y', 1)], edges: [['x', 'y'], ['y', 'x']] as [string, string][] };
+    assert.ok(bugPath(bugPathOrder(loop), 'y').length <= 2);
+  });
+
+  it('keeps the range nearest to the report for each symbol', () => {
+    const g = {
+      nodes: [
+        box('root', 1),
+        box('wide', 2, [['x', '{ [11, 2147483647] }']]),
+        box('narrow', 1, [['x', '{ [11, 19] }'], ['y', '{ [1, 1] }']]),
+        box('same', 3, [['x', '{ [11, 19] }'], ['y', '{ [1, 1] }'], ['a', '{ [0, 0] }'], ['b', '{ [0, 0] }']], { equivalence_classes: [['a', 'b']] }),
+        // y is dead here, and z is new.
+        box('dead', 1, [['x', '{ [11, 19] }'], ['z', '{ [5, 5] }']]),
+        report(box('end', 3, [['z', '{ [5, 5] }']]), 1),
+      ],
+      edges: [['root', 'wide'], ['wide', 'narrow'], ['narrow', 'same'], ['same', 'dead'], ['dead', 'end']] as [string, string][],
+    };
+    const w = crosscheckWalk(g, bugPathOrder(g), 'end')!;
+    assert.deepEqual(w.path, ['end', 'dead', 'same', 'narrow', 'wide', 'root']);
+    // The report is the box's second node: the third is after it. Then 1 + 3 + 1 + 2 + 1.
+    assert.equal(w.visited, 2 + 8);
+    assert.deepEqual(w.kept, [
+      // The report node's own range, there since `dead`.
+      { symbol: 'z', range: '{ [5, 5] }', at: 'end', since: 'dead' },
+      // Nearest to the report with it; the range goes back to `narrow`, and before that x had another one.
+      { symbol: 'x', range: '{ [11, 19] }', at: 'dead', since: 'narrow', older: { range: '{ [11, 2147483647] }', at: 'wide' } },
+      // Dead at the report, picked up where it was last alive.
+      { symbol: 'y', range: '{ [1, 1] }', at: 'same', since: 'narrow' },
+      { symbol: 'a', range: '{ [0, 0] }', at: 'same', since: 'same', equal: ['b'] },
+      { symbol: 'b', range: '{ [0, 0] }', at: 'same', since: 'same', equal: ['a'] },
+    ]);
+    assert.deepEqual(stateRanges({ constraints: null }), []);
+    assert.deepEqual(stateRanges(null), []);
+    // The root itself is never visited: a range there only counts when its box holds more nodes.
+    const rooted = (n: number) => ({ nodes: [box('root', n, [['r', '{ [1, 1] }']]), report(box('end', 1))], edges: [['root', 'end']] as [string, string][] });
+    assert.deepEqual(crosscheckWalk(rooted(1), bugPathOrder(rooted(1)), 'end')!.kept, []);
+    assert.equal(crosscheckWalk(rooted(2), bugPathOrder(rooted(2)), 'end')!.kept.length, 1);
+  });
+
+  it('orders the report nodes of one bug as clang tries them', () => {
+    const at = (line: number) => ({ file: 'f.c', line, column: 3 });
+    const rep = (id: string, n: number, line: number) => {
+      const b = report(box(id, n));
+      return { ...b, points: b.points.map((p) => ({ ...p, location: at(line) })) };
+    };
+    const g = {
+      nodes: [box('root', 1), box('long', 4), rep('far', 1, 9), rep('near', 1, 9), rep('other', 1, 12)],
+      edges: [['root', 'long'], ['long', 'far'], ['root', 'near'], ['root', 'other']] as [string, string][],
+    };
+    const m = crosscheckModel(g, { far: ['core.DivideZero'], near: ['core.DivideZero'], other: ['core.DivideZero'] });
+    assert.deepEqual(m.walks.far.tried, ['near', 'far'], 'the shortest path first');
+    assert.deepEqual(m.walks.near.tried, ['near', 'far']);
+    assert.deepEqual(m.walks.other.tried, ['other'], 'another place is another bug');
+    assert.deepEqual(m.pred, {});
+  });
+
+  it('replays the walk on what clang explored', async (t) => {
+    const graph = async (fn: string) => {
+      const r = await runner.runExplodedGraph(src(), fn, false);
+      const dot = egraphOrSkip(t, r);
+      return dot === undefined ? undefined : { g: parseExplodedGraphDot(dot), reports: groupReports(parseClangDiagnostics(r.stderr)) };
+    };
+    const refined = await graph('z3_refined');
+    if (!refined) {
+      return;
+    }
+    const walkOf = (x: NonNullable<typeof refined>) => {
+      const node = x.g.nodes.find((n) => n.hasReport)!;
+      return { node, w: crosscheckWalk(x.g, bugPathOrder(x.g), node.id)! };
+    };
+    const a = walkOf(refined);
+    const x = a.w.kept.find((k) => /^reg_\$\d+<int x>$/.test(k.symbol))!;
+    assert.equal(x.range, '{ [11, 19] }');
+    assert.deepEqual(x.older?.range, '{ [11, 2147483647] }', 'the range of x > 10 alone is met later, and skipped');
+    assert.notEqual(x.since, x.at, 'x has had [11, 19] since x < 20');
+    assert.ok(a.w.kept.some((k) => /\+/.test(k.symbol) && k.range === '{ [50, 50] }'), JSON.stringify(a.w.kept));
+    assert.equal(a.w.path.at(-1), refined.g.nodes.find((n) => !refined.g.edges.some((e) => e[1] === n.id))!.id, 'the path ends at the root');
+    assert.equal(refined.reports.filter((r) => r.checker === 'core.DivideZero').length, 1, 'the range solver reports it');
+
+    // x is dead at the report: both ranges are picked up on the way back.
+    const refuted = (await graph('z3_refuted'))!;
+    const b = walkOf(refuted);
+    assert.deepEqual(stateRanges(b.node.state), []);
+    assert.equal(b.w.kept.length, 2, JSON.stringify(b.w.kept));
+    assert.ok(b.w.kept.every((k) => k.at !== b.node.id && /unsigned int x/.test(k.symbol)));
+
+    // The report node's own range is the whole query.
+    const kept = walkOf((await graph('z3_kept'))!);
+    assert.deepEqual(kept.w.kept.map((k) => [k.range, k.at]), [['{ [0, 0] }', kept.node.id]]);
+  });
+
+  /** A stand-in for clang: the warnings each run prints, by what the run sets. */
+  const fake = (answer: (config: Record<string, string>) => { warnings?: [string, number][]; stderr?: string; code?: number }) => {
+    const seen: Record<string, string>[] = [];
+    const run: Z3CheckInput['runner'] = {
+      runWithPathCheckers: async (_file, _extra, config, _fn, fo) => {
+        seen.push({ ...config, cc1: fo?.cc1Args.join(' ') ?? '' });
+        const a = answer(config);
+        const stderr = (a.warnings ?? []).map(([checker, line]) => `f.c:${line}:3: warning: boom [${checker}]\n`).join('') + (a.stderr ?? '');
+        return { args: ['clang'], cwd: '/w', stdout: '', stderr, code: a.code ?? 0 };
+      },
+    };
+    return { run, seen };
+  };
+  const node = { id: 'n', points: [{ kind: 'Statement', has_report: 1, tag: 'core.NullDereference', location: { file: 'f.c', line: 4, column: 3 } }], state: null, isSink: true, hasReport: true };
+  const warning = (line = 4) => ({ checker: 'core.NullDereference', severity: 'warning', message: 'boom', file: 'f.c', line, column: 3, path: [] });
+  const limits = { [Z3_TIMEOUT]: '300', [Z3_RLIMIT]: '400000', [Z3_EQCLASS]: '700' };
+  const ask = (run: Z3CheckInput['runner'], more: Partial<Z3CheckInput> = {}) =>
+    checkWithZ3({
+      runner: run, file: '/w/f.c', functionName: 'f', fileOptions: { analyzerConfig: {}, cc1Args: [], extraArgs: [] }, extraCheckers: [],
+      graph: { nodes: [node], edges: [] }, node: 'n', reports: [warning()], defaults: limits, ...more,
+    });
+
+  it('reads the verdict off clang runs without and with the crosscheck', async () => {
+    const on = (c: Record<string, string>) => c['crosscheck-with-z3'] === 'true';
+    const lifted = (c: Record<string, string>) => c[Z3_RLIMIT] === '0';
+    const mine: [string, number][] = [['core.NullDereference', 4]];
+
+    // The run on screen has no Z3: it is the "range solver only" run, and clang starts once.
+    const sat = fake(() => ({ warnings: mine }));
+    const s = await ask(sat.run);
+    assert.equal(s.verdict, 'sat');
+    assert.deepEqual(s.runs.map((r) => [r.name, r.warning, !!r.reused]), [['range', true, true], ['z3', true, false]]);
+    assert.equal(sat.seen.length, 1);
+    assert.equal(sat.seen[0].cc1, '-analyzer-opt-analyze-headers', 'as the exploded-graph run: a function of a header is analyzed');
+    assert.deepEqual(s.limits, { timeout: '300', rlimit: '400000', eqclass: '700' });
+    assert.equal(s.warning?.message, 'boom');
+
+    // No warning with Z3, with or without its limits: refuted.
+    const unsat = fake((c) => ({ warnings: on(c) ? [] : mine }));
+    const u = await ask(unsat.run);
+    assert.equal(u.verdict, 'unsat');
+    assert.deepEqual(u.runs.map((r) => [r.name, r.warning]), [['range', true], ['z3', false], ['lifted', false]]);
+    assert.deepEqual(unsat.seen.map((c) => [c['crosscheck-with-z3'], c[Z3_TIMEOUT]]), [['true', undefined], ['true', Z3_LIFTED[Z3_TIMEOUT]]]);
+
+    // Back without the limits: Z3 ran out of budget.
+    const budget = await ask(fake((c) => ({ warnings: on(c) && !lifted(c) ? [] : mine })).run);
+    assert.equal(budget.verdict, 'budget');
+    assert.deepEqual(budget.runs.map((r) => r.warning), [true, false, true]);
+
+    // A clang without the three limits (18 and older) has nothing to lift.
+    const old = fake((c) => ({ warnings: on(c) ? [] : mine }));
+    assert.equal((await ask(old.run, { defaults: {} })).verdict, 'unsat');
+    assert.equal(old.seen.length, 1);
+    assert.equal((await ask(old.run, { defaults: {} })).limits, undefined);
+    // And clang 20 comes with them lifted: the Z3 run is the answer.
+    const twenty = fake((c) => ({ warnings: on(c) ? [] : mine }));
+    assert.equal((await ask(twenty.run, { defaults: Z3_LIFTED })).verdict, 'unsat');
+    assert.equal(twenty.seen.length, 1);
+
+    // Another warning of the same checker elsewhere is not this report's.
+    const elsewhere = await ask(fake((c) => ({ warnings: on(c) ? [['core.NullDereference', 9]] : [...mine, ['core.NullDereference', 9]] })).run, { reports: [warning(), warning(9)] });
+    assert.equal(elsewhere.verdict, 'unsat');
+
+    // The run on screen had the crosscheck on: it is the Z3 run, and the other one is started.
+    const screen = fake((c) => ({ warnings: on(c) ? [] : mine }));
+    const d = await ask(screen.run, { reports: [], fileOptions: { analyzerConfig: { 'crosscheck-with-z3': 'true', [Z3_TIMEOUT]: '50' }, cc1Args: [], extraArgs: [] } });
+    assert.equal(d.verdict, 'unsat');
+    assert.deepEqual(d.runs.map((r) => [r.name, !!r.reused]), [['range', false], ['z3', true], ['lifted', false]]);
+    assert.equal(d.limits?.timeout, '50', 'the limits of the Z3 run are the file\'s own');
+
+    // No warning without Z3 either: something else dropped it first.
+    const before = await ask(fake(() => ({ warnings: [] })).run, { reports: [] });
+    assert.equal(before.verdict, 'dropped-before');
+    assert.deepEqual(before.runs.map((r) => r.warning), [false, false]);
+  });
+
+  it('says when clang has no Z3, and when a run fails', async () => {
+    const abort = 'fatal error: error in backend: LLVM was not compiled with Z3 support, rebuild with -DLLVM_ENABLE_Z3_SOLVER=ON\n';
+    const noZ3 = await ask(fake(() => ({ stderr: abort, code: 1 })).run);
+    assert.equal(noZ3.verdict, 'no-z3');
+    assert.deepEqual(noZ3.runs.map((r) => [r.name, r.warning, r.error]), [['range', true, undefined], ['z3', undefined, 'no-z3']]);
+    const bad = await ask(fake(() => ({ stderr: "error: unknown argument: '-fwhatever'\n", code: 1 })).run);
+    assert.equal(bad.verdict, 'failed');
+    assert.match(bad.runs[1].error ?? '', /unknown argument/);
+    // An error beside the warnings (CTU's importer) is not a failed run.
+    const noisy = await ask(fake(() => ({ warnings: [['core.NullDereference', 4]], stderr: 'error: error opening externalDefMap.txt\n', code: 1 })).run);
+    assert.equal(noisy.verdict, 'sat');
+  });
+
+  it('gets the verdict from this clang', async (t) => {
+    const tc = await checkToolchain(CLANG, EXTDEF);
+    assert.match(toolchainSummary(tc), new RegExp(`Z3: ${tc.z3 ? 'yes' : 'no'}`));
+    const check = async (fn: string) => {
+      const r = await runner.runExplodedGraph(src(), fn, false);
+      const dot = egraphOrSkip(t, r);
+      if (dot === undefined) {
+        return undefined;
+      }
+      const g = parseExplodedGraphDot(dot);
+      const help = parseAnalyzerConfigHelp(await runner.configHelp());
+      return checkWithZ3({
+        runner, file: src(), functionName: fn, fileOptions: { analyzerConfig: {}, cc1Args: [], extraArgs: [] }, extraCheckers: [],
+        graph: g, node: g.nodes.find((n) => n.hasReport)!.id, reports: groupReports(parseClangDiagnostics(r.stderr)),
+        resolve: (f) => path.resolve(r.cwd, f),
+        defaults: Object.fromEntries(help.filter((o) => o.name in limits).map((o) => [o.name, String(o.defaultValue ?? '').replace(/'/g, '')])),
+      });
+    };
+    const refuted = await check('z3_refuted');
+    if (!refuted) {
+      return;
+    }
+    if (!tc.z3) {
+      // A clang built without Z3 aborts once a report gets to the crosscheck.
+      assert.equal(refuted.verdict, 'no-z3', JSON.stringify(refuted.runs));
+      assert.equal(refuted.runs[0].warning, true);
+      return;
+    }
+    assert.equal(refuted.verdict, 'unsat', JSON.stringify(refuted.runs));
+    assert.equal((await check('z3_refined'))!.verdict, 'unsat');
+    const kept = (await check('z3_kept'))!;
+    assert.equal(kept.verdict, 'sat', JSON.stringify(kept.runs));
+    assert.deepEqual(kept.runs.map((r) => r.warning), [true, true]);
+  });
+
+  it('names Z3 among what drops a report when the crosscheck is on', () => {
+    const calls = { frames: [{ id: 0, nodes: 1, enters: [], exits: [], branches: false }], nodeFrame: {}, sites: [] } as unknown as EGraphCalls;
+    const g = { nodes: [node], edges: [] };
+    const off = droppedReports(g, calls, { reports: [] });
+    assert.equal(off[0].kind, 'unknown');
+    assert.doesNotMatch(off[0].text, /Z3/);
+    const on = droppedReports(g, calls, { reports: [], config: { 'crosscheck-with-z3': 'true' } });
+    assert.equal(on[0].kind, 'z3');
+    assert.match(on[0].text, /Z3 crosscheck or one of its report visitors/);
+    assert.deepEqual(on[0].fixes?.[0], [{ option: 'crosscheck-with-z3', value: 'false' }]);
+    assert.equal(on[0].fixes?.length, 3);
+    // The warnings of a report node, for telling the runs apart.
+    assert.deepEqual(reportWarnings(g, { reports: [warning(), warning(9)] }).n.map((r) => r.line), [4]);
+    assert.deepEqual(reportWarnings(g, { reports: [{ ...warning(9), checker: 'core.DivideZero' }] }).n, [], 'another checker on another line');
+  });
+});
+
 describe('debug checker coverage', () => {
   it('knows every debug checker of this clang and every one in the DebugChecks docs', async () => {
     const { DEBUG_CHECKERS } = await import('../src/debugCheckers');
@@ -2117,7 +2381,7 @@ describe('finding clang', () => {
   /** A toolchain report as checkToolchain would give it for a clang that can do `can`. */
   const report = (clang: string, can: Partial<ToolchainReport>): ToolchainReport => ({
     host: 'h', clangPath: clang, extdefMappingPath: 'x', clangVersion: 'clang version 18.1.3',
-    canAnalyze: true, egraph: true, headers: true, debugCheckers: 23, ctu: true, problems: [], ...can,
+    canAnalyze: true, egraph: true, headers: true, debugCheckers: 23, ctu: true, z3: false, problems: [], ...can,
   });
 
   it('lists the clangs on PATH, then the usual places, each binary once', () => {

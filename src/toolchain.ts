@@ -26,6 +26,8 @@ export interface ToolchainReport {
   debugCheckers: number;
   /** clang-extdef-mapping runs (CTU index). */
   ctu: boolean;
+  /** clang was built with Z3 (LLVM_ENABLE_Z3_SOLVER): crosscheck-with-z3 and -analyzer-constraints=z3 work. */
+  z3: boolean;
   problems: ToolchainProblem[];
   /** How this clang was chosen: "csaInspector.clangPath", "$CSA_CLANG", or where it was found ("PATH"). */
   from?: string;
@@ -94,6 +96,7 @@ export async function checkToolchain(clangPath: string, extdefMappingPath: strin
     headers: false,
     debugCheckers: 0,
     ctu: false,
+    z3: false,
     problems: [],
   };
   const problem = (level: ToolchainProblem['level'], text: string) => report.problems.push({ level, text });
@@ -110,14 +113,17 @@ export async function checkToolchain(clangPath: string, extdefMappingPath: strin
     fs.writeFileSync(path.join(dir, 'probe.c'), 'int probe(int x) { return x + 1; }\n');
     fs.writeFileSync(path.join(dir, 'headers.c'), '#include <stddef.h>\n#include <stdlib.h>\nsize_t n(void) { return 0; }\n');
     const dot = path.join(dir, 'probe.dot');
-    const [analyze, headers, help, extdef] = await Promise.all([
+    const [analyze, headers, help, extdef, z3] = await Promise.all([
       run(clangPath, ['--analyze', '-Xclang', '-analyzer-checker=core', '-Xclang', `-analyzer-dump-egraph=${dot}`, '-o', path.join(dir, 'probe.plist'), 'probe.c'], dir),
       run(clangPath, ['-fsyntax-only', 'headers.c'], dir),
       run(clangPath, ['-cc1', '-analyzer-checker-help-developer'], dir),
       run(extdefMappingPath, ['--version'], dir),
+      // A clang without Z3 refuses the Z3 constraint manager up front (and aborts in the crosscheck only once a report gets there).
+      run(clangPath, ['--analyze', '-Xclang', '-analyzer-checker=core', '-Xclang', '-analyzer-constraints=z3', '-o', path.join(dir, 'probe-z3.plist'), 'probe.c'], dir),
     ]);
 
     report.canAnalyze = analyze.code === 0;
+    report.z3 = report.canAnalyze && z3.code === 0;
     if (!report.canAnalyze) {
       problem('error', `clang can't analyze a one-line C file: ${firstLine(analyze.out) || 'exit ' + analyze.code}`);
     } else {
@@ -182,7 +188,7 @@ export function toolchainSummary(r: ToolchainReport): string {
     const yes = (b: boolean) => (b ? 'yes' : 'no');
     lines.push(
       `  analyzes: ${yes(r.canAnalyze)} | exploded graph: ${yes(r.egraph)} | headers: ${yes(r.headers)} | debug checkers: ${r.debugCheckers} | ` +
-        `CTU (clang-extdef-mapping): ${r.ctu ? r.extdefVersion ?? 'yes' : 'no'}`,
+        `CTU (clang-extdef-mapping): ${r.ctu ? r.extdefVersion ?? 'yes' : 'no'} | Z3: ${yes(r.z3)}`,
     );
   }
   for (const p of r.problems) {

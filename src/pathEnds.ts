@@ -295,7 +295,8 @@ export function blockCoverage(
 // Reports found but not emitted
 // ---------------------------------------------------------------------------
 
-export type DroppedKind = 'std' | 'std-known' | 'system-call' | 'unknown';
+/** 'z3': the crosscheck was on, so Z3 may have refuted it; which of the two is not known from one run. */
+export type DroppedKind = 'std' | 'std-known' | 'system-call' | 'z3' | 'unknown';
 
 export interface DroppedReport {
   /** The node with the report. */
@@ -456,13 +457,19 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
       { option: 'suppress-null-return-paths', value: 'false' },
       { option: 'suppress-inlined-defensive-checks', value: 'false' },
     ]).map((f) => [f]);
+    // With the crosscheck on, Z3 is one more: it runs after the visitors, on the reports they kept.
+    const z3 = config['crosscheck-with-z3'] === 'true';
     out.push({
       ...base,
-      kind: 'unknown',
+      kind: z3 ? 'z3' : 'unknown',
       text:
-        "No warning for this report: one of clang's report visitors dropped it" +
-        (visitors.length ? '. Two of them can be turned off: a null an inlined function returned, a null an inlined function checked for.' : '.'),
-      fixes: visitors.length ? visitors : undefined,
+        (z3
+          ? "No warning for this report: clang's Z3 crosscheck or one of its report visitors dropped it. \"Z3 crosscheck\" on this node says which"
+          : "No warning for this report: one of clang's report visitors dropped it") +
+        (visitors.length ? `. Two of ${z3 ? 'the visitors' : 'them'} can be turned off: a null an inlined function returned, a null an inlined function checked for.` : '.'),
+      fixes: [...(z3 ? [[{ option: 'crosscheck-with-z3', value: 'false' }]] : []), ...visitors].length
+        ? [...(z3 ? [[{ option: 'crosscheck-with-z3', value: 'false' }]] : []), ...visitors]
+        : undefined,
     });
   }
   return out;
@@ -477,6 +484,18 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
  * name comes second. A node nothing names is under "(unnamed)".
  */
 export function reportOwners(g: EGraph, ctx: Pick<ReportContext, 'reports' | 'resolve'>): Record<string, string[]> {
+  return Object.fromEntries(Object.entries(matchReports(g, ctx)).map(([id, m]) => [id, m.names]));
+}
+
+/**
+ * The warnings clang printed for each report node: those of its first owner in
+ * reportOwners(). None when the report was dropped.
+ */
+export function reportWarnings(g: EGraph, ctx: Pick<ReportContext, 'reports' | 'resolve'>): Record<string, BugReport[]> {
+  return Object.fromEntries(Object.entries(matchReports(g, ctx)).map(([id, m]) => [id, m.warnings]));
+}
+
+function matchReports(g: EGraph, ctx: Pick<ReportContext, 'reports' | 'resolve'>): Record<string, { names: string[]; warnings: BugReport[] }> {
   const resolve = ctx.resolve ?? ((f: string) => f);
   const at = (file: string, line: number) => `${resolve(file)}:${line}`;
   const emitted = new Map<string, BugReport[]>();
@@ -503,14 +522,18 @@ export function reportOwners(g: EGraph, ctx: Pick<ReportContext, 'reports' | 're
   // A checker that tags its own error nodes is matched by that tag, so its warning is not another node's.
   const taggers = new Set(found.map((f) => f.tag));
   const free = ctx.reports.filter((r) => !claimed.has(r));
-  const out: Record<string, string[]> = {};
+  const out: Record<string, { names: string[]; warnings: BugReport[] }> = {};
   for (const f of found) {
     // On the node's line; else, as a leak is reported where the path ends, a warning no node's line accounts for.
     const pool = f.same ?? (endOfPath(f.p) ? free : free.filter((r) => r.checker === f.tag));
     const names = [...new Set(pool.map((r) => r.checker).filter((c): c is string => !!c))];
     const mine = f.tag !== undefined && names.includes(f.tag) ? [f.tag] : names.filter((name) => !taggers.has(name));
     const all = [...new Set([...mine, ...(f.tag === undefined ? [] : [f.tag])])];
-    out[f.id] = all.length ? all : ['(unnamed)'];
+    out[f.id] = {
+      names: all.length ? all : ['(unnamed)'],
+      // A warning that names no checker is still the node's when nothing else is on its line.
+      warnings: mine.length ? pool.filter((r) => r.checker !== undefined && mine.includes(r.checker)) : pool.filter((r) => r.checker === undefined),
+    };
   }
   return out;
 }

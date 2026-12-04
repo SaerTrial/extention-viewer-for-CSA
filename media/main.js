@@ -31,6 +31,9 @@
     egList: 'nodes', // the list under the graph: 'nodes' or 'calls'
     egCallFilter: 'all', // calls list: all, inlined, opaque (not inlined), ctu
     egPathFor: null, // node whose path from the root stays highlighted
+    egWalk: null, // the Z3 crosscheck being walked: { report, at } (node ids)
+    z3: { results: {}, running: {} }, // "Check with Z3" per report node
+    z3Refresh: null, // set by the exploded graph tab: redraws the walk when a result arrives
     egFocusPending: false,
     egCycle: {},
     report: { idx: 0, step: -1 }, // selected report and path step
@@ -1191,11 +1194,21 @@
         }
       });
     };
+    // The replay of clang's Z3 crosscheck (src/z3walk.ts): the predecessor a bug path takes, and what the visitor keeps per report.
+    const cc = eg.crosscheck || { pred: {}, walks: {} };
+    const walkOf = () => (S.egWalk && cc.walks[S.egWalk.report] ? S.egWalk : null);
     const markPath = (id) => {
       if (!view) return;
-      view.nodes().forEach((g) => g.classList.remove('onpath'));
-      for (const x of pathToRoot(id)) { const g = view.node('eg-' + x); if (g) g.classList.add('onpath'); }
+      const w = walkOf();
+      const keeps = new Set(w && w.report === id ? cc.walks[id].kept.map((k) => k.at) : []);
+      view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep'));
+      for (const x of pathToRoot(id)) {
+        const g = view.node('eg-' + x);
+        if (g) g.classList.add('onpath');
+        if (g && keeps.has(x)) g.classList.add('z3-keep');
+      }
     };
+    // The path a report takes: the shortest, as clang's BugPathGetter picks it.
     const pathToRoot = (id) => {
       const out = [];
       const seen = new Set();
@@ -1203,7 +1216,7 @@
       while (cur && !seen.has(cur)) {
         seen.add(cur);
         out.push(cur);
-        cur = (preds.get(cur) || [])[0];
+        cur = cc.pred[cur] || (preds.get(cur) || [])[0];
       }
       return out;
     };
@@ -1293,7 +1306,9 @@
       const nav = (ids, title) => [el('h4', {}, title), el('div', { class: 'mono' }, ids.length ? ids.map((x) => [link(label(byId.get(x) || { points: [] }), () => select(x, true)), el('br')]) : '—')];
       add(side, 
         el('h3', {}, label(n), n.hasReport ? [' ', el('span', { class: 'badge' }, ['report', (reportBy[id] || [])[0]].filter(Boolean).join(': '))] : null, n.isSink ? [' ', el('span', { class: 'badge' }, 'sink')] : null),
-        el('div', { class: 'actions' }, btn('Path from root', () => { S.egPathFor = id; markPath(id); })),
+        el('div', { class: 'actions' },
+          btn('Path from root', () => { S.egPathFor = id; markPath(id); }),
+          cc.walks[id] ? btn('Z3 crosscheck', () => startWalk(id), '', 'Replay clang\'s Z3 crosscheck of this report: back to the root keeping ranges, then one query') : null),
         notesSection('egraph', id),
         endSection(n),
         notInlinedSection(n),
@@ -1319,9 +1334,155 @@
       );
       table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.id === id));
     };
+    // The Z3 crosscheck of a report, replayed: the side panel while S.egWalk is set.
+    const num = (id) => egLabel(byId.get(id) || { points: [] }).split('  ')[0];
+    // The source text of a program point: a statement, or the condition a branch edge leaves by (with the side taken).
+    const pointCode = (p) => {
+      const text = p.pretty || (p.kind === 'Edge' && p.terminator) || '';
+      return text ? [el('b', {}, String(text).replace(/\s+/g, ' ').slice(0, 60)), p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}` : ''] : null;
+    };
+    const pointText = (p) => [
+      p.kind === 'Statement' ? p.stmt_point_kind || 'Stmt' : p.kind,
+      p.kind === 'Edge' ? ` B${p.src_id} → B${p.dst_id}` : '', p.kind === 'BlockEntrance' ? ` B${p.block_id}` : '',
+      pointCode(p) ? [' ', pointCode(p)] : null];
+    const startWalk = (id) => {
+      S.egWalk = { report: id, at: id };
+      S.egPathFor = id;
+      markPath(id);
+      showWalk();
+    };
+    const leaveWalk = () => {
+      S.egWalk = null;
+      if (view) view.nodes().forEach((g) => g.classList.remove('z3-keep'));
+    };
+    const showWalk = () => {
+      const w = walkOf();
+      const data = cc.walks[w.report];
+      const path = pathToRoot(w.report);
+      const at = path.includes(w.at) ? w.at : w.report;
+      const pos = path.indexOf(at);
+      const root = path[path.length - 1];
+      const keptBy = new Map(data.kept.map((k) => [k.symbol, k]));
+      const keptAt = new Set(data.kept.map((k) => k.at));
+      const olderAt = new Set(data.kept.filter((k) => k.older).map((k) => k.older.at));
+      // Where the walk has something to say: the report node, each node a range is kept at, where an older range is first skipped, the root.
+      const stops = [...new Set([w.report, ...path.filter((x) => keptAt.has(x) || olderAt.has(x)), root])];
+      const go = (id) => {
+        S.egWalk = { report: w.report, at: id };
+        showWalk();
+        if (view) view.focus(view.node('eg-' + id));
+      };
+      const before = stops.filter((x) => path.indexOf(x) < pos).pop();
+      const after = stops.find((x) => path.indexOf(x) > pos);
+      const n = byId.get(at);
+      const here = (n && n.state && Array.isArray(n.state.constraints) ? n.state.constraints : []).filter((r) => r && typeof r.symbol === 'string');
+      const sym = (r) => el('div', { class: 'sym mono' }, r.symbol, r.equal ? el('span', { class: 'how' }, ' = ' + r.equal.join(' = ')) : null);
+      const rangeRow = (r) => {
+        const k = keptBy.get(r.symbol);
+        const mine = k && k.at === at;
+        return el('div', { class: 'z3-range' }, sym(mine ? k : r),
+          el('div', {}, el('span', { class: 'mono' }, r.range), ' ',
+            mine ? [el('span', { class: 'badge z3-kept' }, 'kept'), k.since !== at ? [' ', el('span', { class: 'how' }, 'since ', link(num(k.since), () => go(k.since)))] : null]
+              : k ? el('span', { class: 'how' }, k.range === r.range ? 'already kept at ' : 'skipped: ', link(num(k.at), () => go(k.at)), k.range === r.range ? '' : [' has ', el('span', { class: 'mono' }, k.range)])
+                : null));
+      };
+      const count = (k, word) => (k ? `${word} ${k} range${k === 1 ? '' : 's'}` : null);
+      const stopText = (x) => {
+        const kept = data.kept.filter((k) => k.at === x).length;
+        const skipped = data.kept.filter((k) => k.older && k.older.at === x).length;
+        return [x === w.report ? 'report node' : x === root ? 'root' : null, count(kept, 'keeps'), count(skipped, 'skips'),
+          !kept && !skipped && x !== root ? 'nothing to keep' : null, x === root ? 'one query' : null].filter(Boolean).join(' · ');
+      };
+      // A node's first program point is where its state was made (the others changed nothing); of the report node, the report's.
+      const pointOf = (x) => {
+        const node = byId.get(x);
+        return node ? (x === w.report && [...node.points].reverse().find((q) => q.has_report)) || node.points[0] : null;
+      };
+      const p = pointOf(at);
+      const code = (x) => {
+        const q = x === root ? null : pointOf(x);
+        return q && pointCode(q) ? el('div', { class: 'z3-code' }, pointCode(q)) : null;
+      };
+      const tried = data.tried || [];
+      S.selected.egraph = at;
+      side.innerHTML = '';
+      add(side,
+        el('h3', {}, 'Z3 crosscheck of ', num(w.report), ' ', el('span', { class: 'badge' }, (reportBy[w.report] || [])[0] || 'report')),
+        el('div', { class: 'actions' },
+          btn('◀ Prev step', () => before && go(before), '', 'Toward the report node'),
+          btn('Next step ▶', () => after && go(after), 'primary', 'Toward the root'),
+          btn('Close', () => { leaveWalk(); select(w.report, true); }, '', 'Back to the report node')),
+        legend([
+          'Walk',
+          [lgBox('onpath', 'Red border'), `the bug path, ${data.visited} nodes back to the root`],
+          [lgBox('z3-keep', 'Teal border'), 'a range is kept there'],
+          [el('span', { class: 'lg-key' }, el('b', {}, 'Kept')), 'the first range seen for a symbol, walking back'],
+        ]),
+        tried.length > 1 ? el('p', { class: 'note' }, `Report node ${tried.indexOf(w.report) + 1} of ${tried.length} for this bug. clang tries the shortest path first and stops at the first one Z3 accepts.`) : null,
+        el('ol', { class: 'steps mono' }, stops.map((x) => el('li', { class: x === at ? 'cur' : '', onclick: () => go(x) }, num(x), '  ', stopText(x), code(x)))),
+        el('h4', {}, 'At ', el('span', { class: 'link', title: 'Open this node: its program points and program state', onclick: () => { leaveWalk(); select(at, true); } }, num(at))),
+        p ? el('div', { class: 'mono z3-point' }, pointText(p)) : null,
+        here.length ? here.map(rangeRow) : el('p', { class: 'note' }, at === root && pos > 0 ? 'No ranges at the root.' : 'No ranges in this state.'),
+        el('h4', {}, `Query (${data.kept.length} range${data.kept.length === 1 ? '' : 's'}${data.kept.length > 1 ? ', all must hold' : ''})`),
+        data.kept.length
+          ? data.kept.map((k) => el('div', { class: 'z3-range' }, sym(k), el('div', {}, el('span', { class: 'mono' }, k.range), ' ', el('span', { class: 'how' }, 'from ', link(num(k.at), () => go(k.at))))))
+          : el('p', { class: 'note' }, 'No ranges on the path: the query is empty, and satisfiable.'),
+        el('h4', {}, 'Verdict'),
+        verdictView(w.report, tried.length),
+      );
+      if (view) highlight(view, 'eg-' + at, false);
+      table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.id === at));
+    };
+    // What clang's Z3 says about the report: asked of clang, by running the function without and with the crosscheck.
+    const verdictView = (id, candidates) => {
+      const res = S.z3.results[id];
+      const noZ3 = m.toolchain && m.toolchain.z3 === false;
+      const ask = btn(res ? 'Check again' : 'Check with Z3', () => { S.z3.running[id] = true; showWalk(); post({ type: 'z3check', node: id }); }, res ? '' : 'primary',
+        'Analyze this function again without and with crosscheck-with-z3, and compare the warnings');
+      if (S.z3.running[id]) return el('div', {}, el('span', { class: 'badge running' }, 'clang is running'));
+      if (!res) {
+        return noZ3
+          ? el('p', { class: 'note' }, 'This clang was built without Z3, so it has no verdict. The walk is what a clang with Z3 would send.')
+          : el('div', { class: 'actions' }, ask);
+      }
+      const on = m.options && m.options.effective && m.options.effective.analyzerConfig && m.options.effective.analyzerConfig['crosscheck-with-z3'] === 'true';
+      const lim = res.limits;
+      const VERDICT = {
+        sat: ['Satisfiable', 'Z3 keeps the report.'],
+        unsat: ['Not satisfiable', 'The ranges cannot hold together: the path is infeasible, and clang drops the report.'],
+        budget: ['Out of budget', 'Z3 had no answer within the limits, so clang drops the report without a proof.'],
+        'dropped-before': ['Not reached', 'There is no warning without Z3 either: a report visitor dropped it before the crosscheck.'],
+        'no-z3': ['No Z3', 'This clang was built without Z3 (LLVM_ENABLE_Z3_SOLVER).'],
+        failed: ['clang failed', ((res.runs || []).find((r) => r.error) || {}).error || ''],
+      }[res.verdict] || [res.verdict, ''];
+      const RUN = { range: 'range solver only', z3: 'Z3 crosscheck', lifted: 'Z3, limits lifted' };
+      const runTitle = (r) => r.name === 'z3' && lim ? `${lim.timeout} ms per query, rlimit ${lim.rlimit}, ${lim.eqclass} ms per bug (0: no limit)`
+        : r.name === 'lifted' ? '15 s per query, no rlimit, no limit per bug' : 'crosscheck-with-z3=false';
+      return [
+        el('div', { class: 'z3-verdict ' + res.verdict }, VERDICT[0]),
+        el('div', { class: res.verdict === 'sat' ? 'note' : 'eg-why' }, VERDICT[1]),
+        res.verdict === 'sat' && candidates > 1 ? el('p', { class: 'note' }, `${candidates} report nodes share this warning: Z3 accepted at least one of them.`) : null,
+        el('table', { class: 'z3-runs mono' }, (res.runs || []).map((r) => el('tr', { title: runTitle(r) },
+          el('td', {}, RUN[r.name] || r.name),
+          el('td', { class: r.warning ? '' : 'how' }, r.error ? (r.error === 'no-z3' ? 'no Z3 in this clang' : 'failed') : r.warning ? 'warning' : 'no warning'),
+          el('td', { class: 'how' }, r.reused ? 'this run' : '')))),
+        el('div', { class: 'actions' }, ask,
+          res.verdict === 'unsat' && !on ? fixButtons([[{ option: 'crosscheck-with-z3', value: 'true' }]], 'egraph') : null,
+          res.verdict === 'budget' && on ? fixButtons([[{ option: 'crosscheck-with-z3-timeout-threshold', value: '15000' }, { option: 'crosscheck-with-z3-rlimit-threshold', value: '0' }, { option: 'crosscheck-with-z3-eqclass-timeout-threshold', value: '0' }]], 'egraph') : null),
+      ];
+    };
+    // The walk when one is on, else the node.
+    const showCurrent = () => (walkOf() ? showWalk() : showNode(S.selected.egraph));
     // focus: center the node in the graph; toSource: also show its statement in the editor.
     function select(id, focus, toSource) {
-      showNode(id);
+      const w = walkOf();
+      if (w && id && pathToRoot(w.report).includes(id)) {
+        S.egWalk = { report: w.report, at: id };
+        showWalk();
+      } else {
+        if (w) leaveWalk();
+        showNode(id);
+      }
       if (focus && view) view.focus(view.node('eg-' + id));
       const n = byId.get(id);
       const loc = n && [...n.points].reverse().find((p) => p.location);
@@ -1478,17 +1639,18 @@
         onDblClick: (id) => select(id.replace(/^eg-/, ''), true, true),
         // The selection goes, and with it the path drawn to it.
         onBlank: () => {
-          if (!S.selected.egraph && !S.egPathFor) return;
+          if (!S.selected.egraph && !S.egPathFor && !S.egWalk) return;
           S.egPathFor = null;
-          view.nodes().forEach((g) => g.classList.remove('onpath'));
+          S.egWalk = null;
+          view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep'));
           showNode(null);
         },
         onReady: () => {
           applyFocus();
           boldCode();
           markNotes(view, 'egraph');
-          if (S.selected.egraph) showNode(S.selected.egraph);
           if (S.egPathFor) markPath(S.egPathFor);
+          if (walkOf() || S.selected.egraph) showCurrent();
           const target = S.egFocusPending && (S.selected.egraph || S.egPathFor);
           if (target) view.focus(view.node('eg-' + target));
           S.egFocusPending = false;
@@ -1496,8 +1658,9 @@
       });
       graphArea = view.wrap;
     }
-    S.notesRefresh = () => { markNotes(view, 'egraph'); fillTable(); showNode(S.selected.egraph); };
-    showNode(S.selected.egraph);
+    S.notesRefresh = () => { markNotes(view, 'egraph'); fillTable(); showCurrent(); };
+    S.z3Refresh = () => { if (walkOf()) showWalk(); };
+    showCurrent();
     if (eg.unloadedBytes) {
       return el('div', { class: 'col' }, toolbar, graphArea);
     }
@@ -2368,7 +2531,8 @@
           mark(tc.egraph, 'Dumps the exploded graph (Exploded graph tab, checker timelines)'),
           mark(tc.headers, 'Finds builtin and C library headers with no extra flags'),
           mark(tc.debugCheckers > 0, `Debug checkers: ${tc.debugCheckers}`),
-          mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`)) : null,
+          mark(tc.ctu, `clang-extdef-mapping for CTU: ${tc.ctu ? tc.extdefVersion || 'yes' : 'not found (' + tc.extdefMappingPath + ')'}`),
+          mark(tc.z3, `Z3 solver: ${tc.z3 ? 'built in' : 'not built in (crosscheck-with-z3 and "Check with Z3" need it)'}`)) : null,
         tc.problems.length ? el('ul', {}, tc.problems.map((p) => el('li', { class: p.level === 'error' ? 'err' : 'warn' }, p.text))) : null,
       ], { open: tc.problems.length > 0, cls: 'toolchain' });
   }
@@ -2593,6 +2757,9 @@
         syncDraft(msg.model.options);
       }
       if (!prev || prev.file !== msg.model.file) S.configDump = null;
+      // Another run has other nodes: a walk and its verdicts belong to the graph they were made on.
+      S.egWalk = null;
+      S.z3 = { results: {}, running: {} };
       S.checkerDraft = null;
       S.model = msg.model;
       // A completing model leaves the tab alone: the user may have moved on to another one.
@@ -2669,6 +2836,13 @@
       S.debugSel = msg.result.checker;
       S.traceFilter = '';
       if (S.tab === 'debug') render();
+    } else if (msg.type === 'z3Running') {
+      S.z3.running[msg.node] = true;
+      if (S.tab === 'egraph' && S.z3Refresh) S.z3Refresh();
+    } else if (msg.type === 'z3Result') {
+      delete S.z3.running[msg.result.node];
+      S.z3.results[msg.result.node] = msg.result;
+      if (S.tab === 'egraph' && S.z3Refresh) S.z3Refresh();
     } else if (msg.type === 'compareProgress') {
       Object.assign(S.cmp, { running: msg.done < msg.total, done: msg.done, total: msg.total });
       if (S.tab === 'options') render();
