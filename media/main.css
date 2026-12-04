@@ -59,7 +59,6 @@ main { flex: 1; min-height: 0; display: flex; }
 .graph-wrap g.edge.hl path { stroke: var(--hl); stroke-width: 2.5px; }
 .graph-wrap g.edge.hl polygon { stroke: var(--hl); fill: var(--hl); }
 .graph-wrap g.node.onpath polygon { stroke: #d33 !important; stroke-width: 2.5px; }
-.graph-wrap g.node.z3-keep polygon { stroke: #00897b !important; stroke-width: 4px; }
 .side {
   width: 340px; max-width: 45%; flex: none;
   overflow: auto; padding: 8px 10px;
@@ -377,10 +376,16 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .dep-list > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane > input[type=text] + .dep-list { margin-top: 6px; }
 /* Z3 crosscheck walk (exploded graph, side panel) */
+/* A node the walk keeps a range at. After the focus checker's borders, and as specific: a report node can keep a range too. */
+.graph-wrap g.node.onpath.z3-keep polygon { stroke: #00897b !important; stroke-width: 4px; }
+/* The part of the bug path the walk has not come to yet. */
+.graph-wrap g.node.onpath.z3-ahead polygon { stroke-dasharray: 7 4; }
 .lg-box.onpath { background: #f4f6fa; border: 2px solid #d33; }
 .lg-box.z3-keep { background: #f4f6fa; border: 2px solid #00897b; }
+.lg-box.z3-ahead { background: #f4f6fa; border: 2px dashed #d33; }
 .z3-range { margin: 4px 0 7px; }
 .z3-range .sym { word-break: break-word; }
+.z3-range.later { opacity: 0.5; }
 .how { color: var(--muted); }
 .badge.z3-kept { background: #00897b66; color: inherit; }
 .z3-point { margin: 2px 0 6px; }

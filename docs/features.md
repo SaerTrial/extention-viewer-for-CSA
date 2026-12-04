@@ -273,8 +273,9 @@ program points and the full program state (store, environment, constraints,
 dynamic types, checker data) as a collapsible tree. A row in the node list
 selects its node and centers it; double-clicking a node in the graph also jumps
 to the source location, and so does each program point's location in the side
-panel. *Path from root* highlights how the analyzer got there. *only paths to
-reports* re-runs with `-trim-egraph`. The statement's own text is bold, in the
+panel. *Path from root* highlights how the analyzer got there: the shortest
+path, the one a bug report takes. *only paths to reports* re-runs with
+`-trim-egraph`. The statement's own text is bold, in the
 node labels, the node list and the side panel: `PostStmt CXXNewExpr:` **`new Derived`**.
 
 A node's fill says what it is, also when the graph is zoomed out. The side
@@ -402,6 +403,9 @@ emitted*:
   an inlined function checked for). Suppressions stack: `*p` on an empty
   `std::unique_ptr` with libstdc++ needs `suppress-c++-stdlib=false`, and on the
   re-run the node asks for `suppress-null-return-paths=false`.
+* With `crosscheck-with-z3=true` it can also be Z3 that dropped it. The node
+  then offers *Set crosscheck-with-z3=false* first, and its
+  [*Z3 crosscheck*](#z3-crosscheck) says whether it was Z3.
 
 A system header is a file under an `-isystem` directory of the compile
 command, or outside both the workspace and the compile directory. A warning on
@@ -410,6 +414,77 @@ ends): then nothing is flagged.
 
 [What the analyzer misses on C++](cxx-gaps.md) has these and the calls that
 are not inlined in one list, with an example each.
+
+#### Z3 crosscheck
+
+With `crosscheck-with-z3=true` clang explores as always, with the range solver.
+Z3 only sees a path when a report is built: after the other report visitors,
+one more walks from the report node back to the root, keeps the ranges it
+meets, and asks Z3 once whether they can all hold. If they cannot, the path is
+infeasible and the report is dropped.
+
+*Z3 crosscheck* on a report node replays that walk from the dump, with the
+option on or off:
+
+![Z3 crosscheck of the division in z3_refined: the walk keeps two ranges at one node, and Z3 says they cannot both hold](images/z3-crosscheck.png)
+
+* The bug path has a red border: the shortest path to the report, as clang
+  picks it. The part the walk has not come to yet is dashed, and a node where a
+  range is kept has a teal border.
+* *Next step* and *Prev step* go through the stops: the report node, each node
+  where a range is kept, each node where an older range of a kept symbol is
+  skipped, and the root. A click on any other node of the path shows its ranges
+  too, each *kept* (with the node since which the symbol has had it),
+  *already kept* or *skipped*.
+* The first range the walk meets for a symbol is kept, so the one nearest to the
+  report wins. In `z3_refined`, `x` is `[11, 2147483647]` after `x > 10` and
+  `[11, 19]` after `x < 20`: the query gets `[11, 19]`.
+* A symbol that is dead at the report node has no range there. In `z3_refuted`
+  the report node has none at all, and the walk finds both further back.
+* *Query so far* fills up as the walk goes back. At the root it is what Z3
+  gets: one range per symbol, and all must hold.
+
+*Check with Z3* asks clang for the verdict. It analyzes the function again
+without and with the crosscheck (the run on screen is one of the two) and
+compares the report's warning:
+
+| Verdict | The runs | Meaning |
+| --- | --- | --- |
+| *Satisfiable* | a warning with Z3 | Z3 keeps the report |
+| *Not satisfiable* | a warning without Z3, none with it, whatever its limits | the ranges cannot hold together: the path is infeasible |
+| *Out of budget* | no warning with Z3, a warning with its limits lifted | Z3 had no answer in time, and clang drops the report without a proof |
+| *Not reached* | no warning without Z3 either | another report visitor dropped it first |
+| *No Z3* | clang stops with *LLVM was not compiled with Z3 support* | this clang was built without Z3 |
+
+*Not satisfiable* with the option off offers *Set crosscheck-with-z3=true*, to
+see clang drop the report. *Out of budget* with it on offers *Lift the limits*.
+
+Clang 19 gives a query 300 ms and an rlimit of 400'000
+(`crosscheck-with-z3-timeout-threshold`, `crosscheck-with-z3-rlimit-threshold`),
+and one bug 700 ms (`crosscheck-with-z3-eqclass-timeout-threshold`). A query
+that runs into them drops every report of the bug. *Limits lifted* is the
+default of clang 20 and newer: 15 s per query and nothing else. Clang 18 and
+older have no such options, and keep a report Z3 has no answer for.
+
+The replay can differ from clang in two places:
+
+* between paths of the same length. Where two paths to a report node are
+  equally long, clang takes one by an order of successors the dump does not
+  keep.
+* in an equivalence class. clang sends one range for the whole class; the dump
+  prints it on every member, and the query lists all of them (`a = b`).
+
+Homebrew's llvm is built with Z3; the Linux release of LLVM 19.1.7 from
+llvm.org and Ubuntu's clang 18 are not. The Options tab's *Toolchain* says
+which it is (*Z3 solver*), and without Z3 the walk is still shown, without a
+verdict.
+
+`examples/demo/src/z3.c` has two functions Z3 refutes and one it keeps. With
+`crosscheck-with-z3=true` and `crosscheck-with-z3-rlimit-threshold=1` Z3 gives
+up at once, and the one it keeps, a real division by zero, is *Out of budget*
+(clang 19.1.7).
+
+#### Large graphs
 
 Above `csaInspector.maxExplodedGraphNodes` nodes only the searchable list is
 shown. With clang's default budget (`max-nodes=225000`) one function can write
@@ -736,6 +811,12 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
   Exploded graph and Checkers tabs then say so, and the other views work.
 * CTU needs the `clang-extdef-mapping` of the same version. Ubuntu ships it in
   `clang-tools-<version>`; the LLVM release archives have it in `bin/`.
+* `crosscheck-with-z3=true` and the verdict of the
+  [Z3 crosscheck](#z3-crosscheck) need a clang built with Z3
+  (`LLVM_ENABLE_Z3_SOLVER`). The Toolchain section says *Z3 solver: built in* or
+  *not built in*. Without Z3, clang stops at the first report it would check
+  (*LLVM was not compiled with Z3 support*), and the panel says so above the
+  tabs.
 
 ## Settings
 

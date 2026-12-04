@@ -50,10 +50,12 @@ binary.
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
 | `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
 | `src/pathEnds.ts` | Where the analysis stopped short: why a path ends at a sink, which CFG blocks no path entered and what kept it out, and report nodes clang printed no warning for |
+| `src/z3walk.ts` | The replay of clang's Z3 crosscheck on the exploded graph: the bug path of a report node, and the ranges the visitor keeps on its way back to the root |
+| `src/z3verdict.ts` | The verdict of the crosscheck for one report, from clang: the function analyzed without and with `crosscheck-with-z3`, and the warnings compared |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
-| `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools) |
+| `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools, Z3) |
 | `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH, in the usual install places and in LLVM folders unpacked by hand (home directory, `/opt`, `/usr/local`), each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
@@ -351,6 +353,43 @@ with a CSS class and not in the dot, so another focus needs no new layout. The
 bold source text in a node label is made the same way, from the label's `text`
 elements after the layout.
 
+### The Z3 crosscheck
+
+With `crosscheck-with-z3=true` clang explores as before. Z3 comes in when a
+report is built (`findValidReport` in `BugReporter.cpp`): after the other
+visitors, `Z3CrosscheckVisitor` (`FalsePositiveRefutationBRVisitor` up to
+clang 18) walks the bug path from the report node to the root, copies the range
+of every symbol it does not have yet, and makes one query. The dump has every
+node's state, so `src/z3walk.ts` replays the walk:
+
+* `bugPathOrder()` numbers the nodes the way `BugPathGetter` does, by a
+  breadth-first search from the root that counts every node it takes off the
+  queue, and gives each node the predecessor with the lowest number. A box of
+  the dump stands for a node and the nodes after it that changed nothing, so it
+  counts as many nodes as it has program points: paths are compared by nodes.
+* `crosscheckWalk()` follows those predecessors from a report node and keeps,
+  per symbol, the first range it meets: where (`at`), since which node the
+  symbol has had it (`since`), the range it had before (`older`, which the walk
+  meets later and skips), and the other members of its equivalence class
+  (`equal`). The root node itself is never visited.
+* `crosscheckModel()` does this for every report node, and lists the report
+  nodes of one bug (same checker, same place) in the order clang tries them.
+  The model carries the result as `egraph.crosscheck`, and *Path from root*
+  follows the same predecessors.
+
+Whether the query is satisfiable is clang's answer, not the extension's.
+`checkWithZ3()` in `src/z3verdict.ts` analyzes the function without and with
+the crosscheck (`runWithPathCheckers()`, no dump; the run on screen is one of
+the two) and looks for the node's warning in each, found with
+`reportWarnings()` as for the focus checker. A warning in both is *sat*. No
+warning with Z3 is *unsat*, unless a third run with the limits of clang 20
+(15 s per query, no rlimit, no limit per bug) has it: then the report was
+dropped for its budget. No warning without Z3 means another visitor dropped the
+report first. A run that printed clang's *not compiled with Z3 support* is no
+answer, and neither is one that failed: an aborted run has no warnings either.
+`checkToolchain()` finds out ahead whether clang has Z3, with
+`-analyzer-constraints=z3` on an empty file.
+
 ### Large exploded graphs
 
 With clang's default `max-nodes` one function can dump more than a gigabyte of
@@ -389,6 +428,7 @@ Host → webview:
 | `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
 | `configDump` | `debug.ConfigDumper` output |
 | `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
+| `z3Running`, `z3Result` | *Check with Z3* on a report node: clang is running, then the `Z3Check` (verdict, and the warning in each run) |
 | `notes` | every note, placed on the views on screen, after a change |
 | `focus` | select a node on a tab (opening a note) |
 
@@ -398,7 +438,7 @@ tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
-`compareOption` (option and values to compare), `setFileOption` (save one value
+`compareOption` (option and values to compare), `z3check` (the report node to ask clang's Z3 about), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes and the open sections of the Options tab, kept in the

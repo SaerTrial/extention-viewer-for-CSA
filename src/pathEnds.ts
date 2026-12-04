@@ -459,6 +459,7 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
     ]).map((f) => [f]);
     // With the crosscheck on, Z3 is one more: it runs after the visitors, on the reports they kept.
     const z3 = config['crosscheck-with-z3'] === 'true';
+    const fixes = [...(z3 ? [[{ option: 'crosscheck-with-z3', value: 'false' }]] : []), ...visitors];
     out.push({
       ...base,
       kind: z3 ? 'z3' : 'unknown',
@@ -467,9 +468,7 @@ export function droppedReports(g: EGraph, calls: EGraphCalls, ctx: ReportContext
           ? "No warning for this report: clang's Z3 crosscheck or one of its report visitors dropped it. \"Z3 crosscheck\" on this node says which"
           : "No warning for this report: one of clang's report visitors dropped it") +
         (visitors.length ? `. Two of ${z3 ? 'the visitors' : 'them'} can be turned off: a null an inlined function returned, a null an inlined function checked for.` : '.'),
-      fixes: [...(z3 ? [[{ option: 'crosscheck-with-z3', value: 'false' }]] : []), ...visitors].length
-        ? [...(z3 ? [[{ option: 'crosscheck-with-z3', value: 'false' }]] : []), ...visitors]
-        : undefined,
+      fixes: fixes.length ? fixes : undefined,
     });
   }
   return out;

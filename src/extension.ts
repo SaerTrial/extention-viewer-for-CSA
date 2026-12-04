@@ -1581,7 +1581,13 @@ async function runDebugCheckerOnce(checker: string) {
 async function z3Check(node: string) {
   const panel = InspectorPanel.current;
   const run = shownGraph;
-  if (!panel || !run || !run.graph.nodes.some((n) => n.id === node)) {
+  if (!panel) {
+    return;
+  }
+  const failed = (error: string) => panel.send({ type: 'z3Result', result: { node, verdict: 'failed', runs: [{ name: 'z3', config: {}, error }] } });
+  if (!run || !run.graph.nodes.some((n) => n.id === node)) {
+    // The page asks about a graph that is not the last one built (a run in between failed, or gave no graph).
+    failed('this graph is not the latest run: re-run, then check again');
     return;
   }
   panel.send({ type: 'z3Running', node });
@@ -1604,7 +1610,7 @@ async function z3Check(node: string) {
     });
     panel.send({ type: 'z3Result', result });
   } catch (e) {
-    panel.send({ type: 'z3Result', result: { node, verdict: 'failed', runs: [{ name: 'z3', config: {}, error: String((e as Error)?.message ?? e) }] } });
+    failed(String((e as Error)?.message ?? e));
   }
 }
 

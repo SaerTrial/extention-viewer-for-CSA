@@ -2658,9 +2658,13 @@ describe('toolchain check', () => {
     const cc = path.join(work, 'cc-from-another-machine.json');
     fs.writeFileSync(cc, JSON.stringify([{ directory: path.join(work, 'only-on-the-build-host'), file: src, arguments: ['cc', '-c', src] }]));
     const r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: cc, workspaceRoots: [work], timeoutMs: 60_000 });
-    const res = await r.listFunctions(src);
-    assert.match(res.stderr, /does not exist on this machine/);
-    assert.doesNotMatch(res.stderr, /clangPath/);
+    try {
+      const res = await r.listFunctions(src);
+      assert.match(res.stderr, /does not exist on this machine/);
+      assert.doesNotMatch(res.stderr, /clangPath/);
+    } finally {
+      r.dispose();
+    }
   });
 });
 

@@ -32,7 +32,9 @@ int z3_refined(int x) {
   return 0;
 }
 
-/* Kept. A real division by zero: Z3 finds n == 0 and the report stays. */
+/* Kept. A real division by zero: Z3 finds n == 0 and the report stays.
+ * With crosscheck-with-z3-rlimit-threshold=1 Z3 gives up at once, and clang
+ * drops this report too: out of budget, not refuted. */
 int z3_kept(int n) {
   if (n == 0)
     return 10 / n; /* core.DivideZero, kept */

@@ -1201,7 +1201,7 @@
       if (!view) return;
       const w = walkOf();
       const keeps = new Set(w && w.report === id ? cc.walks[id].kept.map((k) => k.at) : []);
-      view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep'));
+      view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep', 'z3-ahead'));
       for (const x of pathToRoot(id)) {
         const g = view.node('eg-' + x);
         if (g) g.classList.add('onpath');
@@ -1339,7 +1339,10 @@
     // The source text of a program point: a statement, or the condition a branch edge leaves by (with the side taken).
     const pointCode = (p) => {
       const text = p.pretty || (p.kind === 'Edge' && p.terminator) || '';
-      return text ? [el('b', {}, String(text).replace(/\s+/g, ' ').slice(0, 60)), p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}` : ''] : null;
+      // Where a range comes from: the engine splits the state at a comparison (eagerly-assume), or at the branch.
+      const assumed = /Eagerly Assume (True|False)/.exec(p.tag || '');
+      const side = assumed ? ` assumed ${assumed[1].toLowerCase()}` : p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}` : '';
+      return text ? [el('b', {}, String(text).replace(/\s+/g, ' ').slice(0, 60)), side] : null;
     };
     const pointText = (p) => [
       p.kind === 'Statement' ? p.stmt_point_kind || 'Stmt' : p.kind,
@@ -1353,7 +1356,7 @@
     };
     const leaveWalk = () => {
       S.egWalk = null;
-      if (view) view.nodes().forEach((g) => g.classList.remove('z3-keep'));
+      if (view) view.nodes().forEach((g) => g.classList.remove('z3-keep', 'z3-ahead'));
     };
     const showWalk = () => {
       const w = walkOf();
@@ -1404,6 +1407,9 @@
         return q && pointCode(q) ? el('div', { class: 'z3-code' }, pointCode(q)) : null;
       };
       const tried = data.tried || [];
+      const total = data.kept.length;
+      const got = data.kept.filter((k) => path.indexOf(k.at) <= pos);
+      const ranges = (k) => `${k} range${k === 1 ? '' : 's'}`;
       S.selected.egraph = at;
       side.innerHTML = '';
       add(side,
@@ -1412,25 +1418,32 @@
           btn('◀ Prev step', () => before && go(before), '', 'Toward the report node'),
           btn('Next step ▶', () => after && go(after), 'primary', 'Toward the root'),
           btn('Close', () => { leaveWalk(); select(w.report, true); }, '', 'Back to the report node')),
+        el('p', { class: 'note' }, 'clang\'s visitor walks from the report node back to the root, keeps the first range it meets for each symbol, and asks Z3 once.'),
         legend([
           'Walk',
           [lgBox('onpath', 'Red border'), `the bug path, ${data.visited} nodes back to the root`],
+          [lgBox('z3-ahead', 'Dashed'), 'not visited yet'],
           [lgBox('z3-keep', 'Teal border'), 'a range is kept there'],
-          [el('span', { class: 'lg-key' }, el('b', {}, 'Kept')), 'the first range seen for a symbol, walking back'],
         ]),
         tried.length > 1 ? el('p', { class: 'note' }, `Report node ${tried.indexOf(w.report) + 1} of ${tried.length} for this bug. clang tries the shortest path first and stops at the first one Z3 accepts.`) : null,
         el('ol', { class: 'steps mono' }, stops.map((x) => el('li', { class: x === at ? 'cur' : '', onclick: () => go(x) }, num(x), '  ', stopText(x), code(x)))),
         el('h4', {}, 'At ', el('span', { class: 'link', title: 'Open this node: its program points and program state', onclick: () => { leaveWalk(); select(at, true); } }, num(at))),
         p ? el('div', { class: 'mono z3-point' }, pointText(p)) : null,
         here.length ? here.map(rangeRow) : el('p', { class: 'note' }, at === root && pos > 0 ? 'No ranges at the root.' : 'No ranges in this state.'),
-        el('h4', {}, `Query (${data.kept.length} range${data.kept.length === 1 ? '' : 's'}${data.kept.length > 1 ? ', all must hold' : ''})`),
-        data.kept.length
-          ? data.kept.map((k) => el('div', { class: 'z3-range' }, sym(k), el('div', {}, el('span', { class: 'mono' }, k.range), ' ', el('span', { class: 'how' }, 'from ', link(num(k.at), () => go(k.at))))))
+        // The query grows as the walk goes back: what is kept further on is still to come.
+        el('h4', {}, at === root || !total ? `Query (${ranges(total)}${total > 1 ? ', all must hold' : ''})` : `Query so far (${got.length} of ${ranges(total)})`),
+        total
+          ? data.kept.map((k) => el('div', { class: 'z3-range' + (got.includes(k) ? '' : ' later') }, sym(k), el('div', {}, el('span', { class: 'mono' }, k.range), ' ',
+            el('span', { class: 'how' }, got.includes(k) ? 'from ' : 'further back, at ', link(num(k.at), () => go(k.at))))))
           : el('p', { class: 'note' }, 'No ranges on the path: the query is empty, and satisfiable.'),
         el('h4', {}, 'Verdict'),
         verdictView(w.report, tried.length),
       );
-      if (view) highlight(view, 'eg-' + at, false);
+      if (view) {
+        // The part of the path the walk has not come to yet is dashed.
+        path.forEach((x, i) => { const g = view.node('eg-' + x); if (g) g.classList.toggle('z3-ahead', i > pos); });
+        highlight(view, 'eg-' + at, false);
+      }
       table.querySelectorAll('tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.id === at));
     };
     // What clang's Z3 says about the report: asked of clang, by running the function without and with the crosscheck.
@@ -1449,13 +1462,14 @@
       const lim = res.limits;
       const VERDICT = {
         sat: ['Satisfiable', 'Z3 keeps the report.'],
-        unsat: ['Not satisfiable', 'The ranges cannot hold together: the path is infeasible, and clang drops the report.'],
-        budget: ['Out of budget', 'Z3 had no answer within the limits, so clang drops the report without a proof.'],
+        unsat: ['Not satisfiable', 'The ranges cannot hold together: the path is infeasible' + (on ? ', and clang dropped the report.' : '. With crosscheck-with-z3=true clang drops the report.')],
+        budget: ['Out of budget', 'Z3 had no answer within the limits: ' + (on ? 'clang dropped the report without a proof.' : 'with crosscheck-with-z3=true clang drops the report without a proof.')],
         'dropped-before': ['Not reached', 'There is no warning without Z3 either: a report visitor dropped it before the crosscheck.'],
         'no-z3': ['No Z3', 'This clang was built without Z3 (LLVM_ENABLE_Z3_SOLVER).'],
-        failed: ['clang failed', ((res.runs || []).find((r) => r.error) || {}).error || ''],
+        failed: ['No verdict', ((res.runs || []).find((r) => r.error) || {}).error || 'clang failed'],
       }[res.verdict] || [res.verdict, ''];
       const RUN = { range: 'range solver only', z3: 'Z3 crosscheck', lifted: 'Z3, limits lifted' };
+      const LIFTED = { 'crosscheck-with-z3-timeout-threshold': '15000', 'crosscheck-with-z3-rlimit-threshold': '0', 'crosscheck-with-z3-eqclass-timeout-threshold': '0' };
       const runTitle = (r) => r.name === 'z3' && lim ? `${lim.timeout} ms per query, rlimit ${lim.rlimit}, ${lim.eqclass} ms per bug (0: no limit)`
         : r.name === 'lifted' ? '15 s per query, no rlimit, no limit per bug' : 'crosscheck-with-z3=false';
       return [
@@ -1468,7 +1482,8 @@
           el('td', { class: 'how' }, r.reused ? 'this run' : '')))),
         el('div', { class: 'actions' }, ask,
           res.verdict === 'unsat' && !on ? fixButtons([[{ option: 'crosscheck-with-z3', value: 'true' }]], 'egraph') : null,
-          res.verdict === 'budget' && on ? fixButtons([[{ option: 'crosscheck-with-z3-timeout-threshold', value: '15000' }, { option: 'crosscheck-with-z3-rlimit-threshold', value: '0' }, { option: 'crosscheck-with-z3-eqclass-timeout-threshold', value: '0' }]], 'egraph') : null),
+          res.verdict === 'budget' && on ? btn('Lift the limits', () => post({ type: 'setFileOptions', options: LIFTED, tab: 'egraph' }), 'small',
+            'Set ' + Object.entries(LIFTED).map(([o, v]) => `${o}=${v}`).join(', ') + ' for this file and re-run (the defaults of clang 20)') : null),
       ];
     };
     // The walk when one is on, else the node.
@@ -1642,7 +1657,7 @@
           if (!S.selected.egraph && !S.egPathFor && !S.egWalk) return;
           S.egPathFor = null;
           S.egWalk = null;
-          view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep'));
+          view.nodes().forEach((g) => g.classList.remove('onpath', 'z3-keep', 'z3-ahead'));
           showNode(null);
         },
         onReady: () => {
