@@ -515,11 +515,13 @@ run on screen, and lines up the two graphs:
 * The selected place says why. *Z3's path condition* is what Z3 holds just
   before, each condition with its formula. *Assuming it true adds* (or
   *false*, or *This case adds* in a `switch`) is the formula that branch adds,
-  which is what Z3 was asked about. Under it is the answer: *unsat* together
-  with the path condition, so Z3 does not explore the branch. *The range
-  solver adds* is what that solver holds instead: in `z3_refined`, `[50, 50]`
-  for `x + x` next to `[11, 19]` for `x`. It has one range per symbol and
-  nothing that relates the two.
+  which is what Z3 was asked about. It is the negation of the formula Z3 holds
+  on the branch it does take: in `z3s_false`, `x + x != 7` assumed false adds
+  `(= (bvadd reg_$1 reg_$1) #x00000007)`. Under it is the answer: *unsat*
+  together with the path condition, so Z3 does not explore the branch. *The
+  range solver adds* is what that solver holds instead: in `z3_refined`,
+  `[50, 50]` for `x + x` next to `[11, 19]` for `x`. It has one range per
+  symbol and nothing that relates the two.
 * In the graph, the nodes only this graph's solver explores are dashed, and the
   first of them has a thick border. Its side panel has the same explanation,
   and each of the dashed nodes says *range solver only*.
@@ -543,7 +545,7 @@ What Z3 does differently, each with a function in `examples/demo/src/`:
 
 | Z3 | The place says | Function |
 | --- | --- | --- |
-| finds a branch infeasible | the condition *assumed true* or *assumed false*, or the edge of its branch (*if … is true*), and *Assuming it true adds* | `z3_refined`, `z3_refuted` (`z3.c`). In `z3solver.c`: `z3s_call`, inside an inlined call, and `z3s_loop`, once per iteration. `z3s_method` (`z3solver.cpp`), after an inlined member call |
+| finds a branch infeasible | the condition *assumed true* or *assumed false*, or the edge of its branch (*if … is true*), and *Assuming it true adds* or *Assuming it false adds* | `z3_refined`, `z3_refuted` (`z3.c`). In `z3solver.c`: `z3s_call`, inside an inlined call, `z3s_loop`, once per iteration, and `z3s_false`, where it is the false branch. `z3s_method` (`z3solver.cpp`), after an inlined member call |
 | finds a `case` infeasible | *case 3* and *This case adds*, with the formula read off the cases Z3 keeps | `z3s_switch` |
 | folds a condition to a constant | *Z3 assumes nothing here: its path condition leaves this condition one value* | `z3s_fold`: after `x * 3 == 15`, `x == 5` is true |
 | has no values for a state a checker made | *Z3 has no such state* | `z3s_split`: `unix.StdCLibraryFunctions` splits the state in three at `isalpha(c)`, and Z3 has two of them |

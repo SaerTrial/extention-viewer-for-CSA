@@ -2309,7 +2309,7 @@ describe('Z3 as the solver', () => {
   // Exploded graphs of Homebrew clang 19.1.7, which is built with Z3: each function explored with the
   // range solver and with -analyzer-constraints=z3 (scripts/z3-solver-fixtures.js).
   const dumps = path.join(root, 'test', 'fixtures', 'z3solver', 'clang-19.1.7');
-  const FUNCTIONS = ['z3_refuted', 'z3_refined', 'z3_kept', 'z3s_call', 'z3s_merge', 'z3s_fold', 'z3s_loop', 'z3s_switch', 'z3s_split', 'z3s_method'];
+  const FUNCTIONS = ['z3_refuted', 'z3_refined', 'z3_kept', 'z3s_call', 'z3s_merge', 'z3s_fold', 'z3s_loop', 'z3s_switch', 'z3s_split', 'z3s_false', 'z3s_method'];
   const dump = (solver: Solver, fn: string) =>
     parseExplodedGraphDot(zlib.gunzipSync(fs.readFileSync(path.join(dumps, `${solver}-${fn}.dot.gz`))).toString('utf8'));
   /** What clang printed in a recorded run: its warnings and its time. */
@@ -2422,6 +2422,23 @@ describe('Z3 as the solver', () => {
     assert.deepEqual([method.head, method.nodes, method.reports, method.point.pretty], [37, 10, 1, 'c.twice() == 7']);
     assert.equal(method.asked?.value, '(= (bvadd reg_$2 reg_$2) #x00000007)');
     assert.match(method.asked!.symbol, /struct Counter\}\.n>\)\) == 7$/);
+  });
+
+  it('finds the false branch where that is the one Z3 does not take', () => {
+    // if (x + x != 7) return 0; then a division by zero: x + x is even, so the condition is never false.
+    const d = real('z3s_false');
+    assert.deepEqual(d.nodes, { range: 38, z3: 28 });
+    const c = one('z3s_false');
+    assert.deepEqual([c.head, c.parent, c.at, c.nodes, c.boxes, c.reports, c.decided], [21, 19, 19, 10, 5, 1, undefined]);
+    assert.deepEqual([c.point.pretty, c.point.tag, c.point.location?.line], ['x + x != 7', 'ExprEngine : Eagerly Assume False', 77]);
+    // Z3 holds "(not (= ...))" on the true branch: assuming the condition false is asked as its negation.
+    const taken = dump('z3', 'z3s_false').nodes.find((n) => n.points.some((p) => p.tag === 'ExprEngine : Eagerly Assume True'))!;
+    assert.deepEqual(stateConstraints(taken.state), [{ symbol: '((reg_$1<int x>) + (reg_$1<int x>)) != 7', value: '(not (= (bvadd reg_$1 reg_$1) #x00000007))' }]);
+    assert.deepEqual(c.asked, { symbol: '((reg_$1<int x>) + (reg_$1<int x>)) != 7', value: '(= (bvadd reg_$1 reg_$1) #x00000007)' });
+    assert.deepEqual(c.has, [], 'nothing was assumed before it');
+    assert.deepEqual(c.adds, [{ symbol: '(reg_$1<int x>) + (reg_$1<int x>)', value: '{ [7, 7] }' }]);
+    assert.equal(printed('range', 'z3s_false').includes('z3solver.c:79:13: warning: Division by zero [core.DivideZero]'), true);
+    assert.equal(printed('z3', 'z3s_false').includes('Division by zero'), false);
   });
 
   it('tells a condition Z3 folds from one it refutes', () => {
@@ -2694,7 +2711,8 @@ describe('Z3 as the solver', () => {
     const lines = (f: string) => fs.readFileSync(path.join(root, 'examples', 'demo', 'src', f), 'utf8').split('\n');
     for (const [fn, file, code] of [
       ['z3_refuted', 'z3.c', '(x & 1) ^ 1'], ['z3_refined', 'z3.c', 'x + x == 50'], ['z3s_call', 'z3solver.c', 'v + v == 7'], ['z3s_fold', 'z3solver.c', 'x == 5'],
-      ['z3s_loop', 'z3solver.c', 'n + i == n + 5'], ['z3s_switch', 'z3solver.c', 'switch (n * 2)'], ['z3s_split', 'z3solver.c', 'isalpha(c)'], ['z3s_method', 'z3solver.cpp', 'c.twice() == 7'],
+      ['z3s_loop', 'z3solver.c', 'n + i == n + 5'], ['z3s_switch', 'z3solver.c', 'switch (n * 2)'], ['z3s_split', 'z3solver.c', 'isalpha(c)'], ['z3s_false', 'z3solver.c', 'x + x != 7'],
+      ['z3s_method', 'z3solver.cpp', 'c.twice() == 7'],
     ]) {
       const at = real(fn).cuts[0].point.location!;
       assert.equal(at.file, file, fn);
@@ -2783,7 +2801,7 @@ describe('Z3 as the solver', () => {
     // A real bug: the same paths, and the same report.
     const kept = (await compare('z3.c', 'z3_kept', 'range'))!;
     assert.deepEqual([kept.parts, kept.runs.range.ownReports, kept.runs.z3.ownReports, kept.runs.z3.reports.length], [[], [], [], 1]);
-    // A condition Z3 folds, a case of a switch, a state a checker splits off, an inlined call, a loop, and C++.
+    // A condition Z3 folds, a case of a switch, a state a checker splits off, an inlined call, a loop, a false branch, and C++.
     const first = async (file: string, fn: string) => (await compare(file, fn, 'range'))!.parts.map((q) => [q.by, q.point.pretty ?? q.point.terminator, q.decided, !!q.asked]);
     assert.deepEqual(await first('z3solver.c', 'z3s_fold'), [['range', 'x == 5', true, false]]);
     assert.deepEqual(await first('z3solver.c', 'z3s_switch'), [['range', 'switch n * 2', undefined, true]]);
@@ -2791,6 +2809,7 @@ describe('Z3 as the solver', () => {
     assert.deepEqual(await first('z3solver.c', 'z3s_call'), [['range', 'v + v == 7', undefined, true]]);
     assert.deepEqual(await first('z3solver.c', 'z3s_loop'), [['range', 'n + i == n + 5', undefined, true], ['range', 'n + i == n + 5', undefined, true]]);
     assert.deepEqual(await first('z3solver.c', 'z3s_merge'), []);
+    assert.deepEqual(await first('z3solver.c', 'z3s_false'), [['range', 'x + x != 7', undefined, true]]);
     assert.deepEqual(await first('z3solver.cpp', 'z3s_method(const Counter &)'), [['range', 'c.twice() == 7', undefined, true]]);
   });
 });

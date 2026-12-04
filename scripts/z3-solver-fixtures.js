@@ -31,6 +31,7 @@ const FUNCTIONS = [
   ['z3solver.c', 'z3s_loop'],
   ['z3solver.c', 'z3s_switch'],
   ['z3solver.c', 'z3s_split'],
+  ['z3solver.c', 'z3s_false'],
   ['z3solver.cpp', 'z3s_method(const Counter &)'],
 ];
 
