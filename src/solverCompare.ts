@@ -29,6 +29,8 @@ export const Z3_QUERY_TIMEOUT_MS = 15_000;
 export interface SolverRun {
   /** Nodes of the dump, as the Exploded graph tab counts and draws them. */
   nodes: number;
+  /** The exploded nodes in them: a node of the dump is a chain of exploded nodes with one state, and each solver's states change in other places. */
+  exploded: number;
   /** Those only this solver explores. */
   own: number;
   reports: { key: string; label: string }[];
@@ -84,7 +86,7 @@ export interface SolverRunInput {
   stderr: string;
 }
 
-function summarize(run: SolverRunInput, fn: string): Omit<SolverRun, 'own' | 'ownReports'> {
+function summarize(run: SolverRunInput, fn: string): Omit<SolverRun, 'exploded' | 'own' | 'ownReports'> {
   const diags = parseClangDiagnostics(run.stderr).filter((d) => !isCtuImportDiagnostic(d));
   const stats = parseStats(diags);
   const st = stats.find((s) => s.function === fn || s.function === fn.replace(/\(.*$/, '')) ?? (stats.length === 1 ? stats[0] : undefined);
@@ -116,7 +118,12 @@ export function compareSolverRuns(functionName: string, shown: Solver, range: So
   const summary = { range: summarize(range, functionName), z3: summarize(z3, functionName) };
   const run = (s: Solver): SolverRun => {
     const theirs = new Set(summary[other(s)].reports.map((r) => r.key));
-    return { ...summary[s], own: diff.onlyBoxes[s].length, ownReports: summary[s].reports.filter((r) => !theirs.has(r.key)).map((r) => r.label) };
+    return {
+      ...summary[s],
+      exploded: diff.nodes[s],
+      own: diff.onlyBoxes[s].length,
+      ownReports: summary[s].reports.filter((r) => !theirs.has(r.key)).map((r) => r.label),
+    };
   };
   const parts = diff.cuts.map((c): SolverPart => {
     const { by, box, atBox, head: _head, parent: _parent, at: _at, nodes: _nodes, boxes, ...rest } = c;

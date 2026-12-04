@@ -502,9 +502,11 @@ run on screen, and lines up the two graphs:
 
 ![The range solver's graph of z3_refined compared with Z3's: five dashed nodes only the range solver explores, from the node where x + x == 50 is assumed true down to the division by zero](images/z3-solver.png)
 
-* The table has one column per run: its nodes, the nodes only that solver
-  explores, its reports, and the path exploration time clang measured. Under it
-  are the reports only one of the two gives.
+* The table has one column per run: its nodes as the tab draws them, the
+  exploded nodes in them (a node of the graph is a chain of exploded nodes with
+  one state: `#52-57`), the nodes only that solver explores, its reports, and
+  the path exploration time clang measured. Under it are the reports only one
+  of the two gives.
 * *Infeasible for Z3* lists the places where the range solver goes on and Z3
   does not: the first node only the range solver explores, what is assumed
   there, and the nodes and reports that follow. (*Infeasible for the range
@@ -542,10 +544,14 @@ What Z3 does differently, each with a function in `examples/demo/src/`:
 | finds a `case` infeasible | *case 3*, with the formula read off the cases Z3 keeps | `z3s_switch` |
 | folds a condition to a constant | *Z3 assumes nothing here: its path condition leaves this condition one value* | `z3s_fold`: after `x * 3 == 15`, `x == 5` is true |
 | has no values for a state a checker made | *Z3 has no such state* | `z3s_split`: `unix.StdCLibraryFunctions` splits the state in three at `isalpha(c)`, and Z3 has two of them |
-| explores the same paths with more nodes | *Both solvers explore the same paths* | `z3s_merge`: `x > 5` after `x > 10` changes no range and adds a formula, so two paths that meet again for the range solver stay apart for Z3 |
+| explores the same paths with more exploded nodes | *Both solvers explore the same paths. Z3 has more exploded nodes on them* | `z3s_merge`: `x > 5` after `x > 10` changes no range and adds a formula, so two paths that meet again for the range solver stay apart for Z3 |
 
 What to know about it:
 
+* The node counts of the two graphs differ a little even where the exploded
+  nodes are the same (`z3_kept`: 29 exploded nodes in 13 nodes and in 14).
+  The solvers' states change in other places, and a node ends where the state
+  changes.
 * Z3 has 15 s for a question, and no answer counts as unsatisfiable. That is
   not an option. When Z3's run took that long the badge reads *unsat, or no
   answer in 15 s*.

@@ -1604,6 +1604,15 @@
               p.reports ? count(p.reports, 'report') : null].filter(Boolean).join(' · '))))),
         ];
       };
+      // Same paths, other counts: the states differ, so the nodes are merged and grouped differently.
+      const sameNote = (x) => {
+        const a = x.runs.range;
+        const b = x.runs.z3;
+        if (b.exploded > a.exploded) return ' Z3 has more exploded nodes on them: an assumption that changes no range still adds a formula to its state, so two paths that meet again for the range solver stay apart for Z3.';
+        if (a.exploded > b.exploded) return ' The range solver has more exploded nodes on them: two paths that meet again for Z3 have different states for the range solver.';
+        if (a.nodes !== b.nodes) return ' The exploded nodes are the same too. They are grouped differently: a node of the graph is a chain of them with one state, and the two solvers\' states change in other places.';
+        return '';
+      };
       const sel = r && r.parts[sv.sel];
       const here = sel ? partHere(sel) : null;
       S.selected.egraph = null;
@@ -1630,7 +1639,8 @@
         r ? [
           el('table', { class: 'sv-table' },
             el('tr', {}, el('th', {}), col('range'), col('z3')),
-            row('Nodes', (x) => x.nodes),
+            row('Nodes', (x) => x.nodes, 'Nodes of the graph, as this tab counts and draws them'),
+            row('Exploded nodes', (x) => x.exploded, 'A node of the graph is a chain of exploded nodes with one state, named by the first and the last: #52-57'),
             row('Only this solver', (x) => x.own, 'Nodes the other solver does not explore'),
             row('Reports', (x) => x.reports.length),
             r.runs.range.limits.length || r.runs.z3.limits.length ? row('Budget', (x) => (x.limits.length ? el('span', { class: 'warn' }, 'hit ' + x.limits.join(', ')) : 'within')) : null,
@@ -1649,8 +1659,7 @@
                 ].filter(Boolean)) : null,
                 places('range'), places('z3'),
               ]
-            : el('p', { class: 'note' }, 'Both solvers explore the same paths.',
-                r.runs.range.nodes !== r.runs.z3.nodes ? ' The node counts differ because the states do: a condition adds a formula to Z3\'s state where it changes no range, so two paths that meet again for the range solver stay apart for Z3.' : ''),
+            : el('p', { class: 'note' }, 'Both solvers explore the same paths.', sameNote(r)),
           sel ? [
             el('h4', {}, 'At ', here.id ? el('span', { class: 'link', title: 'Open this node: its program points and program state', onclick: () => select(here.id, true) }, here.name) : here.name || '?'),
             el('div', { class: 'mono z3-point' }, pointText(sel.point)),

@@ -2581,10 +2581,10 @@ describe('Z3 as the solver', () => {
     const c = compareSolverRuns(fn, 'range', range, z3);
     assert.deepEqual([c.shown, c.ambiguous, c.slow], ['range', 0, false]);
     assert.deepEqual(c.runs.range, {
-      nodes: 29, own: 5, reports: [{ key: 'core.DivideZero|z3.c:31|Division by zero', label: 'Division by zero (z3.c:31)' }],
+      nodes: 29, exploded: 64, own: 5, reports: [{ key: 'core.DivideZero|z3.c:31|Division by zero', label: 'Division by zero (z3.c:31)' }],
       ownReports: ['Division by zero (z3.c:31)'], ms: 0.3, limits: [],
     });
-    assert.deepEqual(c.runs.z3, { nodes: 25, own: 0, reports: [], ownReports: [], ms: 6.8, limits: [] });
+    assert.deepEqual(c.runs.z3, { nodes: 25, exploded: 54, own: 0, reports: [], ownReports: [], ms: 6.8, limits: [] });
     assert.equal(c.own.length, 5);
     assert.ok(c.own.every((id) => range.graph.nodes.some((n) => n.id === id)), 'ids of the graph on screen');
     assert.equal(c.parts.length, 1);
@@ -2601,9 +2601,14 @@ describe('Z3 as the solver', () => {
     // A run of 15 s or more may hold a query that ran out of time.
     const slow = compareSolverRuns(fn, 'range', range, { ...z3, stderr: z3.stderr.replace('0.0068 ( 97.1%)', '15.2000 ( 97.1%)') });
     assert.deepEqual([slow.runs.z3.ms, slow.slow], [15200, true]);
-    // Same paths, more nodes: Z3 keeps apart what the range solver merges.
-    const merge = compareSolverRuns('z3s_merge', 'range', { graph: dump('range', 'z3s_merge'), stderr: printed('range', 'z3s_merge') }, { graph: dump('z3', 'z3s_merge'), stderr: printed('z3', 'z3s_merge') });
+    // Same paths, more exploded nodes: Z3 keeps apart what the range solver merges.
+    const both = (name: string) => compareSolverRuns(name, 'range', { graph: dump('range', name), stderr: printed('range', name) }, { graph: dump('z3', name), stderr: printed('z3', name) });
+    const merge = both('z3s_merge');
     assert.deepEqual([merge.parts, merge.runs.range.nodes, merge.runs.z3.nodes, merge.runs.range.own, merge.runs.z3.own], [[], 40, 52, 0, 0]);
+    assert.deepEqual([merge.runs.range.exploded, merge.runs.z3.exploded], [83, 107]);
+    // Same paths and the same exploded nodes, in one node more: Z3's state changes where the range solver's does not.
+    const kept = both('z3_kept');
+    assert.deepEqual([kept.parts, kept.runs.range.exploded, kept.runs.z3.exploded, kept.runs.range.nodes, kept.runs.z3.nodes], [[], 29, 29, 13, 14]);
   });
 
   /** A runner whose "other" run writes a recorded dump. */
