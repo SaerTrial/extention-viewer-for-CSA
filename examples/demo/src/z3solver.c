@@ -69,3 +69,12 @@ int z3s_split(int c) {
     return isalpha(c);
   return 0;
 }
+
+/* The false branch this time. x + x is even, so "x + x != 7" is never false: Z3 does not go on
+ * to the division, the range solver does. */
+int z3s_false(int x) {
+  int zero = 0;
+  if (x + x != 7)
+    return 0;
+  return 10 / zero;
+}
