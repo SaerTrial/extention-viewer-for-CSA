@@ -1337,6 +1337,7 @@
         stateOwners(n).length ? [el('h4', {}, 'Checker state'), stateOwners(n).map((cm) => el('div', { class: 'mono' },
           link(cm.checker, () => { S.tab = 'checkers'; S.actorSel = cm.checker; render(); }),
           el('pre', {}, (cm.messages || []).filter(Boolean).join('\n'))))] : null,
+        pathCondition(n),
         el('h4', {}, 'Program state'),
         n.raw
           ? [el('p', { class: 'note' }, 'This state is not valid JSON (clang writes some names without escaping them), so it is shown as written.'), el('pre', {}, n.raw)]
@@ -1505,6 +1506,8 @@
     const shown = eg.solver === 'z3' ? 'z3' : 'range';
     const other = shown === 'z3' ? 'range' : 'z3';
     const SOLVER = { range: 'range solver', z3: 'Z3 solver' };
+    // The flag as this clang takes it: "z3" up to clang 22, "unsupported-z3" from clang 23.
+    const z3Flag = '-analyzer-constraints=' + ((m.toolchain && m.toolchain.z3Solver) || 'z3');
     const solverResult = () => (S.solver.open ? S.solver.result : null);
     const solverOwn = () => new Set((solverResult() || { own: [] }).own);
     // A place where the two part, as a node of this graph: the first node only this graph's solver has, or the node the other one goes on from.
@@ -1541,6 +1544,23 @@
       ];
     };
     const partTitle = (p) => (p.by === 'range' ? 'Infeasible for Z3' : 'Infeasible for the range solver');
+    // In a node's own view, in Z3's graph: the formulas of its state, and which of them this node added.
+    const pathCondition = (n) => {
+      if (shown !== 'z3' || n.raw) return null;
+      const of = (x) => (x && x.state && Array.isArray(x.state.constraints) ? x.state.constraints : []).filter((c) => c && typeof c.symbol === 'string' && typeof c.range === 'string');
+      const mine = of(n);
+      const before = preds.get(n.id) || [];
+      // After a single predecessor: what is not in its state was assumed on the way here.
+      const had = before.length === 1 ? new Set(of(byId.get(before[0])).map((c) => c.symbol + '\0' + c.range)) : null;
+      return [
+        el('h4', {}, `Path condition (${mine.length})`),
+        mine.length
+          ? mine.map((c) => el('div', { class: 'z3-range' },
+              el('div', { class: 'sym mono' }, c.symbol, had && !had.has(c.symbol + '\0' + c.range) ? [' ', el('span', { class: 'badge z3-kept' }, 'added here')] : null),
+              el('div', { class: 'mono' }, c.range.replace(/\s+/g, ' '))))
+          : el('p', { class: 'note' }, 'Empty: nothing is assumed yet.'),
+      ];
+    };
     // In a node's own view: what the comparison says of it.
     const solverSection = (id) => {
       const r = solverResult();
@@ -1591,8 +1611,8 @@
       add(side,
         el('h3', {}, 'Range solver and Z3 solver'),
         legend([
-          [el('b', {}, 'Range solver'), 'one range per symbol'],
-          [el('b', {}, 'Z3 solver'), ['every assumption is a question to Z3, and a state keeps its path condition as formulas (', el('code', {}, '-analyzer-constraints=z3'), ')']],
+          [el('b', {}, 'Range solver'), 'one range per symbol, so it cannot relate two expressions'],
+          [el('b', {}, 'Z3 solver'), ['the path condition as formulas, and a question to Z3 at every assumption (', el('code', {}, z3Flag), ')']],
         ]),
         r ? null : el('p', { class: 'note' }, 'This graph: ', el('b', {}, SOLVER[shown]), '.'),
         cant ? el('p', { class: 'note' }, cant) : null,
@@ -1603,7 +1623,7 @@
                 cant ? null : btn(r ? 'Compare again' : 'Compare', compare, r ? '' : 'primary', `Explore ${m.functionName || 'this function'} once more, with the ${SOLVER[other]}, and line up the two graphs`),
                 noZ3 ? null : btn(`Use the ${SOLVER[other]}`, swap, '', shown === 'z3'
                   ? 'Set the range solver for this file and re-run: the graph and its states are then the range solver\'s'
-                  : 'Add -analyzer-constraints=z3 to this file\'s -cc1 flags and re-run: the graph and its states are then Z3\'s'),
+                  : `Add ${z3Flag} to this file's -cc1 flags and re-run: the graph and its states are then Z3's`),
               ],
           btn('Close', close, '', 'Take the marks off the graph')),
         sv.error ? el('p', { class: 'warn' }, sv.error) : null,
@@ -1785,7 +1805,7 @@
       if (walkOf()) leaveWalk();
       markSolver();
       showNode(null);
-    }, S.solver.open ? 'active' : '', 'Compare the range solver with Z3 as the solver (-analyzer-constraints=z3) on this function');
+    }, S.solver.open ? 'active' : '', `Compare the range solver with Z3 as the solver (${z3Flag}) on this function`);
     const toolbar = el('div', { class: 'subtabs' },
       el('label', { title: 'Color the nodes where this checker reported a bug (⚠, red), made a transition (●, blue) or changed its own state (◆, purple)' }, 'Focus checker ',
         el('select', { onchange: (e) => { S.focusActor = e.target.value; render(); } },
@@ -3034,6 +3054,8 @@
       Object.assign(S.solver, { running: msg.solver, error: null });
       if (S.tab === 'egraph' && S.solverRefresh) S.solverRefresh();
     } else if (msg.type === 'solverResult') {
+      // A comparison of the function that was on screen before: its result goes nowhere.
+      if (msg.result && !(S.model && S.model.functionName === msg.result.functionName)) return;
       const first = msg.result && msg.result.parts.length ? 0 : -1;
       Object.assign(S.solver, { running: null, error: msg.error || null },
         msg.result ? { result: msg.result, sel: first, toFocus: first === 0 } : {});

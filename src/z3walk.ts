@@ -431,6 +431,11 @@ export function crosscheckModel(g: EGraph, reportBy: Record<string, string[]>): 
     }
   }
   const bugs = [...sameBug.values()].filter((list) => list.length > 1).map((list) => list.sort((a, b) => a.number - b.number).map((x) => x.id));
+  return { pred: bugPathPreds(g, order), walks, bugs };
+}
+
+/** The predecessor the bug path takes into each node that has several: what *Path from root* follows. */
+export function bugPathPreds(g: EGraph, order: BugPathOrder = bugPathOrder(g)): Record<string, string> {
   const several = new Set<string>();
   const seen = new Set<string>();
   for (const [, b] of g.edges) {
@@ -443,5 +448,5 @@ export function crosscheckModel(g: EGraph, reportBy: Record<string, string[]>): 
       pred[id] = p;
     }
   }
-  return { pred, walks, bugs };
+  return pred;
 }

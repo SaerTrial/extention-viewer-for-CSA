@@ -115,7 +115,7 @@ export interface InspectorModel {
     actors: CheckerActor[];
     /** Report node id → its checkers: the one clang names in the warning first, then the one in the node's tag. */
     reportBy: Record<string, string[]>;
-    /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. Not with Z3 as the solver: the visitor reads ranges, and that run has none. */
+    /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. With Z3 as the solver only the predecessors: the visitor reads ranges, and that run has none. */
     crosscheck?: CrosscheckModel;
     /** The solver of this run: the range solver, or Z3 (-analyzer-constraints=z3). Its states list ranges, or formulas. */
     solver: Solver;

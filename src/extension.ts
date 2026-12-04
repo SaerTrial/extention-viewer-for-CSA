@@ -77,7 +77,7 @@ import {
 } from './parsers';
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
 import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
-import { crosscheckModel } from './z3walk';
+import { bugPathPreds, crosscheckModel } from './z3walk';
 import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
 import { Solver, solverOf, withSolver } from './solverDiff';
 
@@ -1111,8 +1111,8 @@ async function inspect(
                 edges: g.edges,
                 actors: checkerActivity(g),
                 reportBy,
-                // The crosscheck's visitor reads ranges: with Z3 as the solver the states have none, and its query is empty.
-                ...(solver === 'range' ? { crosscheck: crosscheckModel(g, reportBy) } : {}),
+                // The crosscheck's visitor reads ranges: with Z3 as the solver the states have none, and only the bug path is kept.
+                crosscheck: solver === 'range' ? crosscheckModel(g, reportBy) : { pred: bugPathPreds(g), walks: {}, bugs: [] },
                 solver,
                 trimmed: trim,
                 frames: calls.frames,

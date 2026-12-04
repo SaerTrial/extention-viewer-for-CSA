@@ -79,6 +79,21 @@ Fixtures (`test/fixtures/src`):
 | `strings.c` | exploded graph labels with escaped string literals |
 | `z3.c` | the Z3 crosscheck: a report Z3 refutes, one where a nearer range replaces an older one, and one Z3 keeps. The verdicts need a clang built with Z3; without one the test expects *no Z3* |
 
+`test/fixtures/z3solver/clang-<version>/` has exploded graphs the clangs in CI
+can't write: every function of the demo's `z3.c`, `z3solver.c` and
+`z3solver.cpp`, explored with the range solver and with Z3 as the solver,
+gzipped, and what clang printed (`runs.txt`). The tests of `src/solverDiff.ts`
+read them, so they run with any clang. One test checks that the lines the
+dumps name still hold the same text in the demo sources; after a change there,
+write the dumps again with a clang built with Z3:
+
+```sh
+node scripts/z3-solver-fixtures.js /opt/homebrew/opt/llvm/bin/clang
+```
+
+The test that compares the two solvers with the clang under test expects *no
+Z3* from a clang without it.
+
 To add a regression test, cut the smallest function that shows the problem into
 a fixture (a new file gets its compile command automatically) and assert on the
 parsed or derived result, not on clang's raw text.
@@ -109,8 +124,9 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `scripts/install-vscode-server.sh` | build a `.vsix` and install it into the VS Code Server or the local VS Code |
 | `scripts/package.js` | `npm run package`: compile and pack `csa-inspector.vsix`, with the commit count as the version's last part |
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
+| `scripts/z3-solver-fixtures.js` | writes the exploded graphs in `test/fixtures/z3solver/`, with a clang built with Z3 |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
-| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`; clang 18) |
+| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`; clang 18). `z3-crosscheck.png`, `z3-solver.png` and `z3-solver-graph.png` are the demo's `z3_refined`, the last two drawn from the dumps of Homebrew clang 19.1.7 in `test/fixtures/z3solver/` |
 | `docs/` | these documents |
 
 ## Adding a view or a debug checker
