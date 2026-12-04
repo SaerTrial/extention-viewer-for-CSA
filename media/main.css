@@ -403,10 +403,13 @@ details.toolchain p.err { color: var(--vscode-errorForeground, #f48771); margin:
 .lg-box.sv-first { background: #f4f6fa; border: 3px solid #8e24aa; }
 .badge.sv { background: #8e24aa55; color: inherit; }
 .sv-table { border-collapse: collapse; margin: 8px 0 6px; }
-.sv-table th, .sv-table td { text-align: right; padding: 2px 0 2px 16px; vertical-align: top; }
-.sv-table th { font-weight: 600; }
+.sv-table th, .sv-table td { text-align: right; padding: 2px 0 2px 10px; vertical-align: top; }
+.sv-table th { font-weight: 600; white-space: nowrap; }
 .sv-table th .how { font-weight: normal; font-size: 90%; }
 .sv-table td:first-child, .sv-table th:first-child { text-align: left; padding-left: 0; color: var(--muted); }
+.sv-table th:not(:first-child), .sv-table td:not(:first-child) { width: 1%; white-space: nowrap; }
+.sv-table tr.sv-what td { text-align: left; padding: 0 0 4px; font-size: 90%; white-space: normal; }
 .sv-reports { margin: 4px 0 8px; }
+.sv-answer { margin: 2px 0 8px; }
 ol.sv-parts li .how { white-space: normal; }
 ol.sv-parts li.cur .how { color: inherit; opacity: .8; }

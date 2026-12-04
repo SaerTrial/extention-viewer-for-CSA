@@ -492,7 +492,7 @@ up at once, and the one it keeps, a real division by zero, is *Out of budget*
 `-analyzer-constraints=z3` makes Z3 the solver of the exploration itself, in
 place of the range solver. A state then keeps its path condition as formulas,
 and every assumption is a question to Z3: can the path condition and the new
-condition hold together? A side Z3 finds no values for is not explored, so
+condition hold together? A branch Z3 finds no values for is not explored, so
 there is no node to report on. (The [crosscheck](#z3-crosscheck) explores with
 the range solver and asks Z3 once, for a finished report.)
 
@@ -502,21 +502,24 @@ run on screen, and lines up the two graphs:
 
 ![The range solver's graph of z3_refined compared with Z3's: five dashed nodes only the range solver explores, from the node where x + x == 50 is assumed true down to the division by zero](images/z3-solver.png)
 
-* The table has one column per run: its nodes as the tab draws them, the
-  exploded nodes in them (a node of the graph is a chain of exploded nodes with
-  one state: `#52-57`), the nodes only that solver explores, its reports, and
-  the path exploration time clang measured. Under it are the reports only one
-  of the two gives.
+* The table has one column per run: its nodes as the tab draws and counts
+  them, how many of them the other solver does not explore, the exploded nodes
+  in them, its reports, and the path exploration time clang measured. A node
+  is a chain of exploded nodes with one state, listed in it as its program
+  points: `#52-57` holds three, `#52`, `#56` and `#57`. Under the table are
+  the reports only one of the two gives.
 * *Infeasible for Z3* lists the places where the range solver goes on and Z3
   does not: the first node only the range solver explores, what is assumed
   there, and the nodes and reports that follow. (*Infeasible for the range
   solver* is the same the other way round.)
 * The selected place says why. *Z3's path condition* is what Z3 holds just
-  before, each condition with its formula. *This side adds* is the formula Z3
-  was asked about, with its answer (*unsat*). *The range solver adds* is what
-  that solver holds instead: in `z3_refined`, `[50, 50]` for `x + x` next to
-  `[11, 19]` for `x`. It has one range per symbol and nothing that relates the
-  two.
+  before, each condition with its formula. *Assuming it true adds* (or
+  *false*, or *This case adds* in a `switch`) is the formula that branch adds,
+  which is what Z3 was asked about. Under it is the answer: *unsat* together
+  with the path condition, so Z3 does not explore the branch. *The range
+  solver adds* is what that solver holds instead: in `z3_refined`, `[50, 50]`
+  for `x + x` next to `[11, 19]` for `x`. It has one range per symbol and
+  nothing that relates the two.
 * In the graph, the nodes only this graph's solver explores are dashed, and the
   first of them has a thick border. Its side panel has the same explanation,
   and each of the dashed nodes says *range solver only*.
@@ -528,7 +531,7 @@ compares again. *Use the range solver* takes the flag off.
 ![Z3's graph of z3_refined: the node the range solver goes on from has a thick border, and the selected node lists its path condition with the formula added there](images/z3-solver-graph.png)
 
 * The thick border is now on the node where the range solver takes one more
-  side.
+  branch.
 * A node has its *Path condition*: every condition assumed so far, as the
   analyzer prints it and as the formula Z3 holds, with *added here* on what is
   new at this node. `x + x == 50` assumed false is
@@ -540,8 +543,8 @@ What Z3 does differently, each with a function in `examples/demo/src/`:
 
 | Z3 | The place says | Function |
 | --- | --- | --- |
-| finds a branch infeasible | the condition *assumed true* or *assumed false*, or the edge of its branch (*if … is true*), and *This side adds* | `z3_refined`, `z3_refuted` (`z3.c`). In `z3solver.c`: `z3s_call`, inside an inlined call, and `z3s_loop`, once per iteration. `z3s_method` (`z3solver.cpp`), after an inlined member call |
-| finds a `case` infeasible | *case 3*, with the formula read off the cases Z3 keeps | `z3s_switch` |
+| finds a branch infeasible | the condition *assumed true* or *assumed false*, or the edge of its branch (*if … is true*), and *Assuming it true adds* | `z3_refined`, `z3_refuted` (`z3.c`). In `z3solver.c`: `z3s_call`, inside an inlined call, and `z3s_loop`, once per iteration. `z3s_method` (`z3solver.cpp`), after an inlined member call |
+| finds a `case` infeasible | *case 3* and *This case adds*, with the formula read off the cases Z3 keeps | `z3s_switch` |
 | folds a condition to a constant | *Z3 assumes nothing here: its path condition leaves this condition one value* | `z3s_fold`: after `x * 3 == 15`, `x == 5` is true |
 | has no values for a state a checker made | *Z3 has no such state* | `z3s_split`: `unix.StdCLibraryFunctions` splits the state in three at `isalpha(c)`, and Z3 has two of them |
 | explores the same paths with more exploded nodes | *Both solvers explore the same paths. Z3 has more exploded nodes on them* | `z3s_merge`: `x > 5` after `x > 10` changes no range and adds a formula, so two paths that meet again for the range solver stay apart for Z3 |

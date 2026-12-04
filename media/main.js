@@ -1347,14 +1347,16 @@
     };
     // The Z3 crosscheck of a report, replayed: the side panel while S.egWalk is set.
     const num = (id) => egLabel(byId.get(id) || { points: [] }).split('  ')[0];
+    // "true" or "false" at a node the engine made by assuming a comparison that way (eagerly-assume).
+    const eagerly = (p) => (/Eagerly Assume (True|False)/.exec(p.tag || '') || ['', ''])[1].toLowerCase();
     // The source text of a program point: a statement, or the condition a branch edge leaves by (with the side taken).
     const pointCode = (p) => {
       const text = p.pretty || (p.kind === 'Edge' && p.terminator) || '';
       // Where a range comes from: the engine splits the state at a comparison (eagerly-assume), or at the branch.
-      const assumed = /Eagerly Assume (True|False)/.exec(p.tag || '');
+      const assumed = eagerly(p);
       // The case a switch leaves by: one value, a range of them (case 1 ... 5), or default.
       const sw = p.kind === 'Edge' && p.term_kind === 'SwitchStmt' ? p.case : null;
-      const side = assumed ? ` assumed ${assumed[1].toLowerCase()}` : p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}`
+      const side = assumed ? ` assumed ${assumed}` : p.kind === 'Edge' && typeof p.value === 'boolean' ? ` is ${p.value}`
         : sw && typeof sw === 'object' ? ` case ${sw.lhs}${sw.rhs === null || sw.rhs === undefined ? '' : ' ... ' + sw.rhs}` : sw ? ` ${sw}` : '';
       return text ? [el('b', {}, String(text).replace(/\s+/g, ' ').slice(0, 60)), side] : null;
     };
@@ -1525,19 +1527,27 @@
       view.edges().forEach((e) => e.classList.toggle('sv-own', own.has(view.edgeEnds(e)[1])));
     };
     const constraintRows = (list) => list.map((c) => el('div', { class: 'z3-range' }, el('div', { class: 'sym mono' }, c.symbol), el('div', { class: 'mono' }, c.value)));
+    // The assumption a place is made by, as the heading over the formula it adds, and what Z3 leaves out with it.
+    const assumption = (pt) => {
+      const value = eagerly(pt) || (pt.kind === 'Edge' && typeof pt.value === 'boolean' ? String(pt.value) : '');
+      if (value) return [`Assuming it ${value} adds`, 'branch'];
+      return pt.kind === 'Edge' && pt.term_kind === 'SwitchStmt' ? ['This case adds', 'case'] : ['This assumption adds', 'branch'];
+    };
     // Why a place is one solver's only: what the other one holds there, what it was asked, and what this one adds.
     const partDetails = (p) => {
       if (p.unsure) return el('p', { class: 'note' }, 'States before this node could not be told apart, so where the two runs part is not known.');
       const z3Stops = p.by === 'range';
       const noAnswer = S.solver.result && S.solver.result.slow;
+      const [adds, what] = assumption(p.point);
       return [
         p.has ? [
           el('h4', {}, z3Stops ? 'Z3\'s path condition' : 'The range solver\'s ranges'),
           p.has.length ? constraintRows(p.has) : el('p', { class: 'note' }, z3Stops ? 'Empty: nothing was assumed before.' : 'None.')] : null,
         p.asked ? [
-          el('h4', {}, 'This side adds ', el('span', { class: 'badge bad', title: 'Z3 finds no values for which the path condition and this hold together, so the side is not explored' },
-            noAnswer ? 'unsat, or no answer in 15 s' : 'unsat')),
-          constraintRows([p.asked])] : null,
+          el('h4', {}, adds),
+          constraintRows([p.asked]),
+          el('p', { class: 'sv-answer' }, el('span', { class: 'badge bad' }, noAnswer ? 'unsat, or no answer in 15 s' : 'unsat'),
+            p.has && p.has.length ? ' together with the path condition' : ' on its own', `: Z3 does not explore this ${what}.`)] : null,
         p.decided ? el('p', { class: 'note' }, 'Z3 assumes nothing here: its path condition leaves this condition one value.') : null,
         z3Stops && !p.asked && !p.decided && p.has ? el('p', { class: 'note' }, 'Z3 has no such state: what the range solver adds here cannot hold with its path condition' + (noAnswer ? ', or Z3 had no answer in 15 s.' : '.')) : null,
         p.adds && p.adds.length ? [el('h4', {}, `The ${SOLVER[p.by]} adds`), constraintRows(p.adds)] : null,
@@ -1565,7 +1575,7 @@
     const solverSection = (id) => {
       const r = solverResult();
       return (r ? r.parts : []).filter((p) => partHere(p).id === id).map((p) => [
-        el('h4', {}, p.by === shown ? partTitle(p) : `The ${SOLVER[p.by]} takes one more side from here`),
+        el('h4', {}, p.by === shown ? partTitle(p) : `The ${SOLVER[p.by]} takes one more branch from here`),
         el('div', { class: 'mono z3-point' }, pointText(p.point)),
         partDetails(p)]);
     };
@@ -1601,7 +1611,7 @@
           el('ol', { class: 'steps mono sv-parts' }, list.map(([p, i]) => el('li', { class: i === sv.sel ? 'cur' : '', onclick: () => go(i) },
             partHere(p).name || '?', '  ', pointCode(p.point) || p.point.kind,
             el('div', { class: 'how' }, [p.point.location ? `line ${p.point.location.line}` : null, p.nodes !== undefined ? count(p.nodes, 'node') : null,
-              p.reports ? count(p.reports, 'report') : null].filter(Boolean).join(' · '))))),
+              p.reports ? count(p.reports, 'report node') : null].filter(Boolean).join(' · '))))),
         ];
       };
       // Same paths, other counts: the states differ, so the nodes are merged and grouped differently.
@@ -1640,9 +1650,10 @@
           el('table', { class: 'sv-table' },
             el('tr', {}, el('th', {}), col('range'), col('z3')),
             row('Nodes', (x) => x.nodes, 'Nodes of the graph, as this tab counts and draws them'),
-            row('Exploded nodes', (x) => x.exploded, 'A node of the graph is a chain of exploded nodes with one state, named by the first and the last: #52-57'),
-            row('Only this solver', (x) => x.own, 'Nodes the other solver does not explore'),
-            row('Reports', (x) => x.reports.length),
+            row('Not explored by the other', (x) => x.own, 'Nodes only this solver explores: dashed in its graph'),
+            row('Exploded nodes', (x) => x.exploded),
+            el('tr', { class: 'sv-what' }, el('td', { colspan: 3 }, 'A node is a chain of exploded nodes with one state: the program points listed in it.')),
+            row('Reports', (x) => x.reports.length, 'Warnings clang printed'),
             r.runs.range.limits.length || r.runs.z3.limits.length ? row('Budget', (x) => (x.limits.length ? el('span', { class: 'warn' }, 'hit ' + x.limits.join(', ')) : 'within')) : null,
             row('Exploration', (x) => time(x.ms), 'Path exploration time, as clang measures it')),
           ['range', 'z3'].map((s) => (r.runs[s].ownReports.length
@@ -1655,7 +1666,7 @@
                 view ? legend([
                   'Graph',
                   r.own.length ? [lgBox('sv-own', 'Dashed'), `only the ${SOLVER[shown]} explores it`] : null,
-                  [lgBox('sv-first', 'Thick border'), r.parts.some((p) => p.by === shown) ? 'the first such node' : `the ${SOLVER[other]} takes one more side from here`],
+                  [lgBox('sv-first', 'Thick border'), r.parts.some((p) => p.by === shown) ? 'the first such node' : `the ${SOLVER[other]} takes one more branch from here`],
                 ].filter(Boolean)) : null,
                 places('range'), places('z3'),
               ]
