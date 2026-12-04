@@ -117,7 +117,9 @@ let solverRun: AbortController | undefined;
 
 /** The graph on screen goes: its dump, and a comparison with it. */
 function dropShownGraph() {
+  // The comparison's run is stopped and answers no one: the next graph can be compared at once.
   solverRun?.abort();
+  solverRun = undefined;
   if (shownGraph?.dotPath) {
     fs.rmSync(shownGraph.dotPath, { force: true });
   }
@@ -1749,11 +1751,14 @@ async function compareSolversOnScreen() {
   } catch (e) {
     const message = String((e as Error)?.message ?? e);
     output.appendLine(`${tag} ${message}`);
-    if (shownGraph === run || message !== 'cancelled') {
+    // A graph that was replaced has a new page state: nothing there waits for this run.
+    if (shownGraph === run) {
       panel.send(message === 'cancelled' ? { type: 'solverResult', cancelled: true } : { type: 'solverResult', error: message });
     }
   } finally {
-    solverRun = undefined;
+    if (solverRun === abort) {
+      solverRun = undefined;
+    }
   }
 }
 
@@ -2211,7 +2216,12 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     return;
   }
   if (msg.type === 'cancelSolvers') {
-    solverRun?.abort();
+    if (solverRun) {
+      solverRun.abort();
+    } else {
+      // Nothing is running any more: the page must not go on waiting for it.
+      InspectorPanel.current?.send({ type: 'solverResult', cancelled: true });
+    }
     return;
   }
   warnIfStale();

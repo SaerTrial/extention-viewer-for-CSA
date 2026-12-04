@@ -1608,8 +1608,8 @@
       const sameNote = (x) => {
         const a = x.runs.range;
         const b = x.runs.z3;
-        if (b.exploded > a.exploded) return ' Z3 has more exploded nodes on them: an assumption that changes no range still adds a formula to its state, so two paths that meet again for the range solver stay apart for Z3.';
-        if (a.exploded > b.exploded) return ' The range solver has more exploded nodes on them: two paths that meet again for Z3 have different states for the range solver.';
+        if (b.exploded > a.exploded) return ' Z3 has more exploded nodes on them. An assumption that changes no range still adds a formula to its state: that can make a node of its own, and can keep two paths apart that meet again for the range solver.';
+        if (a.exploded > b.exploded) return ' The range solver has more exploded nodes on them: its state changes where Z3\'s does not.';
         if (a.nodes !== b.nodes) return ' The exploded nodes are the same too. They are grouped differently: a node of the graph is a chain of them with one state, and the two solvers\' states change in other places.';
         return '';
       };
@@ -1830,7 +1830,7 @@
       lost.length ? chip('lost', 'warn', lost.length === 1 ? 'report not emitted' : 'reports not emitted',
         'Found on a path, but clang printed no warning. Click for the node and the reason.', lost.map((g) => g[0].node), (id) => toReport(id, false)) : null,
       eg.unloadedBytes ? null : solverBtn,
-      shown === 'z3' ? el('span', { class: 'badge set', title: 'This run had -analyzer-constraints=z3: every assumption was a question to Z3, and the states list formulas where the range solver has ranges' }, 'explored with Z3') : null,
+      shown === 'z3' ? el('span', { class: 'badge set', title: `This run had ${z3Flag}: every assumption was a question to Z3, and the states list formulas where the range solver has ranges` }, 'explored with Z3') : null,
     );
 
     let graphArea;
