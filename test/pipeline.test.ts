@@ -2776,7 +2776,7 @@ describe('Z3 as the solver', () => {
     assert.ok(p.headId && refined.own.includes(p.headId));
     assert.deepEqual([refined.runs.z3.reports, refined.runs.range.ownReports.length, refined.runs.z3.own], [[], 1, 0]);
     assert.ok(refined.runs.range.ms !== undefined && refined.runs.z3.ms !== undefined, 'both runs say how long the exploration took');
-    // From Z3's graph the same place is the node the range solver takes one more side from.
+    // From Z3's graph the same place is the node the range solver takes one more branch from.
     const back = (await compare('z3.c', 'z3_refined', 'z3'))!;
     assert.deepEqual([back.shown, back.own, back.parts.map((q) => [q.by, q.point.pretty, !!q.atId, q.headId])], ['z3', [], [['range', 'x + x == 50', true, undefined]]]);
     assert.deepEqual([back.runs.range.nodes, back.runs.z3.nodes], [refined.runs.range.nodes, refined.runs.z3.nodes]);
