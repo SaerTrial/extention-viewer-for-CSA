@@ -504,7 +504,7 @@ Host → webview:
 | `configDump` | `debug.ConfigDumper` output |
 | `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
 | `z3Running`, `z3Result` | *Check with Z3* on a report node: clang is running, then the `Z3Check` (verdict, and the warning in each run) |
-| `solverRunning`, `solverResult` | *Compare* in the *Z3 solver* panel: clang is running with the other solver, then the `SolverComparison`, or `error`, or `cancelled` |
+| `solverRunning`, `solverResult` | *Compare* in the *Constraint solver* panel: clang is running with the other solver, then the `SolverComparison`, or `error`, or `cancelled` |
 | `notes` | every note, placed on the views on screen, after a change |
 | `focus` | select a node on a tab (opening a note) |
 

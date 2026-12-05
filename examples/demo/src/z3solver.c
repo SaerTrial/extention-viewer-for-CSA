@@ -1,4 +1,4 @@
-/* Z3 as the solver (-analyzer-constraints=z3). To watch: Exploded graph, "Z3 solver", Compare. Needs a clang built with Z3. */
+/* Z3 as the solver (-analyzer-constraints=z3). To watch: Exploded graph, "Constraint solver", Compare. Needs a clang built with Z3. */
 
 /* 2 * v is never 7, which the range solver cannot tell: Z3 stops inside the inlined call. */
 static int odd_double(int v) {
