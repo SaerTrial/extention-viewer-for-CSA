@@ -34,7 +34,7 @@
     egWalk: null, // the Z3 crosscheck being walked: { report, at } (node ids)
     z3: { results: {}, running: {} }, // "Check with Z3" per report node
     z3Refresh: null, // set by the exploded graph tab: redraws the walk when a result arrives
-    // Exploded graph, "Z3 solver": the range solver and Z3 as the solver compared on the function on screen.
+    // Exploded graph, "Constraint solver": the range solver and Z3 as the solver compared on the function on screen.
     // open: the comparison is on (its panel when no node is selected, its marks in the graph); sel: the place chosen.
     solver: { open: false, running: null, result: null, error: null, sel: -1, toFocus: false },
     solverRefresh: null, // set by the exploded graph tab: redraws the panel and the marks
@@ -1628,7 +1628,7 @@
       S.selected.egraph = null;
       side.innerHTML = '';
       add(side,
-        el('h3', {}, 'Range solver and Z3 solver'),
+        el('h3', {}, 'Constraint solver'),
         legend([
           [el('b', {}, 'Range solver'), 'one range per symbol, so it cannot relate two expressions'],
           [el('b', {}, 'Z3 solver'), ['the path condition as formulas, and a question to Z3 at every assumption (', el('code', {}, z3Flag), ')']],
@@ -1818,7 +1818,7 @@
     const cut = Object.keys(pathEnds).filter((id) => !pathEnds[id].info);
     const cutLabels = [...new Set(cut.map((id) => pathEnds[id].label))];
     const lost = droppedReports(m);
-    const solverBtn = btn('Z3 solver', () => {
+    const solverBtn = btn('Constraint solver', () => {
       S.solver.open = true;
       solverBtn.classList.add('active');
       if (walkOf()) leaveWalk();

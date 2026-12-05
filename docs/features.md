@@ -496,9 +496,9 @@ condition hold together? A branch Z3 finds no values for is not explored, so
 there is no node to report on. (The [crosscheck](#z3-crosscheck) explores with
 the range solver and asks Z3 once, for a finished report.)
 
-*Z3 solver* in the toolbar puts the two side by side. *Compare* explores the
-function once more with the other solver, with the checkers and options of the
-run on screen, and lines up the two graphs:
+*Constraint solver* in the toolbar puts the two side by side. *Compare*
+explores the function once more with the other solver, with the checkers and
+options of the run on screen, and lines up the two graphs:
 
 ![The range solver's graph of z3_refined compared with Z3's: five dashed nodes only the range solver explores, from the node where x + x == 50 is assumed true down to the division by zero](images/z3-solver.png)
 

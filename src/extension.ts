@@ -1687,7 +1687,7 @@ async function z3Check(node: string) {
 }
 
 /**
- * Exploded graph tab, "Z3 solver": explore the function on screen once more with
+ * Exploded graph tab, "Constraint solver": explore the function on screen once more with
  * the other solver (Z3 as the solver for a range solver's graph, and the other
  * way round), and show where the two runs part.
  */
