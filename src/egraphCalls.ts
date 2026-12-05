@@ -416,7 +416,9 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
  */
 export function ctuLoadedSources(output: string): string[] {
   const out = new Set<string>();
-  for (const m of output.matchAll(/^CTU loaded AST file: (.+?)\s*$/gm)) {
+  // Not only at the start of a line: with -analyzer-display-progress the first one of a function
+  // follows "ANALYZE (Path, …): file function" on the same line.
+  for (const m of output.matchAll(/CTU loaded AST file: (.+?)\s*$/gm)) {
     out.add(m[1].replace(/\.ast$/, ''));
   }
   return [...out];

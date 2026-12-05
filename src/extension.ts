@@ -12,13 +12,14 @@ import {
   clearAdaptCache,
   compileEntryCommand,
   compileFlagsFor,
+  egraphRunOptions,
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
 import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps';
-import { CtuIndex, buildCtuIndex, readCtuIndex } from './ctu';
+import { CtuIndex, buildCtuIndex, readCtuIndex, sourcesNotInIndex } from './ctu';
 import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
 import { installStamp, staleInstall, Stale } from './install';
@@ -659,6 +660,7 @@ function gapContext(
   const index = dir ? ctuIndexAt(dir, fo.analyzerConfig['ctu-index-name']) : undefined;
   const major = llvmMajor(tc.clangVersion);
   const mismatches = new Map<string, ReturnType<typeof compileMismatch>>();
+  const db = index && dir ? findCompileCommands(cfg) : undefined;
   return {
     top: fn?.replace(/\(.*$/, ''),
     frames,
@@ -670,6 +672,7 @@ function gapContext(
       on: fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true',
       dir: index ? dir : undefined,
       index,
+      notIndexed: db && dir ? sourcesNotInIndex(dir, db)?.length : undefined,
       loaded,
       importErrors,
       mismatch: (source) => {
@@ -915,8 +918,6 @@ function notifyWhenSlow(run: Inspection) {
 
 const GRAPH_RUN = 'exploded graph + path checkers';
 const FILE_RUN = 'whole file, default checkers (CTU imports)';
-/** Has clang print the time it spent on each function it analyzes. */
-const SHOW_TIME = '-analyzer-display-progress';
 const megabytes = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
 
 async function inspect(
@@ -930,13 +931,7 @@ async function inspect(
   const pathCheckers = pathCheckersFor(file);
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const fo = fileOptionsFor(file);
-  // The exploded-graph run also says how long the exploration took (for the comparison of the two solvers).
-  // With CTU, have the analyzer name the ASTs it loads: that tells which inlined calls it imported.
-  const egFo: FileOptions = {
-    ...fo,
-    cc1Args: fo.cc1Args.includes(SHOW_TIME) ? fo.cc1Args : [...fo.cc1Args, SHOW_TIME],
-    ...(fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true' ? { analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } } : {}),
-  };
+  const egFo = egraphRunOptions(fo);
   // A re-run of what the panel shows keeps those views until the new ones are complete.
   const onScreen = InspectorPanel.isOpen() && last?.uri.fsPath === file && last.fn === fn;
   last = { uri, fn };

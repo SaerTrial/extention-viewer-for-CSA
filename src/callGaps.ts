@@ -304,6 +304,8 @@ export interface GapContext {
     /** Where the index is (ctu-dir), for the option that turns CTU on. */
     dir?: string;
     index?: CtuIndex;
+    /** How many sources of compile_commands.json the index was built without (sourcesNotInIndex). */
+    notIndexed?: number;
     /** Sources whose AST CTU loaded in this run (ctuLoadedSources). */
     loaded: string[];
     importErrors: CtuImportError[];
@@ -422,7 +424,7 @@ export function explainCall(site: EGraphCallSite, ctx: GapContext): CallReason |
         return {
           kind: 'ctu-threshold',
           callee: name,
-          text: `its body is in ${src}, which CTU did not load: ${key}=${limit} translation units were already imported`,
+          text: `its body is in ${src}, which CTU did not load: it had already loaded ${limit} translation unit${limit === 1 ? '' : 's'}, the limit (${key}=${limit})`,
           fixes: [{ option: key, value: String(Math.max(limit * 4, 32)) }],
         };
       }
@@ -517,13 +519,19 @@ export function explainCall(site: EGraphCallSite, ctx: GapContext): CallReason |
   }
 
   const checked = ctx.ctu.index ? "this file's functions and the CTU index" : "this file's functions";
+  // An index older than the project: the body may be in a file it does not have yet.
+  const added = ctx.ctu.index ? ctx.ctu.notIndexed ?? 0 : 0;
   return {
     kind: 'no-body',
     callee: name,
     text:
       `no body found in ${checked}` +
-      (ctx.ctu.index ? ': a library function, or a file that is not in compile_commands.json' : '; if it is defined in another file, build the CTU index'),
-    action: ctx.ctu.index ? undefined : 'buildCtu',
+      (!ctx.ctu.index
+        ? '; if it is defined in another file, build the CTU index'
+        : added
+          ? `; the index was built without ${added} file${added === 1 ? '' : 's'} that compile_commands.json has now`
+          : ': a library function, or a file that is not in compile_commands.json'),
+    action: !ctx.ctu.index || added ? 'buildCtu' : undefined,
   };
 }
 

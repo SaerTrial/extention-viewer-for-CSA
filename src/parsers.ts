@@ -434,7 +434,7 @@ export interface Diagnostic {
 export function parseClangDiagnostics(text: string): Diagnostic[] {
   const out: Diagnostic[] = [];
   const re = /^(.*?):(\d+):(\d+): (warning|error|fatal error|note|remark): (.*?)(?: \[([\w.,-]+)\])?$/;
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of progressLines(text)) {
     const m = re.exec(line);
     if (m) {
       out.push({
@@ -504,7 +504,7 @@ export function ctuImportErrors(diags: Diagnostic[]): CtuImportError[] {
  */
 export function unlocatedErrors(text: string): { message: string; count: number }[] {
   const seen = new Map<string, number>();
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of progressLines(text)) {
     // "error: ...", "fatal error: ...", "clang-18: error: ..." but not "file.c:3:4: error: ..."
     const m = /^(?:[^\s:]+: )?(?:fatal )?error: (.+)$/.exec(line.trim());
     if (m) {
@@ -512,6 +512,61 @@ export function unlocatedErrors(text: string): { message: string; count: number 
     }
   }
   return [...seen].map(([message, count]) => ({ message, count }));
+}
+
+/**
+ * The lines of clang's output, with what clang printed while it explored a
+ * function on lines of its own. With `-analyzer-display-progress` clang prints
+ * `ANALYZE (Path, …): file function` when it starts a function and ends the line
+ * only when it is done (` : 1.6 ms`). Whatever it prints in between (a CTU
+ * import error, `CTU loaded AST file: …`) starts on that line, and the time
+ * comes after it on a line of its own. Here the first is split off and the time
+ * is back behind the function.
+ */
+export function progressLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (!text.includes('ANALYZE')) {
+    return lines;
+  }
+  const head = /^(ANALYZE(?: \([^)]*\))?: )(.+)$/;
+  const timed = / : [\d.]+ ms$/;
+  // "file function" of every complete line: the syntax pass names each function before the path pass.
+  const known = new Set<string>();
+  for (const l of lines) {
+    const m = head.exec(l);
+    if (m && timed.test(m[2])) {
+      known.add(m[2].replace(timed, ''));
+    }
+  }
+  const out: string[] = [];
+  let open = -1; // index in `out` of a function line that waits for its time
+  for (const l of lines) {
+    const m = head.exec(l);
+    if (m) {
+      open = -1;
+      if (!timed.test(l)) {
+        let name = '';
+        for (const k of known) {
+          if (k.length > name.length && m[2].startsWith(k)) {
+            name = k;
+          }
+        }
+        // No complete line names the function: "CTU loaded AST file" still says where its line ends.
+        const at = name ? m[1].length + name.length : l.indexOf('CTU loaded AST file: ');
+        if (at > 0 && at < l.length) {
+          open = out.length;
+          out.push(l.slice(0, at), l.slice(at));
+          continue;
+        }
+      }
+    } else if (open >= 0 && /^ : [\d.]+ ms$/.test(l)) {
+      out[open] += l;
+      open = -1;
+      continue;
+    }
+    out.push(l);
+  }
+  return out;
 }
 
 /**
@@ -568,7 +623,7 @@ export function analyzedFunctionFiles(text: string): Record<string, string> {
  * line. (With ipa=none, clang 18 prints that line without the mode, broken in two.)
  */
 export function analysisTimeMs(text: string, fn: string): number | undefined {
-  const lines = text.split(/\r?\n/);
+  const lines = progressLines(text);
   const timer = lines.find((l) => /\bPath exploration time\s*$/.test(l));
   if (timer) {
     // Columns: [user] [system] [user+system] wall, each "0.0024 ( 94.4%)"; wall is always last.

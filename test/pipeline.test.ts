@@ -14,6 +14,7 @@ import {
   compileFlagsFor,
   crossTarget,
   differentTarget,
+  egraphRunOptions,
   filterCompileFlags,
   rejectedFlags,
   splitCommand,
@@ -24,7 +25,7 @@ import { installStamp, newerInstall, parseInstallDir, staleInstall } from '../sr
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
-import { buildCtuIndex, parseCtuIndex, readCtuIndex, usrName, type CtuIndex } from '../src/ctu';
+import { buildCtuIndex, parseCtuIndex, readCtuIndex, sourcesNotInIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, reportWarnings, systemHeaderTest, tagChecker } from '../src/pathEnds';
@@ -54,6 +55,7 @@ import {
   parsePrintStateDumps,
   parseStats,
   parseTrace,
+  progressLines,
   splitCallGraphNames,
   unlocatedErrors,
 } from '../src/parsers';
@@ -1421,6 +1423,39 @@ describe('calls in the exploded graph', () => {
     assert.equal(isCtuSource('/p/src/report.c', '/p', loaded), false);
     assert.equal(isCtuSource('/p/src/table.c', '/p', []), false);
   });
+
+  it('reads what clang printed behind a progress line that has no end yet', () => {
+    // -analyzer-display-progress: the line of a function ends only when clang is done with it.
+    const out = [
+      'ANALYZE (Syntax): /p/a.cpp f(int) : 0.0 ms',
+      'ANALYZE (Syntax): /p/a.cpp g(int) : 0.1 ms',
+      'ANALYZE (Path,  Inline_Regular): /p/a.cpp g(int)CTU loaded AST file: ast/p/lib1.cpp.ast',
+      'CTU loaded AST file: ast/p/lib2.cpp.ast',
+      ' : 60.5 ms',
+      'ANALYZE (Path,  Inline_Regular): /p/a.cpp f(int)/p/lib2.cpp:14:9: error: cannot import unsupported AST node CXXParenListInitExpr',
+      '   14 |   Pair p(a, 0);',
+      ' : 2.5 ms',
+      "ANALYZE (Path,  Inline_Regular): /p/a.cpp h()error: error opening 'externalDefMap.txt': required by the CrossTU functionality",
+      '',
+    ].join('\n');
+    assert.deepEqual(ctuLoadedSources(out), ['ast/p/lib1.cpp', 'ast/p/lib2.cpp'], 'the first one of a function too');
+    assert.deepEqual(progressLines(out).slice(2, 8), [
+      'ANALYZE (Path,  Inline_Regular): /p/a.cpp g(int) : 60.5 ms',
+      'CTU loaded AST file: ast/p/lib1.cpp.ast',
+      'CTU loaded AST file: ast/p/lib2.cpp.ast',
+      'ANALYZE (Path,  Inline_Regular): /p/a.cpp f(int) : 2.5 ms',
+      '/p/lib2.cpp:14:9: error: cannot import unsupported AST node CXXParenListInitExpr',
+      '   14 |   Pair p(a, 0);',
+    ]);
+    assert.deepEqual(ctuImportErrors(parseClangDiagnostics(out)), [{ node: 'CXXParenListInitExpr', file: '/p/lib2.cpp', line: 14, column: 9, count: 1 }]);
+    assert.deepEqual([analysisTimeMs(out, 'g(int)'), analysisTimeMs(out, 'f(int)')], [60.5, 2.5]);
+    // h() has no complete line (no syntax pass named it): its line stays as it is.
+    assert.deepEqual(unlocatedErrors(out), []);
+    const named = out.replace('ANALYZE (Syntax): /p/a.cpp g(int) : 0.1 ms', 'ANALYZE (Syntax): /p/a.cpp g(int) : 0.1 ms\nANALYZE (Syntax): /p/a.cpp h() : 0.0 ms');
+    assert.deepEqual(unlocatedErrors(named), [{ message: "error opening 'externalDefMap.txt': required by the CrossTU functionality", count: 1 }]);
+    // Output without progress lines is left alone.
+    assert.deepEqual(progressLines('a\nb : 1.0 ms\n'), ['a', 'b : 1.0 ms', '']);
+  });
 });
 
 describe('why a call was not inlined', () => {
@@ -1692,6 +1727,114 @@ describe('why a call was not inlined', () => {
     assert.deepEqual(heap!.map((r) => [r.kind, r.info, r.callee]), [['allocator', true, 'operator new']]);
     const cross = await calls('cross_tu(int)');
     assert.deepEqual(cross!.map((r) => [r.kind, r.callee]), [['no-body', 'geo::scale']]);
+  });
+});
+
+describe('the CTU import limit', () => {
+  // examples/demo/src/ctu_limit.cpp calls into nine files; CTU loads ctu-import-cpp-threshold = 8 for one C++ file.
+  const demo = path.join(root, 'examples', 'demo', 'src');
+  const stage = (n: number) => `ctu_limit/stage${n}.cpp`;
+  const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+  let dir: string;
+  let limitRunner: ClangRunner;
+  let ctuDir: string;
+  let db: string;
+  let index: CtuIndex | undefined;
+
+  const writeDb = (name: string, stages: number) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(['ctu_limit.cpp', ...upTo(stages).map(stage)].map((f) => ({ directory: demo, file: f, arguments: ['c++', '-std=c++17', '-c', f] }))));
+    return file;
+  };
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(work, 'ctu-limit-'));
+    db = writeDb('compile_commands.json', 9);
+    limitRunner = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: db, workspaceRoots: [dir], timeoutMs: 60_000 });
+    ctuDir = path.join(dir, 'ctu');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: db, ctuDir, jobs: 2 });
+    index = res.toolMissing ? undefined : readCtuIndex(ctuDir);
+  });
+  after(() => limitRunner?.dispose());
+
+  /** ctu_limit() run and explained the way the panel does it, with the index in `at`. */
+  async function limit(t: TestContext, config: Record<string, string> = {}, at = ctuDir) {
+    if (!index) {
+      t.skip('set CSA_EXTDEF to build a CTU index');
+      return undefined;
+    }
+    const file = path.join(demo, 'ctu_limit.cpp');
+    const fo = egraphRunOptions({ analyzerConfig: { 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': at, ...config }, cc1Args: [], extraArgs: [] });
+    const r = await limitRunner.runExplodedGraph(file, 'ctu_limit(int)', false, fo);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const loaded = ctuLoadedSources(r.stderr);
+    const calls = egraphCalls(parseExplodedGraphDot(dot), { top: 'ctu_limit', foreign: (f) => isCtuSource(f, r.cwd, loaded) });
+    const reasons = explainCalls(calls.sites, {
+      top: 'ctu_limit',
+      frames: calls.frames,
+      edges: parseCallGraphDump(text(await limitRunner.runDebugChecker(file, 'debug.DumpCallGraph'))).edges,
+      bodies: parseAnalyzedFunctions(text(await limitRunner.listFunctions(file))),
+      config: fo.analyzerConfig,
+      cxx: true,
+      ctu: { on: true, dir: at, index: readCtuIndex(at), notIndexed: sourcesNotInIndex(at, db)?.length, loaded, importErrors: [] },
+    });
+    return {
+      loaded: loaded.map((f) => path.basename(f)),
+      imported: calls.frames.filter((f) => f.foreign).map(frameName),
+      reasons: Object.values(reasons),
+      div0: parseClangDiagnostics(r.stderr).filter((d) => d.checker === 'core.DivideZero').length,
+      stderr: r.stderr,
+    };
+  }
+
+  it('leaves out the ninth file at the default, and clang says nothing about it', async (t) => {
+    const r = await limit(t);
+    if (!r) return;
+    assert.match(r.stderr, /ctu_limit\(int\)CTU loaded AST file: /, 'the first one follows the progress line');
+    assert.deepEqual(r.loaded, upTo(8).map((n) => `stage${n}.cpp`));
+    assert.deepEqual(r.imported, upTo(8).map((n) => `stage${n}`), 'every inlined stage is marked as CTU, the first too');
+    assert.deepEqual(r.reasons.map((x) => [x.kind, x.callee, x.text, x.fixes]), [[
+      'ctu-threshold',
+      'stage9',
+      'its body is in stage9.cpp, which CTU did not load: it had already loaded 8 translation units, the limit (ctu-import-cpp-threshold=8)',
+      [{ option: 'ctu-import-cpp-threshold', value: '32' }],
+    ]]);
+    assert.equal(r.div0, 0, 'the divisor is unknown');
+    assert.doesNotMatch(r.stderr, /stage9|threshold/);
+  });
+
+  it('finds the division by zero once the limit is 9', async (t) => {
+    const r = await limit(t, { 'ctu-import-cpp-threshold': '9' });
+    if (!r) return;
+    assert.deepEqual([r.loaded.length, r.imported.length, r.reasons.length, r.div0], [9, 9, 0, 1]);
+    const set = await limit(t, { 'ctu-import-cpp-threshold': '32' });
+    assert.deepEqual([set!.imported.length, set!.reasons.length, set!.div0], [9, 0, 1], 'the value the Set button saves');
+    const two = await limit(t, { 'ctu-import-cpp-threshold': '2' });
+    assert.deepEqual([two!.loaded, two!.reasons.map((x) => x.kind)], [['stage1.cpp', 'stage2.cpp'], Array(7).fill('ctu-threshold')]);
+  });
+
+  it('says so when the index is older than compile_commands.json', async (t) => {
+    if (!index) {
+      t.skip('set CSA_EXTDEF to build a CTU index');
+      return;
+    }
+    assert.deepEqual(sourcesNotInIndex(ctuDir, db), []);
+    // An index from before stage9.cpp was added to the project.
+    const before9 = path.join(dir, 'ctu-old');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: writeDb('old.json', 8), ctuDir: before9, jobs: 2 });
+    assert.deepEqual(res.failures, []);
+    assert.deepEqual(sourcesNotInIndex(before9, db), [path.join(demo, stage(9))]);
+    const r = await limit(t, {}, before9);
+    if (!r) return;
+    assert.deepEqual(r.reasons.map((x) => [x.kind, x.callee, x.text, x.action]), [[
+      'no-body',
+      'stage9',
+      "no body found in this file's functions and the CTU index; the index was built without 1 file that compile_commands.json has now",
+      'buildCtu',
+    ]]);
+    // An index something else made keeps no list of its sources: nothing to compare.
+    fs.rmSync(path.join(before9, 'db'), { recursive: true });
+    assert.equal(sourcesNotInIndex(before9, db), undefined);
   });
 });
 

@@ -353,9 +353,10 @@ this file and re-runs.
 | --- | --- | --- |
 | The body is in another file and CTU is off | *its body is in lib.cpp; CTU is off for this file* | *Set* turns CTU on for this file |
 | No body in this file, no CTU index | *no body found in this file's functions* | *Build CTU index* |
+| No body in this file or the index, and the project has files the index was built without | *the index was built without 10 files that compile_commands.json has now* | *Build CTU index* |
 | CTU's importer can't import the body | *CTU could not import its body from lib.cpp: clang's ASTImporter doesn't support CXXParenListInitExpr*, with the place | nothing in the options: a newer clang, or different code |
 | The other file is compiled with another C++ standard, as C instead of C++, or for another target | *old.cpp is compiled with -std=c++14, this file with -std=c++20* | compile both the same way; clang says nothing about this |
-| CTU already imported from as many files as it may | *ctu-import-cpp-threshold=8 translation units were already imported* | `ctu-import-cpp-threshold` / `ctu-import-threshold` |
+| CTU already loaded as many other files as it may | *its body is in stage9.cpp, which CTU did not load: it had already loaded 8 translation units, the limit (ctu-import-cpp-threshold=8)* | *Set* raises `ctu-import-cpp-threshold` (C: `ctu-import-threshold`) |
 | A method of a standard container | *not inlined while c++-container-inlining=false* | `c++-container-inlining=true` |
 | A variadic function | *the analyzer never inlines a variadic function* | nothing |
 | A call through a pointer with an unknown target | *its target is not known on this path* | nothing |
@@ -806,6 +807,15 @@ shows these as a warning of their own, *CTU import failed at N places*, not as
 compile errors of the file you opened and not as reports, and
 [Calls that were not inlined](#calls-that-were-not-inlined) names the call each
 one cost.
+
+For one file CTU loads at most `ctu-import-cpp-threshold` other translation
+units (8; for C `ctu-import-threshold`, 24), in the order the analyzer reaches
+the calls, and clang prints nothing when it leaves a file out. `ctu_limit` in
+the demo's `src/ctu_limit.cpp` calls into nine files: eight calls are inlined,
+the ninth is not, and its row in *Calls* names the limit. *Set* raises it for
+this file, and the re-run finds the division by zero behind the ninth call.
+
+![Exploded graph of ctu_limit: stage1 to stage8 inlined by CTU, stage9 not inlined because of ctu-import-cpp-threshold=8](images/ctu-limit.png)
 
 ## Working over SSH
 
