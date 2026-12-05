@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { panelGroup, rememberPanelGroup } from './panelPlace';
 import type { FileOptions } from './clangRunner';
 import type { DebugCheckerCoverage } from './debugCheckers';
 import type { AnalyzerConfigOption, OptionSet } from './options';
@@ -196,12 +197,17 @@ export class InspectorPanel {
       return InspectorPanel.current;
     }
     const media = vscode.Uri.joinPath(InspectorPanel.ctx.extensionUri, 'media');
+    // A new panel opens in the editor group the last one was in: with the code the first time, and from
+    // then on wherever the user dragged it, also after it was closed or the window reloaded.
+    const memory = InspectorPanel.ctx.globalState;
     const panel = vscode.window.createWebviewPanel(
       'csaInspector',
       'CSA Inspector',
-      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+      { viewColumn: panelGroup(memory) as vscode.ViewColumn, preserveFocus: true },
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] },
     );
+    rememberPanelGroup(memory, panel.viewColumn);
+    panel.onDidChangeViewState((e) => rememberPanelGroup(memory, e.webviewPanel.viewColumn));
     InspectorPanel.current = new InspectorPanel(panel, media, onMessage);
     return InspectorPanel.current;
   }
@@ -279,9 +285,8 @@ export class InspectorPanel {
 
   /**
    * Bring the open panel to the front of the editor group the user has it in.
-   * Only a new panel opens `Beside`: that means beside the active editor, and
-   * after a click in the panel that is the panel itself, so every pick moved
-   * it to a new group on its right.
+   * It is never opened again in the active group or beside it: after a click
+   * in the panel the active editor is the panel itself.
    */
   private toFront(preserveFocus: boolean) {
     if (this.panel.visible && preserveFocus) {

@@ -61,6 +61,7 @@ binary.
 | `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH, in the usual install places and in LLVM folders unpacked by hand (home directory, `/opt`, `/usr/local`), each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |
 | `src/panel.ts` | The single webview panel, its HTML and CSP, the message queue, and the `InspectorModel` type that the webview renders |
+| `src/panelPlace.ts` | The editor group a new panel opens in: with the code the first time, then the group the panel was in last (kept in `globalState`) |
 | `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
 | `media/deps.js` | The data dependency graph in the webview: edge labels, the backward slice, the dot of the whole graph or of one slice (node ids `dd-<block>.<element>`). A plain script the tests load too |
 | `media/main.css` | Webview styles, using VS Code theme variables |

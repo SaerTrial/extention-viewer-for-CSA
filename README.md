@@ -64,8 +64,8 @@ own rules, cross builds.
    `new_compile_commands.json`.
 
 2. Open `inflate.c`, put the cursor in `updatewindow` (line 368) and press
-   `Ctrl+Alt+I` (`Cmd+Alt+I` on macOS). The panel opens beside the code on the
-   file's call graph, with `updatewindow` selected:
+   `Ctrl+Alt+I` (`Cmd+Alt+I` on macOS). The panel opens on the file's call
+   graph, with `updatewindow` selected:
 
    ![Call graph of inflate.c with updatewindow selected](docs/images/callgraph.png)
 
