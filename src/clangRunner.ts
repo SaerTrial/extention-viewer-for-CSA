@@ -26,6 +26,22 @@ export interface FileOptions {
   checkers?: string[];
 }
 
+/** Has clang print the time it spent on each function it analyzes. */
+export const SHOW_TIME = '-analyzer-display-progress';
+
+/**
+ * The options of the exploded graph run of the panel: what the file has, and clang also says how
+ * long the exploration took (for the comparison of the two solvers). With CTU on it names the ASTs
+ * it loads, which tells the inlined calls it imported.
+ */
+export function egraphRunOptions(fo: FileOptions): FileOptions {
+  return {
+    ...fo,
+    cc1Args: fo.cc1Args.includes(SHOW_TIME) ? fo.cc1Args : [...fo.cc1Args, SHOW_TIME],
+    ...(fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true' ? { analyzerConfig: { ...fo.analyzerConfig, 'display-ctu-progress': 'true' } } : {}),
+  };
+}
+
 export interface RunResult {
   args: string[];
   cwd: string;

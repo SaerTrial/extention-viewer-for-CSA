@@ -226,6 +226,20 @@ export function parseCtuIndex(text: string): CtuIndex {
   return new CtuIndex(defs);
 }
 
+/**
+ * The sources of `compileCommands` the index in `ctuDir` was built without: files the project got
+ * since. buildCtuIndex() keeps the commands it used in db/; for an index something else made, undefined.
+ */
+export function sourcesNotInIndex(ctuDir: string, compileCommands: string): string[] | undefined {
+  const sources = (file: string) => new Set(readCompileCommands(file).map((e) => path.resolve(e.directory, e.file)));
+  try {
+    const indexed = sources(path.join(ctuDir, 'db', 'compile_commands.json'));
+    return [...sources(compileCommands)].filter((f) => !indexed.has(f));
+  } catch {
+    return undefined;
+  }
+}
+
 /** The index in `ctuDir`, or undefined when there is none. */
 export function readCtuIndex(ctuDir: string, indexName = 'externalDefMap.txt'): CtuIndex | undefined {
   try {

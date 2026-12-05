@@ -75,9 +75,9 @@ fi
 {
   echo "["
   first=1
-  for f in "$target"/src/*.c "$target"/src/*.cpp; do
+  for f in "$target"/src/*.c "$target"/src/*.cpp "$target"/src/*/*.cpp; do
     [ -e "$f" ] || continue
-    rel="src/$(basename "$f")"
+    rel="${f#"$target"/}"
     case "$f" in
       */gaps*.cpp) args="\"c++\", \"-std=c++20\"" ;;
       *.cpp) args="\"c++\", \"-std=c++17\"" ;;

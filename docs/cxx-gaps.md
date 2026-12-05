@@ -38,7 +38,7 @@ reason, see [Calls that were not inlined](features.md#calls-that-were-not-inline
 | Methods of standard containers and their iterators (`std::vector`, `std::string`, `std::map`) | Not inlined while `c++-container-inlining=false`. `v[5]` on a vector of three is not reported, with inlining on either (`vec_oob`). | `c++-container-inlining=true` |
 | Constructors and destructors of objects the analyzer did not model: some temporaries, array elements, `std::default_delete` in a `unique_ptr` | Evaluated without inlining. | nothing |
 | A virtual call on an object of unknown dynamic type | One path inlines the method of the static type, one does not (`virtual_unknown`). | `ipa` |
-| A function defined in another file | Needs CTU. CTU's importer rejects `CXXParenListInitExpr`, concepts and `requires` (libstdc++'s `<compare>` has them under C++20), and silently refuses a body compiled with another C++ standard (`t_paren_init`, `t_requires`, `t_old`). | a newer clang, the same `-std` for both files |
+| A function defined in another file | Needs CTU. CTU's importer rejects `CXXParenListInitExpr`, concepts and `requires` (libstdc++'s `<compare>` has them under C++20), and silently refuses a body compiled with another C++ standard (`t_paren_init`, `t_requires`, `t_old`). For one C++ file it loads at most 8 other files and silently leaves the rest out (`ctu_limit` in the demo's `ctu_limit.cpp`). | a newer clang, the same `-std` for both files, `ctu-import-cpp-threshold` |
 | A variadic function, a call through a pointer of unknown target | Never inlined. | nothing |
 
 ## Bugs found, then not reported

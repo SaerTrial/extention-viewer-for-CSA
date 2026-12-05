@@ -267,7 +267,11 @@ but the first as a nested `subgraph cluster_f<k>` with the id `egf-<k>`.
 
 A frame is CTU's when its body is in a source whose AST clang loaded: the
 exploded graph run sets `display-ctu-progress=true` when CTU is on, and
-`ctuLoadedSources()` reads the `CTU loaded AST file:` lines. The index keeps an
+`ctuLoadedSources()` reads the `CTU loaded AST file:` lines. The run also has
+`-analyzer-display-progress`, and clang ends the line `ANALYZE (Path, …): file
+function` only when it is done with the function: the first thing it prints
+meanwhile (a `CTU loaded AST file:` line, an import error) is on that line.
+`progressLines()` splits it off for the parsers that read lines. The index keeps an
 AST at `<ctuDir>/ast/<absolute source path>.ast`, which is how
 `isCtuSource()` matches a body's file.
 
@@ -292,10 +296,14 @@ first:
    `compileMismatch()` of the two compile commands (C against C++, C++
    standards that fall in different buckets of the ones clang compares, 11 / 14
    / 17 / 20, or different `--target`), which clang rejects without a
-   diagnostic; the AST was not loaded (`display-ctu-progress`) and the import
-   threshold is reached; `cannot import unsupported AST node` errors of this
+   diagnostic; the AST was not loaded (`display-ctu-progress`) and as many are
+   loaded as the import threshold allows (clang itself says nothing then); `cannot import unsupported AST node` errors of this
    run (`ctuImportErrors()`), preferring the ones located in that source; a
    variadic definition (the USR's parameter list ends in `.`).
+   A name the index doesn't have: `sourcesNotInIndex()` compares
+   `compile_commands.json` with the commands the index was built from
+   (`<ctuDir>/db/compile_commands.json`), and the reason says when the project
+   has files the index was built without.
 4. **The standard library**: a method of a container class while
    `c++-container-inlining` is off; `c++-stdlib-inlining` off.
 5. **A body in this file** (the functions `-analyzer-display-progress` lists, or
