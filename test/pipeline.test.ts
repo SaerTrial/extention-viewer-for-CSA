@@ -63,6 +63,7 @@ import { controlMap, deriveDataDeps, type DataDeps } from '../src/dataDeps';
 import { bugPath, bugPathOrder, crosscheckModel, crosscheckWalk, stateRanges } from '../src/z3walk';
 import { checkWithZ3, Z3_EQCLASS, Z3_LIFTED, Z3_RLIMIT, Z3_TIMEOUT, type Z3CheckInput } from '../src/z3verdict';
 import { negateFormula, solverDiff, solverOf, stateConstraints, withSolver, type Solver, type SolverCut } from '../src/solverDiff';
+import { ACTIVE_GROUP, PANEL_GROUP_KEY, panelGroup, rememberPanelGroup } from '../src/panelPlace';
 import { compareSolverRuns, compareSolvers, NO_Z3_TEXT, type CompareSolversInput } from '../src/solverCompare';
 import { cfgBlockFingerprint, egraphNodeFingerprint, loadNotes, newNote, notesPath, resolveNote, saveNotes, type NoteContext } from '../src/notes';
 
@@ -3119,6 +3120,45 @@ describe('finding clang', () => {
     }
     assert.ok(found.found && path.isAbsolute(found.clang), found.clang);
     assert.ok(found.report.canAnalyze, JSON.stringify(found.report.problems));
+  });
+});
+
+describe('where the panel opens', () => {
+  const memory = (kept?: unknown) => {
+    const m = new Map<string, unknown>(kept === undefined ? [] : [[PANEL_GROUP_KEY, kept]]);
+    return { get: <T>(k: string) => m.get(k) as T | undefined, update: async (k: string, v: unknown) => void m.set(k, v), m };
+  };
+
+  it('opens with the code the first time, then in the group it was in last', () => {
+    assert.equal(ACTIVE_GROUP, -1, 'vscode.ViewColumn.Active');
+    assert.equal(panelGroup(undefined), ACTIVE_GROUP);
+    assert.equal(panelGroup(memory()), ACTIVE_GROUP);
+    assert.equal(panelGroup(memory(1)), 1, 'dragged into the group of the code');
+    assert.equal(panelGroup(memory(2)), 2, 'left beside it');
+    // Anything that is not an editor group: as if nothing was kept.
+    for (const odd of [0, -2, 10, 1.5, '2', null, {}]) {
+      assert.equal(panelGroup(memory(odd)), ACTIVE_GROUP, JSON.stringify(odd));
+    }
+  });
+
+  it('keeps the group the panel is in, and nothing while it has none', () => {
+    const m = memory();
+    rememberPanelGroup(m, undefined);
+    assert.equal(m.m.size, 0, 'not placed yet');
+    rememberPanelGroup(m, 2);
+    assert.equal(panelGroup(m), 2);
+    rememberPanelGroup(m, undefined);
+    rememberPanelGroup(m, -1);
+    assert.equal(panelGroup(m), 2, 'a hidden or unplaced panel changes nothing');
+    rememberPanelGroup(m, 1);
+    assert.equal(panelGroup(m), 1);
+    // No write when nothing changed.
+    let writes = 0;
+    const counting = { get: m.get, update: async (k: string, v: unknown) => { writes++; await m.update(k, v); } };
+    rememberPanelGroup(counting, 1);
+    rememberPanelGroup(counting, 3);
+    assert.deepEqual([writes, panelGroup(m)], [1, 3]);
+    rememberPanelGroup(undefined, 2);
   });
 });
 
