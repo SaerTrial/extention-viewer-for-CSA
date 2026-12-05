@@ -1665,7 +1665,7 @@
                 view ? legend([
                   'Graph',
                   r.own.length ? [lgBox('sv-own', 'Dashed'), `only the ${SOLVER[shown]} explores it`] : null,
-                  [lgBox('sv-first', 'Thick border'), r.parts.some((p) => p.by === shown) ? 'the first such node' : `the ${SOLVER[other]} takes one more branch from here`],
+                  [lgBox('sv-first', 'Thick border'), r.parts.some((p) => p.by === shown) ? `start of a branch only the ${SOLVER[shown]} explores` : `the ${SOLVER[other]} takes one more branch from here`],
                 ].filter(Boolean)) : null,
                 places('range'), places('z3'),
               ]
