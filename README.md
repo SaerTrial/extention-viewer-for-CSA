@@ -101,6 +101,24 @@ own rules, cross builds.
 If a view is empty or an error shows above the tabs, run **CSA Inspector: Check
 Toolchain**.
 
+## Compare analyzer options
+
+An analyzer option decides how deep the analysis goes, and one value can leave
+a bug in a blind spot without clang saying so. **Compare values** in the
+Options tab runs a function once for each value of an option and puts the runs
+side by side: exploded graph nodes, calls stepped into, reports.
+
+`ctu_limit` in the [examples](examples/demo/README.md) calls into nine other
+files, and for one C++ file CTU loads at most eight by default
+(`ctu-import-cpp-threshold`). With 1, 4 or 8 the analyzer reports nothing. With
+9 it steps into the ninth file and finds the division by zero behind it:
+
+![Compare values of ctu-import-cpp-threshold on ctu_limit: no report with 1, 4 and 8, a division by zero with 9](docs/images/compare-values.png)
+
+The **Exploded graph** tab names the call that was left out and the option that
+changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
+More in [Compare values](docs/features.md#compare-values).
+
 ## Documentation
 
 * [Features](docs/features.md): every view, per-file options and sharing them,

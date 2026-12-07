@@ -705,6 +705,14 @@ value clang uses now (from `debug.ConfigDumper`) is marked *current*. A value
 clang rejects shows its error. *Use for this file* saves a value and re-runs.
 Nothing is saved until then.
 
+`ctu-import-cpp-threshold` on `ctu_limit` of the demo (`src/ctu_limit.cpp`),
+with the values 1, 4, 8 and 9: the function calls into nine other files, the
+default is 8, and only 9 gets the analyzer into the ninth file and to the
+division by zero behind it. *Reports that differ from the current value* names
+the report each value adds or loses.
+
+![Compare values of ctu-import-cpp-threshold on ctu_limit: no report with 1, 4 and 8, a division by zero with 9](images/compare-values.png)
+
 Options are saved to `.vscode/csa-inspector.json`, so they can be versioned or
 edited by hand. Options for **this file** only apply when that file is analyzed:
 a loop option saved for `main.c` does nothing to a loop in `loops.c`, even if
