@@ -40,7 +40,7 @@ export function loadOptions(workspaceRoot: string): OptionsFile {
     return {};
   }
   try {
-    return JSON.parse(fs.readFileSync(p, 'utf8')) as OptionsFile;
+    return eachOptionSet(JSON.parse(fs.readFileSync(p, 'utf8')) as OptionsFile, liftFlagOptions);
   } catch (e) {
     throw new Error(`Could not parse ${p}: ${(e as Error).message}`);
   }
@@ -49,7 +49,119 @@ export function loadOptions(workspaceRoot: string): OptionsFile {
 export function saveOptions(workspaceRoot: string, opts: OptionsFile) {
   const p = optionsPath(workspaceRoot);
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, JSON.stringify(opts, null, 2) + '\n');
+  fs.writeFileSync(p, JSON.stringify(eachOptionSet(opts, lowerFlagOptions), null, 2) + '\n');
+}
+
+function eachOptionSet(opts: OptionsFile, f: (s: OptionSet) => OptionSet): OptionsFile {
+  return {
+    ...opts,
+    ...(opts.defaults ? { defaults: f(opts.defaults) } : {}),
+    ...(opts.files ? { files: Object.fromEntries(Object.entries(opts.files).map(([k, s]) => [k, f(s)])) } : {}),
+  };
+}
+
+// ---------- cc1 flags listed as options ----------
+
+/**
+ * cc1 flags with a value that the Options tab lists next to the analyzer-config
+ * options: clang has no -analyzer-config option for them. A set in memory keeps
+ * one under the flag's name in `analyzerConfig` ("-analyzer-max-loop": "8"), so
+ * that it is set, inherited and compared like any option. On disk and in a setup
+ * file it stays where clang's flags go and where a file written by hand has it:
+ * in `cc1Args` ("-analyzer-max-loop", "8").
+ */
+export const FLAG_OPTIONS: AnalyzerConfigOption[] = [
+  {
+    name: '-analyzer-max-loop',
+    type: 'unsigned',
+    defaultValue: '4',
+    description:
+      'The maximum number of times the analyzer will go through a loop: a path that enters a block more often is dropped. A -cc1 flag; clang has no -analyzer-config option for it.',
+  },
+  {
+    name: '-analyzer-inline-max-stack-depth',
+    type: 'unsigned',
+    defaultValue: '5',
+    description:
+      'Bound on stack depth while inlining: at this depth only small functions are still inlined. A -cc1 flag; clang has no -analyzer-config option for it.',
+  },
+];
+
+/** The listed cc1 flag of that name, with its default. */
+export function flagOption(name: string): AnalyzerConfigOption | undefined {
+  return FLAG_OPTIONS.find((o) => o.name === name);
+}
+
+/** An option with a value, as clang takes it: "max-nodes=1000", and "-analyzer-max-loop 8" for a listed cc1 flag. */
+export function optionText(name: string, value: string): string {
+  return name.startsWith('-') ? `${name} ${value}` : `${name}=${value}`;
+}
+
+/** `args` without the flag `name` ("-f", "v" or "-f=v"), and the value its last use gave. */
+function takeFlag(args: string[], name: string): { rest: string[]; value?: string } {
+  const rest: string[] = [];
+  let value: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && i + 1 < args.length) {
+      value = args[++i];
+    } else if (args[i].startsWith(name + '=')) {
+      value = args[i].slice(name.length + 1);
+    } else {
+      rest.push(args[i]);
+    }
+  }
+  return { rest, value };
+}
+
+/** A set as read from a file, for use in memory: the listed flags out of `cc1Args`, under their name in `analyzerConfig`. */
+export function liftFlagOptions(s: OptionSet): OptionSet {
+  let cc1Args = s.cc1Args ?? [];
+  const lifted: Record<string, string> = {};
+  for (const o of FLAG_OPTIONS) {
+    const { rest, value } = takeFlag(cc1Args, o.name);
+    if (value !== undefined) {
+      cc1Args = rest;
+      lifted[o.name] = value;
+    }
+  }
+  if (!Object.keys(lifted).length) {
+    return s;
+  }
+  const out: OptionSet = { ...s, analyzerConfig: { ...(s.analyzerConfig ?? {}), ...lifted }, cc1Args };
+  if (!cc1Args.length) {
+    delete out.cc1Args;
+  }
+  return out;
+}
+
+/** A set as it goes into a file: the listed flags out of `analyzerConfig`, at the end of `cc1Args`. */
+export function lowerFlagOptions(s: OptionSet): OptionSet {
+  const cfg = { ...(s.analyzerConfig ?? {}) };
+  let cc1Args = s.cc1Args ?? [];
+  let changed = false;
+  for (const o of FLAG_OPTIONS) {
+    if (!(o.name in cfg)) {
+      continue;
+    }
+    changed = true;
+    const value = String(cfg[o.name] ?? '').trim();
+    delete cfg[o.name];
+    cc1Args = takeFlag(cc1Args, o.name).rest;
+    if (value) {
+      cc1Args = [...cc1Args, o.name, value];
+    }
+  }
+  if (!changed) {
+    return s;
+  }
+  const out: OptionSet = { ...s, analyzerConfig: cfg, cc1Args };
+  if (!Object.keys(cfg).length) {
+    delete out.analyzerConfig;
+  }
+  if (!cc1Args.length) {
+    delete out.cc1Args;
+  }
+  return out;
 }
 
 export function fileKey(workspaceRoot: string, file: string): string {
@@ -137,7 +249,7 @@ export function makeSetup(set: OptionSet, clang?: string): { setup: SetupFile; l
   for (const n of PROJECT_BOUND_OPTIONS) {
     delete cfg[n];
   }
-  const options = cleanOptionSet({ ...set, analyzerConfig: cfg }) ?? {};
+  const options = lowerFlagOptions(cleanOptionSet({ ...set, analyzerConfig: cfg }) ?? {});
   return { setup: { csaInspectorSetup: 1, ...(clang ? { clang } : {}), options }, leftOut };
 }
 
@@ -187,7 +299,7 @@ export function parseSetup(text: string): { options: OptionSet; clang?: string }
     }
     options[key] = v.map((x) => String(x).trim()).filter(Boolean);
   }
-  const cleaned = cleanOptionSet(options);
+  const cleaned = cleanOptionSet(liftFlagOptions(options));
   if (!cleaned) {
     return { error: 'it sets no options' };
   }
@@ -216,7 +328,8 @@ export function fitSetup(imported: OptionSet, current: OptionSet | undefined, kn
     if (PROJECT_BOUND_OPTIONS.includes(k)) {
       continue;
     }
-    if (knownOptions && !knownOptions.has(k)) {
+    // A cc1 flag listed as an option is this extension's entry, not one of clang's lists.
+    if (knownOptions && !knownOptions.has(k) && !flagOption(k)) {
       fit.unknownOptions.push(k);
     } else {
       cfg[k] = v;
@@ -236,14 +349,21 @@ export function fitSetup(imported: OptionSet, current: OptionSet | undefined, kn
   return fit;
 }
 
-/** Render analyzer-config as cc1 flags, dropping empty values (empty = "use clang's default"). */
+/**
+ * Render analyzer-config as cc1 flags, dropping empty values (empty = "use clang's default").
+ * A name that starts with "-" is a cc1 flag with a value (FLAG_OPTIONS) and goes as that flag.
+ */
 export function analyzerConfigFlags(cfg: Record<string, string>): string[] {
   const out: string[] = [];
   for (const [k, v] of Object.entries(cfg)) {
     if (v === undefined || v === null || String(v).trim() === '') {
       continue;
     }
-    out.push('-analyzer-config', `${k}=${String(v).trim()}`);
+    if (k.startsWith('-')) {
+      out.push(k, String(v).trim());
+    } else {
+      out.push('-analyzer-config', `${k}=${String(v).trim()}`);
+    }
   }
   return out;
 }
@@ -359,11 +479,12 @@ export const FEATURED_GROUPS: { title: string; names: string[] }[] = [
       'c++-stdlib-inlining',
       'c++-container-inlining',
       'inline-lambdas',
+      '-analyzer-inline-max-stack-depth',
     ],
   },
   {
     title: 'Budget and exploration',
-    names: ['max-nodes', 'exploration_strategy', 'unroll-loops', 'widen-loops', 'max-symbol-complexity', 'graph-trim-interval'],
+    names: ['max-nodes', '-analyzer-max-loop', 'exploration_strategy', 'unroll-loops', 'widen-loops', 'max-symbol-complexity', 'graph-trim-interval'],
   },
   {
     title: 'Paths and reports',

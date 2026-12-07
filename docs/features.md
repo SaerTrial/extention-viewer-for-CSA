@@ -361,7 +361,7 @@ this file and re-runs.
 | A variadic function | *the analyzer never inlines a variadic function* | nothing |
 | A call through a pointer with an unknown target | *its target is not known on this path* | nothing |
 | A constructor or destructor of an object the analyzer did not model | *inlined only for an object the analyzer modeled* | nothing |
-| Has a body, still not inlined | *probably an inlining limit* (size, stack depth, how often) | `max-inlinable-size`, `analyzer-inline-max-stack-depth` |
+| Has a body, still not inlined | *probably an inlining limit* (size, stack depth, how often) | `max-inlinable-size`, `-analyzer-inline-max-stack-depth` |
 
 Reasons worded with *probably* are what is left after the checks that can be
 made from outside the analyzer: clang doesn't say why it did not inline a
@@ -379,7 +379,7 @@ go through them):
 | --- | --- | --- |
 | `throw` | exceptions are not modeled, and no path enters a `catch` block | nothing |
 | `typeid`, `noexcept(e)`, `co_await`, `__try`, an OpenMP directive | the engine has no transfer function for the statement | nothing |
-| the entrance of a block, tagged *Block count exceeded* | the block was entered more than `-analyzer-max-loop` times (4) on this path; inside an inlined call, the call is then evaluated again without inlining | *Set unroll-loops=true*, *Set widen-loops=true* |
+| the entrance of a block, tagged *Block count exceeded* | the block was entered more than `-analyzer-max-loop` times (4) on this path; inside an inlined call, the call is then evaluated again without inlining | *Set unroll-loops=true*, *Set widen-loops=true*, *Set -analyzer-max-loop 8* (twice the limit) |
 
 Grey is the analyzer working as intended: a report, a call that does not
 return, the null half of a pointer nothing is known about (dropped without a
@@ -671,9 +671,10 @@ descriptions across all sections. A long description is cut at three lines;
 click it for the rest. The usual knobs come first, by topic:
 
 * inlining: `mode`, `ipa`, `max-inlinable-size`, `ipa-always-inline-size`,
-  `max-times-inline-large`, `c++-inlining`, `c++-stdlib-inlining`, …
-* budget and exploration: `max-nodes`, `exploration_strategy`, `unroll-loops`,
-  `widen-loops`, `max-symbol-complexity`, `graph-trim-interval`
+  `max-times-inline-large`, `c++-inlining`, `c++-stdlib-inlining`, …,
+  `-analyzer-inline-max-stack-depth`
+* budget and exploration: `max-nodes`, `-analyzer-max-loop`, `exploration_strategy`,
+  `unroll-loops`, `widen-loops`, `max-symbol-complexity`, `graph-trim-interval`
 * paths and reports: `prune-paths`, `track-conditions`, `suppress-null-return-paths`,
   `suppress-inlined-defensive-checks`, `suppress-c++-stdlib`, `crosscheck-with-z3`, …
 * modeling: `eagerly-assume`, `support-symbolic-integer-casts`,
@@ -682,9 +683,14 @@ click it for the rest. The usual knobs come first, by topic:
   `ctu-import-cpp-threshold`, `ctu-max-nodes-pct`, `ctu-max-nodes-min`,
   `ctu-phase1-inlining`
 
+`-analyzer-max-loop` (how often one path may enter a block, 4 by default) and
+`-analyzer-inline-max-stack-depth` (5) are `-cc1` flags: clang has no
+`-analyzer-config` option for them. They are in the list like any option, with
+their dash, and can be [compared](#compare-values).
+
 Then come the rest of the analyzer options, the checker options, the checkers
 for the path-sensitive run, extra driver flags and extra `-cc1` flags (for
-example `-analyzer-inline-max-stack-depth=3`).
+example `-analyzer-purge=block`).
 
 Above the list, *Effective analyzer flags for this file* is what the saved
 options add to the clang command. *Show the config clang actually uses* runs
@@ -701,8 +707,9 @@ nodes, sinks, calls stepped into, reports (new or gone against the current
 value), blocks not reached, whether `max-nodes` or the block visit limit
 (`max-loop`) was hit, and the analysis time. Booleans and listed values are all
 tried by default; numbers get a few values around the default. The row for the
-value clang uses now (from `debug.ConfigDumper`) is marked *current*. A value
-clang rejects shows its error. *Use for this file* saves a value and re-runs.
+value clang uses now (from `debug.ConfigDumper`; for a `-cc1` flag the saved
+value, else clang's default) is marked *current*. A value clang rejects shows
+its error. *Use for this file* saves a value and re-runs.
 Nothing is saved until then.
 
 `ctu-import-cpp-threshold` on `ctu_limit` of the demo (`src/ctu_limit.cpp`),
@@ -712,6 +719,10 @@ division by zero behind it. *Reports that differ from the current value* names
 the report each value adds or loses.
 
 ![Compare values of ctu-import-cpp-threshold on ctu_limit: no report with 1, 4 and 8, a division by zero with 9](images/compare-values.png)
+
+`-analyzer-max-loop` on `after_loop` of the demo (`src/gaps.cpp`), with 4, 8
+and 11: the loop head is entered 11 times, so 4 and 8 drop the path there, and
+11 gets through the loop to the null dereference after it.
 
 Options are saved to `.vscode/csa-inspector.json`, so they can be versioned or
 edited by hand. Options for **this file** only apply when that file is analyzed:
@@ -726,7 +737,7 @@ a loop option saved for `main.c` does nothing to a loop in `loops.c`, even if
     "src/parser.c": {
       "analyzerConfig": { "max-inlinable-size": "50", "ipa": "inlining" },
       "checkers": ["core", "unix.Malloc", "debug.ExprInspection"],
-      "cc1Args": ["-analyzer-inline-max-stack-depth=3"],
+      "cc1Args": ["-analyzer-max-loop", "8"],
       "extraArgs": ["-DPARSER_DEBUG"]
     }
   }
@@ -735,6 +746,9 @@ a loop option saved for `main.c` does nothing to a loop in `loops.c`, even if
 
 Keys under `files` are paths relative to the workspace folder. A file's options
 are the defaults overlaid with its own entry; `checkers` replaces the list.
+`-analyzer-max-loop` and `-analyzer-inline-max-stack-depth` are saved in
+`cc1Args`, as the flag and then its value, whether set in the list or typed
+under *Extra -cc1 flags*.
 
 When analyzer options are set, clang runs with
 `-analyzer-config-compatibility-mode=false`, so an unknown option or a bad value
@@ -780,7 +794,7 @@ option set.
   "clang": "clang version 19.1.7",
   "options": {
     "analyzerConfig": { "ipa": "dynamic", "max-nodes": "500000", "prune-paths": "false" },
-    "cc1Args": ["-analyzer-inline-max-stack-depth=6"],
+    "cc1Args": ["-analyzer-inline-max-stack-depth", "6"],
     "checkers": ["core", "unix.Malloc", "debug.ExprInspection"]
   }
 }

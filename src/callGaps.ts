@@ -324,7 +324,7 @@ const DEFAULTS: Record<string, string> = {
   'ctu-import-cpp-threshold': '8',
   'ctu-phase1-inlining': 'small',
   'max-inlinable-size': '100',
-  'analyzer-inline-max-stack-depth': '5',
+  '-analyzer-inline-max-stack-depth': '5',
 };
 
 const baseName = (f: string) => f.replace(/^.*[\\/]/, '');
@@ -341,13 +341,13 @@ function limits(callee: string | undefined, where: string, depth: number, ctx: G
   if (variadic) {
     return { kind: 'variadic', callee, text: `${where}; it takes "...", and the analyzer never inlines a variadic function` };
   }
-  const maxDepth = Number(opt('analyzer-inline-max-stack-depth'));
+  const maxDepth = Number(opt('-analyzer-inline-max-stack-depth'));
   if (Number.isFinite(maxDepth) && depth + 1 >= maxDepth) {
     return {
       kind: 'limits',
       callee,
-      text: `${where}; probably the stack depth: ${depth + 1} calls deep here, and beyond analyzer-inline-max-stack-depth=${maxDepth} only small functions are inlined`,
-      fixes: [{ option: 'analyzer-inline-max-stack-depth', value: String(maxDepth * 2) }],
+      text: `${where}; probably the stack depth: ${depth + 1} calls deep here, and beyond -analyzer-inline-max-stack-depth ${maxDepth} only small functions are inlined`,
+      fixes: [{ option: '-analyzer-inline-max-stack-depth', value: String(maxDepth * 2) }],
     };
   }
   const size = opt('max-inlinable-size');

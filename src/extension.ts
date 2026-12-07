@@ -34,6 +34,7 @@ import {
   AnalyzerConfigOption,
   FEATURED_GROUPS,
   FEATURED_OPTIONS,
+  FLAG_OPTIONS,
   OptionSet,
   cleanOptionSet,
   describeOptionSet,
@@ -43,6 +44,7 @@ import {
   loadOptions,
   makeSetup,
   mergeOptionSets,
+  optionText,
   optionsPath,
   parseAnalyzerConfigHelp,
   parseSetup,
@@ -724,7 +726,7 @@ async function getConfigHelp(): Promise<AnalyzerConfigOption[]> {
   if (!configHelpCache) {
     const r = getRunner();
     const [analyzer, checkers] = await Promise.all([r.configHelp(), r.checkerOptionHelp()]);
-    const all = [...parseAnalyzerConfigHelp(analyzer), ...checkers.flatMap((t) => parseAnalyzerConfigHelp(t))];
+    const all = [...parseAnalyzerConfigHelp(analyzer), ...FLAG_OPTIONS, ...checkers.flatMap((t) => parseAnalyzerConfigHelp(t))];
     configHelpCache = all.filter((o, i) => all.findIndex((x) => x.name === o.name) === i);
   }
   return configHelpCache;
@@ -831,7 +833,7 @@ function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSu
     return undefined;
   }
   output.appendLine(
-    `[re-run ${path.basename(file)} :: ${fn}] options: ${ch.options.map((o) => `${o.name}=${o.after ?? '(default)'} (was ${o.before ?? '(default)'})`).join(', ') || 'same'}; ` +
+    `[re-run ${path.basename(file)} :: ${fn}] options: ${ch.options.map((o) => `${optionText(o.name, o.after ?? '(default)')} (was ${o.before ?? '(default)'})`).join(', ') || 'same'}; ` +
       `result: ${ch.results.join('; ') || 'same (' + ch.summary + ')'}`,
   );
   return ch;
@@ -1575,7 +1577,7 @@ async function compareOption(option: string, values: string[]) {
     });
     for (const r of result.rows) {
       output.appendLine(
-        `[compare ${path.basename(file)} :: ${fn}] ${option}=${r.value}${r.current ? ' (current)' : ''}: ` +
+        `[compare ${path.basename(file)} :: ${fn}] ${optionText(option, r.value)}${r.current ? ' (current)' : ''}: ` +
           `${r.nodes ?? '?'} nodes, ${r.sinks ?? '?'} sinks, ${r.reports.length} reports, ` +
           `${r.limits?.length ? 'hit ' + r.limits.join(', ') : 'within budget'}, ${r.ms ?? '?'} ms` +
           (r.error ? `, error: ${r.error}` : ''),

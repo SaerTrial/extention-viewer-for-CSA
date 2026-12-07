@@ -119,6 +119,8 @@
     vscode.postMessage(m);
   };
   const btn = (label, onclick, cls, title) => el('button', { class: cls, onclick, title }, label);
+  // An option with its value, as clang takes it: a cc1 flag in the option list ("-analyzer-max-loop") has the value after a space.
+  const optSet = (name, value) => (name.startsWith('-') ? `${name} ${value}` : `${name}=${value}`);
   const link = (label, onclick) => el('span', { class: 'link', onclick }, label);
   function reveal(loc) {
     if (loc) post({ type: 'reveal', file: loc.file, line: loc.line, column: loc.column });
@@ -604,7 +606,7 @@
     const c = m.changes;
     if (!c || S.changesDismissed === c) return null;
     const val = (v) => (v === undefined ? 'default' : v);
-    const opts = c.options.map((o) => el('code', {}, `${o.name}=${val(o.after)}`, el('span', { class: 'note' }, ` (was ${val(o.before)})`)));
+    const opts = c.options.map((o) => el('code', {}, optSet(o.name, val(o.after)), el('span', { class: 'note' }, ` (was ${val(o.before)})`)));
     return el('div', { class: 'alert info changes' },
       el('button', { class: 'close', title: 'Dismiss', onclick: () => { S.changesDismissed = c; render(); } }, '×'),
       el('div', {}, el('b', {}, `Re-ran ${c.functionName}`), ' ',
@@ -1947,7 +1949,7 @@
   }
   /** Buttons for analyzer options to try: each list is one choice, set for this file, then the run repeats. */
   function fixButtons(fixes, tab) {
-    return (fixes || []).map((opts) => btn('Set ' + opts.map((o) => `${o.option}=${o.value.length > 28 ? '…' + o.value.slice(-26) : o.value}`).join(', '),
+    return (fixes || []).map((opts) => btn('Set ' + opts.map((o) => optSet(o.option, o.value.length > 28 ? '…' + o.value.slice(-26) : o.value)).join(', '),
       (e) => { e.stopPropagation(); post({ type: 'setFileOptions', options: Object.fromEntries(opts.map((o) => [o.option, o.value])), tab }); },
       'small', 'Set for this file and re-run'));
   }
@@ -2345,7 +2347,25 @@
     return JSON.stringify([cfg, list(set.extraArgs), list(set.cc1Args), list(set.checkers)]);
   }
   function draftSet(d) {
-    return { analyzerConfig: d.analyzerConfig, extraArgs: optLines(d.extraArgs), cc1Args: optLines(d.cc1Args), checkers: optLines(d.checkers) };
+    return liftFlags({ analyzerConfig: d.analyzerConfig, extraArgs: optLines(d.extraArgs), cc1Args: optLines(d.cc1Args), checkers: optLines(d.checkers) });
+  }
+  // A cc1 flag that the list has as an option ("-analyzer-max-loop"), typed under
+  // "Extra -cc1 flags": it is that option, unless its row has a value. The saved
+  // options come back the same way (liftFlagOptions in src/options.ts).
+  function liftFlags(set) {
+    const names = ((S.model && S.model.options && S.model.options.available) || []).map((a) => a.name).filter((n) => n.startsWith('-'));
+    const typed = {};
+    const rest = [];
+    const args = set.cc1Args;
+    for (let i = 0; i < args.length; i++) {
+      const name = names.find((n) => args[i].startsWith(n + '=') || (args[i] === n && i + 1 < args.length));
+      if (!name) rest.push(args[i]);
+      else typed[name] = args[i] === name ? args[++i] : args[i].slice(name.length + 1);
+    }
+    if (rest.length === args.length) return set;
+    const cfg = Object.assign({}, set.analyzerConfig);
+    for (const [n, v] of Object.entries(typed)) if (!String(cfg[n] ?? '').trim()) cfg[n] = v;
+    return Object.assign({}, set, { analyzerConfig: cfg, cc1Args: rest });
   }
   function optionsDirty() {
     const d = S.optDraft;
@@ -2507,12 +2527,12 @@
     const texts = [
       { id: 'checkers', title: 'Checkers for the path-sensitive run', key: 'checkers', note: `One per line. Empty = csaInspector.pathSensitiveCheckers (${o.pathCheckers.join(', ')}).` },
       { id: 'driver-flags', title: 'Extra driver flags', key: 'extraArgs', note: 'One per line, e.g. -DDEBUG or -std=c++20. Added after the compile_commands.json flags.' },
-      { id: 'cc1-flags', title: 'Extra -cc1 flags', key: 'cc1Args', note: 'One per line, each passed through -Xclang, e.g. -analyzer-max-loop then 8 on the next line, or -analyzer-inline-max-stack-depth=3.' },
+      { id: 'cc1-flags', title: 'Extra -cc1 flags', key: 'cc1Args', note: 'One per line, each passed through -Xclang, e.g. -analyzer-purge=block. -analyzer-max-loop and -analyzer-inline-max-stack-depth are in the list above.' },
     ];
     const setBadge = (values) => (values.length ? el('span', { class: 'badge set', title: values.join('\n') }, `${values.length} set`) : null);
     // In the file scope, values the file takes from the project defaults.
     const fromProject = (opts) => {
-      const values = opts.filter((a) => inherited[a.name] !== undefined && !isSet(a)).map((a) => `${a.name}=${inherited[a.name]}`);
+      const values = opts.filter((a) => inherited[a.name] !== undefined && !isSet(a)).map((a) => optSet(a.name, inherited[a.name]));
       return values.length ? el('span', { class: 'badge', title: values.join('\n') }, `${values.length} from project`) : null;
     };
     const list = el('div', { class: 'opt-list' });
@@ -2528,7 +2548,7 @@
         const meta = el('span', { class: 'fold-meta' });
         sec.refresh = () => {
           meta.innerHTML = '';
-          add(meta, setBadge(sec.opts.filter(isSet).map((a) => `${a.name}=${d.analyzerConfig[a.name]}`)), fromProject(sec.opts),
+          add(meta, setBadge(sec.opts.filter(isSet).map((a) => optSet(a.name, d.analyzerConfig[a.name]))), fromProject(sec.opts),
             el('span', { class: 'fold-count' }, f ? `${shown.length} of ${sec.opts.length}` : sec.opts.length));
         };
         sec.refresh();
@@ -2562,7 +2582,7 @@
     fillList();
     const eff = o.effective;
     const effFlags = [
-      ...Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => `-analyzer-config ${k}=${v}`),
+      ...Object.entries(eff.analyzerConfig).filter(([, v]) => String(v).trim()).map(([k, v]) => (k.startsWith('-') ? `-Xclang ${k} -Xclang ${v}` : `-analyzer-config ${k}=${v}`)),
       ...eff.cc1Args.map((x) => '-Xclang ' + x),
       ...eff.extraArgs,
     ];
@@ -2630,7 +2650,8 @@
       const mm = /^(\d+)$/.exec(d) || /(\d+) in deep mode/.exec(d);
       if (mm) {
         const n = Number(mm[1]);
-        return [...new Set([Math.round(n / 10), Math.round(n / 2), n, n * 2].filter((x) => x >= 0))].map(String);
+        // Not 0 for a small default: -analyzer-max-loop 0 analyzes nothing.
+        return [...new Set([Math.round(n / 10) || Math.min(n, 1), Math.round(n / 2), n, n * 2].filter((x) => x >= 0))].map(String);
       }
     }
     return [];
@@ -2699,7 +2720,7 @@
                 el('td', { class: x.limits && x.limits.length ? 'warn' : '' }, x.limits ? (x.limits.length ? x.limits.join(', ') : 'within') : '?'),
                 el('td', {}, x.ms !== undefined ? `${x.ms} ms` : `${x.wallMs} ms (run)`),
               ],
-          el('td', {}, x.current || (x.error && x.nodes === undefined) ? null : btn('Use for this file', () => post({ type: 'setFileOption', option: r.option, value: x.value }), '', `Save ${r.option}=${x.value} for this file and re-run`)))),
+          el('td', {}, x.current || (x.error && x.nodes === undefined) ? null : btn('Use for this file', () => post({ type: 'setFileOption', option: r.option, value: x.value }), '', `Save ${optSet(r.option, x.value)} for this file and re-run`)))),
       ),
       r.rows.some((x) => x.newReports.length || x.goneReports.length)
         ? el('details', {}, el('summary', {}, 'Reports that differ from the current value'),

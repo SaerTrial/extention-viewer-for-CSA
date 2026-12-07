@@ -26,7 +26,7 @@ path entered dashed, each with what kept the analysis out.
 | `throw` | The path ends at the `throw`. No path ever enters a `catch` block: a bug in a handler is not seen (`throw_caught`). | nothing |
 | A call that throws, inside `try` | clang's CFG has no edge from the call to the handler, so the handler is dead code for the analyzer (`callee_throws`). | nothing |
 | `typeid`, `noexcept(e)`, `co_await`, `co_yield`, `co_return`, `__try`, OpenMP directives | The engine has no transfer function for the statement: the path ends there, and what follows is not analyzed (`noexcept_stops`). A coroutine body stops at its first `co_await`. | nothing |
-| A loop | A block entered more than 4 times on one path ends the path (`loop_bound`). A range-for over a `std::vector` hits it too: `begin()`, `end()` and the iterator's operators are not inlined, so the condition never becomes known. | `unroll-loops=true` for known bounds, `widen-loops=true`, or `-analyzer-max-loop N` in the file's cc1 flags |
+| A loop | A block entered more than 4 times on one path ends the path (`loop_bound`). A range-for over a `std::vector` hits it too: `begin()`, `end()` and the iterator's operators are not inlined, so the condition never becomes known. | `unroll-loops=true` for known bounds, `widen-loops=true`, or a higher `-analyzer-max-loop` (**Options**, *Budget and exploration*) |
 
 ## Calls the analyzer does not look into
 

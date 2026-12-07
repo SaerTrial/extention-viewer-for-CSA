@@ -4,6 +4,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import type { ClangRunner, FileOptions } from './clangRunner';
+import { flagOption } from './options';
 import {
   analysisTimeMs,
   compileErrors,
@@ -74,7 +75,8 @@ export function reportKey(r: { checker?: string; file: string; line: number; mes
 export async function compareOptionValues(input: CompareInput): Promise<CompareResult> {
   const { runner, file, functionName: fn, fileOptions: fo, option } = input;
   const dump = await runner.runDebugChecker(file, 'debug.ConfigDumper', undefined, fo);
-  const effective = parseConfigDump(dump.stdout + '\n' + dump.stderr)[option] ?? fo.analyzerConfig[option];
+  // A cc1 flag listed as an option is not in the dump: what is saved, else clang's default.
+  const effective = parseConfigDump(dump.stdout + '\n' + dump.stderr)[option] ?? fo.analyzerConfig[option] ?? flagOption(option)?.defaultValue;
 
   const values = [...new Set(input.values.map((v) => v.trim()).filter(Boolean))];
   if (effective !== undefined && effective !== '' && !values.includes(effective)) {

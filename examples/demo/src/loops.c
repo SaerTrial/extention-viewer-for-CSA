@@ -1,8 +1,8 @@
 // Budget and loops. At default settings the loop already hits the block visit
 // limit (-analyzer-max-loop, 4 by default): the header (debug.Stats) says so and
-// the Reports tab shows the sink point. Add the -cc1 flags "-analyzer-max-loop"
-// and "16" in the Options tab and the node budget (max-nodes) runs out instead.
-// Setting "max-nodes" to 50 does that too.
+// the Reports tab shows the sink point. Set -analyzer-max-loop to 16 in the
+// Options tab (Budget and exploration) and the node budget (max-nodes) runs out
+// instead. Setting "max-nodes" to 50 does that too.
 #include "demo.h"
 
 // clang_analyzer_eval() exists only for the analyzer; a normal build skips it.

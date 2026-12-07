@@ -32,7 +32,26 @@ import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportO
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang, toolchainScore, type FindEnv } from '../src/findClang';
 import { callGraphScope, callGraphToDot, cfgToDot, EG_FILL, egraphToDot, frameLabel, pairsToDot, wrappedList } from '../src/dot';
-import { describeOptionSet, enumValues, effectiveOptions, fitSetup, makeSetup, mergeOptionSets, numericDefault, parseAnalyzerConfigHelp, parseSetup } from '../src/options';
+import {
+  FEATURED_GROUPS,
+  analyzerConfigFlags,
+  describeOptionSet,
+  enumValues,
+  effectiveOptions,
+  fitSetup,
+  flagOption,
+  liftFlagOptions,
+  loadOptions,
+  lowerFlagOptions,
+  makeSetup,
+  mergeOptionSets,
+  numericDefault,
+  optionText,
+  optionsPath,
+  parseAnalyzerConfigHelp,
+  parseSetup,
+  saveOptions,
+} from '../src/options';
 import {
   analysisTimeMs,
   analyzedFunctionFiles,
@@ -404,6 +423,72 @@ describe('analyzer options', () => {
       const r = parseSetup(bad);
       assert.ok('error' in r && why.test(r.error), `${bad}: ${JSON.stringify(r)}`);
     }
+  });
+
+  it('lists two cc1 flags as options and keeps them in cc1Args on disk', async () => {
+    // clang has no -analyzer-config option for them.
+    const names = parseAnalyzerConfigHelp(await runner.configHelp()).map((o) => o.name);
+    assert.ok(!names.some((n) => /max-loop|max-stack-depth/.test(n)), 'clang lists one now: use that');
+    assert.deepEqual([flagOption('-analyzer-max-loop')?.defaultValue, flagOption('-analyzer-inline-max-stack-depth')?.defaultValue], ['4', '5']);
+    assert.equal(flagOption('max-nodes'), undefined);
+    const featured = FEATURED_GROUPS.flatMap((g) => g.names);
+    assert.ok(featured.includes('-analyzer-max-loop') && featured.includes('-analyzer-inline-max-stack-depth'));
+    assert.deepEqual([optionText('max-nodes', '10'), optionText('-analyzer-max-loop', '8')], ['max-nodes=10', '-analyzer-max-loop 8']);
+
+    // From a file: out of cc1Args, in either spelling; the last use wins, as in clang.
+    assert.deepEqual(liftFlagOptions({ analyzerConfig: { ipa: 'none' }, cc1Args: ['-analyzer-purge=block', '-analyzer-max-loop', '8', '-analyzer-inline-max-stack-depth=3'] }), {
+      analyzerConfig: { ipa: 'none', '-analyzer-max-loop': '8', '-analyzer-inline-max-stack-depth': '3' },
+      cc1Args: ['-analyzer-purge=block'],
+    });
+    assert.deepEqual(liftFlagOptions({ cc1Args: ['-analyzer-max-loop', '8', '-analyzer-max-loop', '2'] }), { analyzerConfig: { '-analyzer-max-loop': '2' } });
+    const plain = { analyzerConfig: { ipa: 'none' }, cc1Args: ['-analyzer-purge=block', '-analyzer-max-loop'] };
+    assert.equal(liftFlagOptions(plain), plain, 'a flag with no value is left to clang');
+
+    // Into a file: back at the end of cc1Args, in place of one typed there.
+    assert.deepEqual(lowerFlagOptions({ analyzerConfig: { ipa: 'none', '-analyzer-max-loop': '8' }, cc1Args: ['-analyzer-max-loop', '2', '-analyzer-purge=block'] }), {
+      analyzerConfig: { ipa: 'none' },
+      cc1Args: ['-analyzer-purge=block', '-analyzer-max-loop', '8'],
+    });
+    assert.deepEqual(lowerFlagOptions({ analyzerConfig: { '-analyzer-inline-max-stack-depth': '10' } }), { cc1Args: ['-analyzer-inline-max-stack-depth', '10'] });
+    assert.deepEqual(lowerFlagOptions({ analyzerConfig: { '-analyzer-max-loop': ' ' }, checkers: ['core'] }), { checkers: ['core'] });
+    assert.equal(lowerFlagOptions(plain), plain);
+
+    // The options file: a flag set in the list reads like one written by hand.
+    const dir = fs.mkdtempSync(path.join(work, 'flagopts-'));
+    saveOptions(dir, {
+      defaults: { analyzerConfig: { ipa: 'dynamic', '-analyzer-max-loop': '8' } },
+      files: { 'a.c': { analyzerConfig: { '-analyzer-max-loop': '11' }, cc1Args: ['-analyzer-purge=block'] }, 'b.c': { checkers: ['core'] } },
+    });
+    assert.deepEqual(JSON.parse(fs.readFileSync(optionsPath(dir), 'utf8')), {
+      defaults: { analyzerConfig: { ipa: 'dynamic' }, cc1Args: ['-analyzer-max-loop', '8'] },
+      files: { 'a.c': { cc1Args: ['-analyzer-purge=block', '-analyzer-max-loop', '11'] }, 'b.c': { checkers: ['core'] } },
+    });
+    const loaded = loadOptions(dir);
+    assert.deepEqual(loaded.files?.['a.c'], { analyzerConfig: { '-analyzer-max-loop': '11' }, cc1Args: ['-analyzer-purge=block'] });
+    // The file's value replaces the project's, and clang gets each flag once.
+    const a = effectiveOptions(loaded, dir, path.join(dir, 'a.c'));
+    assert.deepEqual([a.analyzerConfig, a.cc1Args], [{ ipa: 'dynamic', '-analyzer-max-loop': '11' }, ['-analyzer-purge=block']]);
+    assert.deepEqual(effectiveOptions(loaded, dir, path.join(dir, 'b.c')).analyzerConfig, { ipa: 'dynamic', '-analyzer-max-loop': '8' });
+    assert.deepEqual(analyzerConfigFlags(a.analyzerConfig), ['-analyzer-config', 'ipa=dynamic', '-analyzer-max-loop', '11']);
+
+    // A setup file has it in cc1Args too, so an older version of the extension can import it.
+    const { setup } = makeSetup({ analyzerConfig: { ipa: 'none', '-analyzer-max-loop': '8' } });
+    assert.deepEqual(setup.options, { analyzerConfig: { ipa: 'none' }, cc1Args: ['-analyzer-max-loop', '8'] });
+    const back = parseSetup(JSON.stringify(setup));
+    assert.ok(!('error' in back));
+    assert.deepEqual(back.options, { analyzerConfig: { ipa: 'none', '-analyzer-max-loop': '8' } });
+    // It is not one of clang's lists, and still not an unknown option.
+    const fit = fitSetup(back.options, undefined, { options: names });
+    assert.deepEqual([fit.unknownOptions, fit.set.analyzerConfig], [[], { ipa: 'none', '-analyzer-max-loop': '8' }]);
+
+    // clang takes the flag with its value as the next argument.
+    const r = await runner.run(path.join(fixtures, 'loops.c'), ['-analyzer-checker=core,debug.ExprInspection'], {
+      analyzeFunction: 'sum_to_eight',
+      fileOptions: mergeOptionSets({ analyzerConfig: { '-analyzer-max-loop': '9' } }),
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.args.join(' '), /-Xclang -analyzer-max-loop -Xclang 9\b/);
+    assert.match(r.stderr, /loops\.c:9:\d+: warning: TRUE/);
   });
 
   it('fits an imported setup to this clang and this project', async (t) => {
@@ -984,6 +1069,40 @@ describe('compare values of an option', () => {
       assert.ok(on.nodes! > off.nodes!, `${on.nodes} vs ${off.nodes}`);
       assert.equal(off.sinks, 1);
     }
+  });
+
+  it('compares values of a cc1 flag that the list has as an option', async () => {
+    const res = await compareOptionValues({
+      runner,
+      file: path.join(fixtures, 'loops.c'),
+      functionName: 'sum_to_eight',
+      fileOptions: fo,
+      checkers: ['core', 'debug.ExprInspection'],
+      option: '-analyzer-max-loop',
+      values: ['8', '9'],
+    });
+    // debug.ConfigDumper does not list a cc1 flag: the current value is clang's default.
+    assert.equal(res.effective, '4');
+    assert.deepEqual(res.rows.map((r) => [r.value, r.current, r.error]), [['4', true, undefined], ['8', false, undefined], ['9', false, undefined]]);
+    const [four, eight, nine] = res.rows;
+    // The loop head is entered 9 times: 4 and 8 drop the path there, 9 reaches the eval.
+    assert.deepEqual([four.limits, eight.limits, nine.limits], [['max-loop'], ['max-loop'], []]);
+    assert.deepEqual([four.reports.length, eight.reports.length], [0, 0]);
+    assert.deepEqual(nine.newReports, ['TRUE (loops.c:9)']);
+    if (!res.noEgraph) {
+      assert.ok(four.nodes! < eight.nodes! && eight.nodes! < nine.nodes!, `${four.nodes}, ${eight.nodes}, ${nine.nodes}`);
+    }
+    // A value saved for the file is the current one.
+    const set = await compareOptionValues({
+      runner,
+      file: path.join(fixtures, 'loops.c'),
+      functionName: 'sum_to_eight',
+      fileOptions: { ...fo, analyzerConfig: { '-analyzer-max-loop': '9' } },
+      checkers: ['core', 'debug.ExprInspection'],
+      option: '-analyzer-max-loop',
+      values: ['4'],
+    });
+    assert.deepEqual(set.rows.map((r) => [r.value, r.current, r.reports.length]), [['9', true, 1], ['4', false, 0]]);
   });
 
   it('adds the current value and reports a value clang rejects', async () => {
@@ -1698,6 +1817,18 @@ describe('why a call was not inlined', () => {
     assert.ok(kinds.includes('container std::vector::vector'), kinds.join(' | '));
   });
 
+  it('the stack depth: names the cc1 flag, and the flag gets the call inlined', async (t) => {
+    const x = await explain(t, 'main.cpp', 't_deep(int)', {}, false);
+    if (!x) return;
+    assert.deepEqual(x.reasons.map((r) => [r.kind, r.callee]), [['limits', 'deep_leaf']]);
+    assert.match(x.reasons[0].text, /probably the stack depth: 6 calls deep here, and beyond -analyzer-inline-max-stack-depth 5 only small functions are inlined/);
+    assert.deepEqual(x.reasons[0].fixes, [{ option: '-analyzer-inline-max-stack-depth', value: '10' }]);
+    assert.deepEqual([x.inlined, x.div0], [5, 0]);
+    // The fix does it. (As -analyzer-config clang rejects the name: "unknown analyzer-config".)
+    const y = await explain(t, 'main.cpp', 't_deep(int)', { '-analyzer-inline-max-stack-depth': '10' }, false);
+    assert.deepEqual([y!.reasons.length, y!.inlined, y!.div0], [0, 6, 1]);
+  });
+
   it('same file: an unknown pointer, a virtual call that is split, operator new', async (t) => {
     const calls = async (fn: string) => {
       const file = path.join(fixtures, 'cxx.cpp');
@@ -1927,7 +2058,12 @@ describe('where the analysis stops', () => {
     const x = await stops(t, 'loop_bound()');
     if (!x) return;
     assert.deepEqual(x.ends.map((e) => e.kind), ['loop']);
-    assert.deepEqual(x.ends[0].fixes, [[{ option: 'unroll-loops', value: 'true' }], [{ option: 'widen-loops', value: 'true' }]]);
+    assert.deepEqual(x.ends[0].fixes, [
+      [{ option: 'unroll-loops', value: 'true' }],
+      [{ option: 'widen-loops', value: 'true' }],
+      [{ option: '-analyzer-max-loop', value: '8' }],
+    ]);
+    assert.match(x.ends[0].text, /more often than -analyzer-max-loop allows on this path \(4 by default\)/);
     assert.equal(x.reports.length, 0);
     assert.ok(x.stats.exhausted);
     const after = x.block(/s == 10|\[B\d+\.\d+\] == \[B\d+\.\d+\]/);
@@ -1941,6 +2077,19 @@ describe('where the analysis stops', () => {
     assert.deepEqual(y.reports.map((r) => r.checker), ['core.NullDereference']);
     assert.equal(y.ends.filter((e) => e.kind === 'loop').length, 0);
     assert.equal(y.dropped.length, 0);
+
+    // A higher limit that the loop still exceeds: the text has it, and the button doubles it.
+    const eight = await stops(t, 'loop_bound()', { '-analyzer-max-loop': '8' });
+    if (!eight) return;
+    assert.deepEqual(eight.ends.map((e) => e.kind), ['loop']);
+    assert.match(eight.ends[0].text, /-analyzer-max-loop allows on this path \(8\)/);
+    assert.deepEqual(eight.ends[0].fixes?.at(-1), [{ option: '-analyzer-max-loop', value: '16' }]);
+    assert.ok(eight.g.nodes.length > x.g.nodes.length, 'more of the loop is walked');
+    // The loop head is entered 11 times: with 11 the path gets through.
+    const eleven = await stops(t, 'loop_bound()', { '-analyzer-max-loop': '11' });
+    if (!eleven) return;
+    assert.deepEqual(eleven.reports.map((r) => r.checker), ['core.NullDereference']);
+    assert.equal(eleven.ends.filter((e) => e.kind === 'loop').length, 0);
   });
 
   it('finds a report clang dropped after a system-header call with a branch', async (t) => {
@@ -2051,7 +2200,10 @@ describe('where the analysis stops', () => {
     assert.equal(explainSink(sink({ stmt_kind: 'ImplicitCastExpr' })).kind, 'sink');
     // Options already set are not offered again.
     const loop = explainSink(sink({ kind: 'BlockEntrance', block_id: 2, tag: LOOP_TAG }), { config: { 'unroll-loops': 'true' } });
-    assert.deepEqual(loop.fixes, [[{ option: 'widen-loops', value: 'true' }]]);
+    assert.deepEqual(loop.fixes, [[{ option: 'widen-loops', value: 'true' }], [{ option: '-analyzer-max-loop', value: '8' }]]);
+    const loop6 = explainSink(sink({ kind: 'BlockEntrance', block_id: 2, tag: LOOP_TAG }), { config: { 'widen-loops': 'true', 'unroll-loops': 'true', '-analyzer-max-loop': '6' } });
+    assert.deepEqual(loop6.fixes, [[{ option: '-analyzer-max-loop', value: '12' }]]);
+    assert.match(loop6.text, /B2 was entered more often than -analyzer-max-loop allows on this path \(6\), so/);
     assert.equal(tagChecker('core.CallAndMessage : some message'), 'core.CallAndMessage');
     assert.equal(tagChecker(null), undefined);
   });

@@ -35,6 +35,8 @@ export interface PathEnd {
 }
 
 export const LOOP_TAG = 'ExprEngine : Block count exceeded';
+/** The cc1 flag of the block visit limit; the options keep it under this name (FLAG_OPTIONS). */
+const MAX_LOOP = '-analyzer-max-loop';
 
 /** Statements ExprEngine::Visit answers with a sink ("C++, OpenMP and ARC stuff we don't support yet"). */
 const UNSUPPORTED: Record<string, string> = {
@@ -98,15 +100,20 @@ export function explainSink(n: EGraphNode, ctx: EndContext = {}): PathEnd {
     return { kind: 'report', label: 'a report', info: true, text: `Report${checker ? ` by ${checker}` : ''}: the path ends at the error.` };
   }
   if (tag === LOOP_TAG) {
-    const fixes = unset(config, [
-      { option: 'unroll-loops', value: 'true' },
-      { option: 'widen-loops', value: 'true' },
-    ]).map((f) => [f]);
+    const set = Number(config[MAX_LOOP]);
+    const limit = Number.isInteger(set) && set > 0 ? set : 4;
+    const fixes = [
+      ...unset(config, [
+        { option: 'unroll-loops', value: 'true' },
+        { option: 'widen-loops', value: 'true' },
+      ]),
+      { option: MAX_LOOP, value: String(limit * 2) },
+    ].map((f) => [f]);
     return {
       kind: 'loop',
       label: 'the block visit limit',
-      text: `Block visit limit: B${String(p?.block_id ?? '?')} was entered more often than -analyzer-max-loop allows on this path (4 by default), so the path is dropped.${replay}`,
-      fixes: fixes.length ? fixes : undefined,
+      text: `Block visit limit: B${String(p?.block_id ?? '?')} was entered more often than ${MAX_LOOP} allows on this path (${limit}${limit === set ? '' : ' by default'}), so the path is dropped.${replay}`,
+      fixes,
     };
   }
   const kind = p?.stmt_kind;

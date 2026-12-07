@@ -36,7 +36,7 @@ int not_circle(Shape &s) {
 
 // The loop runs 10 times; the path is dropped at the 5th visit of its head
 // (-analyzer-max-loop 4), so the bug after the loop is not found. Click the
-// sink node, then "Set unroll-loops=true": the re-run reports it.
+// sink node, then "Set unroll-loops=true", or set -analyzer-max-loop to 11.
 int after_loop() {
   int s = 0;
   for (int i = 0; i < 10; i++)

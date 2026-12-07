@@ -39,7 +39,7 @@ export interface RunChanges {
   using?: string;
 }
 
-const LOOP_OPTIONS = new Set(['unroll-loops', 'widen-loops', 'cfg-loopexit']);
+const LOOP_OPTIONS = new Set(['unroll-loops', 'widen-loops', 'cfg-loopexit', '-analyzer-max-loop']);
 const CTU_OPTIONS = new Set(['experimental-enable-naive-ctu-analysis', 'ctu-dir', 'ctu-index-name', 'ctu-invocation-list']);
 
 /** True when the CFG has a cycle (any loop: for, while, do, goto). */
