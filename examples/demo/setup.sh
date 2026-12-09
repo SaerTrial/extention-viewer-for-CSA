@@ -49,11 +49,22 @@ for cand in "$(dirname "$clang")/clang-extdef-mapping" "$(dirname "$clang")/clan
   if [ -n "$cand" ] && [ -x "$cand" ]; then extdef="$cand"; break; fi
 done
 
-# The taint checker was renamed (alpha.security.taint.TaintPropagation -> optin.taint.GenericTaint).
+# Checker names differ between clang versions: look them up in this clang's own list.
+checker_list="$("$clang" -cc1 -analyzer-checker-help 2>/dev/null || true; "$clang" -cc1 -analyzer-checker-help-alpha 2>/dev/null || true)"
+has_checker() {
+  grep -qE "^ +$(printf '%s' "$1" | sed 's/\./\\./g')( |\$)" <<<"$checker_list"
+}
+
+# The taint checker. Up to clang 18 alpha.security.taint.TaintPropagation tracks the taint and
+# reports. Since clang 19 that name only tracks, and GenericTaint, which turns it on, reports.
 taint="alpha.security.taint.TaintPropagation"
-if "$clang" -cc1 -analyzer-checker-help 2>/dev/null | grep -q 'optin.taint.GenericTaint'; then
-  taint="optin.taint.GenericTaint"
-fi
+for name in optin.taint.GenericTaint alpha.security.taint.GenericTaint; do
+  if has_checker "$name"; then taint="$name"; break; fi
+done
+
+# The array bound checker was renamed (alpha.security.ArrayBoundV2 -> security.ArrayBound).
+bounds="alpha.security.ArrayBoundV2"
+if has_checker security.ArrayBound; then bounds="security.ArrayBound"; fi
 
 # Can this clang dump the exploded graph? Release builds of clang 14 and older can't.
 probe="$(mktemp -d)"
@@ -111,6 +122,7 @@ wanted="$(cat <<JSON
   "files": {
     "src/buffer.c": { "checkers": ["core", "unix.Malloc", "debug.ExprInspection"] },
     "src/taint.c": { "checkers": ["core", "$taint", "debug.TaintTest"] },
+    "src/taint_flow.c": { "checkers": ["core", "$taint", "$bounds"] },
     "src/inspect.c": { "checkers": ["core", "debug.ExprInspection"] },
     "src/shapes.cpp": { "checkers": ["core", "cplusplus"] },
     "src/gaps.cpp": { "checkers": ["core", "cplusplus"] },

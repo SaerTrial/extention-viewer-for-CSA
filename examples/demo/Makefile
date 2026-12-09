@@ -6,7 +6,7 @@ CC ?= cc
 CXX ?= c++
 CFLAGS ?= -std=c11 -Iinclude -Wall -O0 -g
 CXXFLAGS ?= -std=c++17 -Iinclude -Wall -O0 -g
-OBJS = src/main.o src/buffer.o src/table.o src/report.o src/loops.o src/taint.o src/shapes.o
+OBJS = src/main.o src/buffer.o src/table.o src/report.o src/loops.o src/taint.o src/taint_flow.o src/shapes.o
 
 demo: $(OBJS)
 	$(CXX) -o $@ $(OBJS)

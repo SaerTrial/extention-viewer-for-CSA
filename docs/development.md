@@ -43,6 +43,7 @@ drifts from what clang prints fails here, not in the panel.
 | `CSA_CLANG` | `clang` | the clang under test |
 | `CSA_EXTDEF` | `clang-extdef-mapping` | for the CTU tests |
 | `CSA_BEAR` | `bear` | for the test that records a build under Bear, transforms it and analyzes it |
+| `CSA_TAINT_TREES` | unset | `1` prints the taint steps of every taint fixture and demo function, to see what another clang or C library makes of them (its headers may print `stdin` or `snprintf` as a macro's expansion) |
 
 `CSA_CLANG` and `CSA_EXTDEF` are not only for the tests: the extension and the
 transformer use them when no clang is named (`src/findClang.ts`), before looking
@@ -75,6 +76,7 @@ Fixtures (`test/fixtures/src`):
 | `cxx_util.cpp`, `include/cxx.h` | the other translation unit of `cxx.cpp` (bodies only CTU can inline), and the header both include (methods defined in a header) |
 | `../gaps/main.cpp`, `lib.cpp`, `old.cpp`, `gaps.h`, `stl.cpp` | one caller per reason a call is not inlined: CTU's first phase, a variadic callee, two AST nodes clang 18's ASTImporter can't import, a callee compiled as C++14 against a C++20 caller, a function defined nowhere, methods of `std::vector`. Not in the generated compile database: the test writes its own, with a standard per file |
 | `../paths/paths.cpp`, `sys/quiet.h` | one function per way the analysis stops short: `throw`, a handler without a CFG edge, `noexcept(e)`, the loop bound, a report dropped after a system-header call with a branch, one dropped inside `std::`, ordinary sinks, a pruned branch. Its own compile database, with `-isystem sys` |
+| `../taint/flows.c`, `rows.c`, `rules.yaml`, `flows.cpp` | taint steps, one function per case: a source, a propagation and a sink, a loop, a helper inlined from two call sites, the calls that drop the taint (a new return value, a buffer the call may write to, a global), a callee in another file (`rows.c`) with and without CTU, the rules of a taint configuration file, and in C++ `std::string`'s constructor and an inlined method. `flows.c` declares the library functions itself, so that the statements are the same with every system's headers. Its own compile database, with the demo's `taint_flow.c`, which includes them |
 | `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
 | `strings.c` | exploded graph labels with escaped string literals |
 | `z3.c` | the Z3 crosscheck: a report Z3 refutes, one where a nearer range replaces an older one, and one Z3 keeps. The verdicts need a clang built with Z3; without one the test expects *no Z3* |
@@ -126,7 +128,7 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
 | `scripts/z3-solver-fixtures.js` | writes the exploded graphs in `test/fixtures/z3solver/`, with a clang built with Z3 |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
-| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`; clang 18). `z3-crosscheck.png`, `z3-solver.png` and `z3-solver-graph.png` are the demo's `z3_refined`, the last two drawn from the dumps of Homebrew clang 19.1.7 in `test/fixtures/z3solver/` |
+| `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`, `taint-propagation.png` and `taint-stop.png` its `scaled_index` and `lookup_row`; clang 18). `z3-crosscheck.png`, `z3-solver.png` and `z3-solver-graph.png` are the demo's `z3_refined`, the last two drawn from the dumps of Homebrew clang 19.1.7 in `test/fixtures/z3solver/` |
 | `docs/` | these documents |
 
 ## Adding a view or a debug checker

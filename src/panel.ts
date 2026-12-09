@@ -26,6 +26,7 @@ import type { NoteState } from './notes';
 import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
 import type { CallReason } from './callGaps';
 import type { Coverage, DroppedReport, PathEnd } from './pathEnds';
+import type { TaintModel } from './taint';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
@@ -114,6 +115,8 @@ export interface InspectorModel {
     nodes: EGraphNode[];
     edges: [string, string][];
     actors: CheckerActor[];
+    /** The taint checker's steps: sources, propagations, sinks, and calls that do not carry the taint. Not there when no state lists a tainted symbol. */
+    taint?: TaintModel;
     /** Report node id → its checkers: the one clang names in the warning first, then the one in the node's tag. */
     reportBy: Record<string, string[]>;
     /** The replay of clang's Z3 crosscheck: the bug path's predecessors, and per report node what the visitor keeps. With Z3 as the solver only the predecessors: the visitor reads ranges, and that run has none. */

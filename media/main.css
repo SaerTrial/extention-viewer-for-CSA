@@ -139,6 +139,15 @@ tr.missing td { opacity: .55; }
 ol.timeline { padding-left: 0; list-style: none; margin: 0; }
 ol.timeline li { padding: 3px 0; border-bottom: 1px solid var(--border); }
 ol.timeline li.state > .link:first-child { color: #b388ff; }
+ol.taint { padding-left: 0; list-style: none; margin: 0; }
+ol.taint li { padding: 3px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+ol.taint .note { margin: 2px 0 0; }
+ol.taint .taint-more { margin-left: 2ch; }
+.badge.taint-source { background: #1e6fd955; color: inherit; }
+.badge.taint-propagation { background: #7b3fd055; color: inherit; }
+.badge.taint-filter { background: #8884; color: inherit; }
+.badge.taint-sink { background: #c6282866; color: inherit; }
+.badge.taint-stop { background: #b2770066; color: inherit; }
 .diff { margin: 2px 0 2px 16px; white-space: pre-wrap; }
 .diff .add { color: #4caf50; }
 .diff .del { color: #ef5350; }

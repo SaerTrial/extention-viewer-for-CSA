@@ -26,7 +26,7 @@ import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, sourcesNotInIndex, usrName, type CtuIndex } from '../src/ctu';
-import { calleeText, compileMismatch, explainCalls, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
+import { calleeText, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, reportWarnings, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
@@ -79,6 +79,7 @@ import {
   unlocatedErrors,
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
+import { baseRegion, callArguments, carried, isTaintReport, symbolRegion, taintFlows, taintReporterOff, taintedSymbols, type TaintModel, type TaintStep } from '../src/taint';
 import { deriveLiveness, parseDecl, parseParams } from '../src/liveness';
 import { controlMap, deriveDataDeps, type DataDeps } from '../src/dataDeps';
 import { bugPath, bugPathOrder, crosscheckModel, crosscheckWalk, stateRanges } from '../src/z3walk';
@@ -3226,6 +3227,400 @@ describe('checker behavior', () => {
     const cfg = parseConfigDump(r.stdout + r.stderr);
     assert.equal(cfg['max-inlinable-size'], '7');
     assert.ok(Object.keys(cfg).some((k) => k.includes(':')), 'includes checker options');
+  });
+});
+
+describe('taint propagation', () => {
+  const taintDir = path.join(root, 'test', 'fixtures', 'taint');
+  const demo = path.join(root, 'examples', 'demo');
+  const flowsC = path.join(taintDir, 'flows.c');
+  const flowsCxx = path.join(taintDir, 'flows.cpp');
+  const demoFlow = path.join(demo, 'src', 'taint_flow.c');
+  let dir: string;
+  let taintRunner: ClangRunner;
+  let db: string;
+  let ctuDir: string;
+  let index: CtuIndex | undefined;
+  // The names of clang 18; before() takes the ones this clang has. TAINT is the checker that reports.
+  let TAINT = 'alpha.security.taint.TaintPropagation';
+  let BOUNDS = 'alpha.security.ArrayBoundV2';
+  let CONFIG = 'alpha.security.taint.TaintPropagation:Config';
+  let NAMES: string[] = [];
+  const SYSTEM = /^Untrusted data is passed to a system call/;
+  const INDEX = /tainted index/;
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(work, 'taint-'));
+    db = path.join(dir, 'compile_commands.json');
+    fs.writeFileSync(db, JSON.stringify([
+      ...['flows.c', 'rows.c'].map((f) => ({ directory: taintDir, file: f, arguments: ['cc', '-std=c11', '-c', f] })),
+      { directory: taintDir, file: 'flows.cpp', arguments: ['c++', '-std=c++17', '-c', 'flows.cpp'] },
+      ...['src/taint_flow.c', 'src/table.c'].map((f) => ({ directory: demo, file: f, arguments: ['cc', '-std=c11', '-Iinclude', '-c', f] })),
+    ]));
+    taintRunner = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: db, workspaceRoots: [dir], timeoutMs: 60_000 });
+    const help = await taintRunner.checkerHelp();
+    const names = [help.stable, help.alpha].flatMap((x) => parseCheckerHelp(x)).map((c) => c.name);
+    NAMES = names;
+    if (names.includes('optin.taint.GenericTaint')) {
+      TAINT = 'optin.taint.GenericTaint';
+      CONFIG = 'optin.taint.TaintPropagation:Config';
+    } else if (names.includes('alpha.security.taint.GenericTaint')) {
+      // clang 19: TaintPropagation only tracks, and comes on with the checker that reports.
+      TAINT = 'alpha.security.taint.GenericTaint';
+    }
+    if (names.includes('security.ArrayBound')) {
+      BOUNDS = 'security.ArrayBound';
+    }
+    ctuDir = path.join(dir, 'ctu');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: db, ctuDir, jobs: 2 });
+    index = res.toolMissing ? undefined : readCtuIndex(ctuDir);
+  });
+  after(() => taintRunner?.dispose());
+
+  interface Flow {
+    model: TaintModel | undefined;
+    /** One line per step, indented by its depth: kind, statement, "in <call>", [values]. */
+    tree: string[];
+    step: (stmt: string) => TaintStep;
+    reasons: Record<string, CallReason>;
+    nodes: Set<string>;
+    reports: number;
+  }
+  const line = (s: TaintStep) =>
+    `${'  '.repeat(s.depth)}${s.kind} ${s.stmt}${s.call ? ` in ${s.call}` : ''} [${s.values.map((v) => [v.where, v.name].filter(Boolean).join(' → ')).join(', ')}]`;
+
+  /** One function, run and read the way the panel does it. */
+  async function flow(
+    t: TestContext,
+    file: string,
+    fn: string,
+    o: { config?: Record<string, string>; ctu?: boolean; noIndex?: boolean; checkers?: string[] } = {},
+  ): Promise<Flow | undefined> {
+    if (o.ctu && !index) {
+      t.skip('set CSA_EXTDEF to build a CTU index');
+      return undefined;
+    }
+    const config = { ...(o.ctu ? { 'experimental-enable-naive-ctu-analysis': 'true', 'ctu-dir': ctuDir } : {}), ...o.config };
+    const fo = egraphRunOptions({ analyzerConfig: config, cc1Args: [], extraArgs: [], checkers: o.checkers ?? ['core', TAINT, BOUNDS] });
+    const r = await taintRunner.runExplodedGraph(file, fn, false, fo);
+    const dot = egraphOrSkip(t, r);
+    if (!dot) return undefined;
+    const g = parseExplodedGraphDot(dot);
+    const loaded = ctuLoadedSources(r.stderr);
+    const top = fn.replace(/\(.*$/, '');
+    const calls = egraphCalls(g, { top, foreign: (f) => isCtuSource(f, r.cwd, loaded) });
+    const all = parseClangDiagnostics(r.stderr);
+    const reports = groupReports(all);
+    const known = o.noIndex ? undefined : index;
+    const reasons = explainCalls(calls.sites, {
+      top,
+      frames: calls.frames,
+      edges: parseCallGraphDump(text(await taintRunner.runDebugChecker(file, 'debug.DumpCallGraph'))).edges,
+      bodies: parseAnalyzedFunctions(text(await taintRunner.listFunctions(file))),
+      config,
+      cxx: file.endsWith('.cpp'),
+      ctu: { on: !!o.ctu, dir: known ? ctuDir : undefined, index: known, notIndexed: 0, loaded, importErrors: ctuImportErrors(all) },
+    });
+    const model = taintFlows(g, calls, {
+      warnings: reportWarnings(g, { reports, resolve: (f) => path.resolve(r.cwd, f) }),
+      hasBody: (site) => hasBodyElsewhere(reasons[site]),
+    });
+    const steps = model?.steps ?? [];
+    return {
+      model,
+      tree: steps.map(line),
+      step: (stmt) => {
+        const s = steps.find((x) => x.stmt === stmt);
+        assert.ok(s, `no step for ${stmt} in\n${steps.map(line).join('\n')}`);
+        return s!;
+      },
+      reasons,
+      nodes: new Set(g.nodes.map((n) => n.id)),
+      reports: reports.length,
+    };
+  }
+
+  it('reads the taint map of a state, and the tainted symbols a value carries', () => {
+    const env = 'conj_$1{char *, LC1, S51164, #1}';
+    const inBuf = 'derived_$7{conj_$4{char, LC1, S51019, #1},Element{buf,0 S64b,char}}';
+    assert.deepEqual(
+      taintedSymbols({ checker_messages: [{ checker: 'unix.Malloc', messages: ['x'] }, { checker: 'the.taint.checker', messages: ['Tainted symbols:', `${env} : 0`, `${inBuf} : 0`, ''] }] }),
+      { checker: 'the.taint.checker', symbols: [env, inBuf] },
+    );
+    assert.equal(taintedSymbols({ checker_messages: null }), undefined);
+    assert.equal(taintedSymbols(null), undefined);
+
+    // A symbol in the value, a pointer into its region, arithmetic on it.
+    assert.deepEqual(carried(env, [env]), [env]);
+    assert.deepEqual(carried(`&Element{SymRegion{${env}},3 S64b,char}`, [env]), [env]);
+    assert.deepEqual(carried(`(${env}) * 4 + 1`, ['conj_$9{int, LC1, S1, #1}', env]), [env]);
+    assert.deepEqual(carried('conj_$11{int, LC1, S51164, #1}', [env]), [], 'another symbol whose number starts the same');
+    // A derived symbol is tainted with its parent, not with the region it was read from.
+    assert.deepEqual(carried(inBuf, ['conj_$4{char, LC1, S51019, #1}']), ['conj_$4{char, LC1, S51019, #1}']);
+    assert.deepEqual(carried(inBuf, [inBuf]), [inBuf]);
+    assert.deepEqual(carried(`derived_$9{conj_$8{int, LC1, S3, #1},Element{SymRegion{${env}},0 S64b,char}}`, [env]), []);
+    // A string's length and a buffer's size are symbols of their own.
+    assert.deepEqual(carried(`meta_$2{SymRegion{${env}},unsigned long}`, [env]), []);
+    assert.deepEqual(carried(`extent_$3{SymRegion{${env}}}`, [env]), []);
+    assert.deepEqual(carried(undefined, [env]), []);
+
+    assert.deepEqual(callArguments('snprintf(buf, sizeof buf, "ls %s, %d", name)'), ['buf', 'sizeof buf', '"ls %s, %d"', 'name']);
+    assert.deepEqual(callArguments('f(a, g(b, c), h[i, j], \'(\')'), ['a', 'g(b, c)', 'h[i, j]', "'('"]);
+    assert.deepEqual(callArguments('getchar()'), []);
+    assert.deepEqual(callArguments('obj.read(&n)'), ['&n']);
+    assert.equal(callArguments('std::cin >> n'), undefined);
+    assert.equal(callArguments('e'), undefined);
+
+    // The part that reports, when this clang has it and the run does not.
+    const clang19 = ['core.DivideZero', 'alpha.security.taint.GenericTaint', 'alpha.security.taint.TaintPropagation'];
+    assert.equal(taintReporterOff(clang19, ['core', 'alpha.security.taint.TaintPropagation', 'debug.TaintTest']), 'alpha.security.taint.GenericTaint');
+    assert.equal(taintReporterOff(clang19, ['core', 'alpha.security.taint.GenericTaint']), undefined);
+    assert.equal(taintReporterOff(clang19, ['alpha.security.taint']), undefined, 'on with its package');
+    assert.equal(taintReporterOff(clang19, ['alpha.security.tai']), 'alpha.security.taint.GenericTaint', 'a package is a whole name part');
+    assert.equal(taintReporterOff(['optin.taint.GenericTaint', 'optin.taint.TaintPropagation'], ['core', 'optin.taint.TaintPropagation']), 'optin.taint.GenericTaint');
+    assert.equal(taintReporterOff(['core.DivideZero', 'alpha.security.taint.TaintPropagation'], ['core', 'alpha.security.taint.TaintPropagation']), undefined, 'clang 18: one checker tracks and reports');
+
+    assert.equal(baseRegion('Element{buf,0 S64b,char}'), 'buf');
+    assert.equal(baseRegion('r.len'), 'r');
+    assert.equal(baseRegion('Element{SymRegion{conj_$1{char *, LC1, S5, #1}},2 S64b,char}'), 'SymRegion{conj_$1{char *, LC1, S5, #1}}');
+    assert.equal(baseRegion('SymRegion{reg_$0<const Request * this>}.raw'), 'SymRegion{reg_$0<const Request * this>}');
+    assert.equal(baseRegion('Base{d,Shape}.side'), 'd');
+    assert.equal(symbolRegion(inBuf), 'Element{buf,0 S64b,char}');
+    assert.equal(symbolRegion('reg_$0<FILE * stdin>'), 'stdin');
+    assert.equal(symbolRegion('reg_$1<const char * SymRegion{reg_$0<const Request * this>}.raw>'), 'SymRegion{reg_$0<const Request * this>}.raw');
+    assert.equal(symbolRegion(env), undefined);
+
+    const report = (checker: string | undefined, message: string, notes: string[] = []) =>
+      ({ checker, severity: 'warning', message, file: 'a.c', line: 1, column: 1, path: notes.map((n) => ({ file: 'a.c', line: 1, column: 1, severity: 'note', message: n })) });
+    assert.ok(isTaintReport(report('alpha.security.taint.TaintPropagation', 'Untrusted data is passed to a system call')));
+    assert.ok(isTaintReport(report('optin.taint.GenericTaint', 'x')));
+    assert.ok(isTaintReport(report('core.DivideZero', 'Division by a tainted value, possibly zero')));
+    assert.ok(isTaintReport(report('some.Checker', 'x', ['Taint originated here'])));
+    assert.ok(!isTaintReport(report('core.DivideZero', 'Division by zero')));
+    assert.ok(!isTaintReport(report('debug.TaintTest', 'tainted')), 'it marks every tainted expression');
+  });
+
+  it('lists a source, a propagation and a sink, each under the step it takes a value from', async (t) => {
+    const env = await flow(t, flowsC, 't_env');
+    if (!env) return;
+    assert.deepEqual(env.tree, ['source getenv("T_CMD") [return value → cmd]', '  sink system(cmd) [1st argument]']);
+    assert.match(env.model!.checker, /taint/i);
+    const [source, sink] = env.model!.steps;
+    assert.deepEqual([source.id, source.from, sink.from, source.stmtKind, source.call], [0, [], [0], 'CallExpr', undefined]);
+    const lineOf = (text: string) => fs.readFileSync(flowsC, 'utf8').split('\n').findIndex((l) => l.includes(text)) + 1;
+    assert.deepEqual([source.location?.line, sink.location?.line], [lineOf('getenv("T_CMD")'), lineOf('system(cmd)')]);
+    assert.ok([...source.nodes, ...sink.nodes].every((id) => env.nodes.has(id)) && source.nodes.length === 1 && sink.nodes.length === 1);
+    assert.match(source.values[0].symbol, /^conj_\$\d+\{char \*/, 'the raw symbol stays with the value');
+    assert.equal(sink.checker, TAINT);
+    assert.match(sink.message!, SYSTEM);
+
+    const copy = await flow(t, flowsC, 't_copy');
+    assert.deepEqual(copy!.tree, [
+      'source getenv("T_NAME") [return value → name]',
+      '  propagation snprintf(buf, sizeof buf, "ls %s", name) [return value, 1st argument]',
+      '    sink system(buf) [1st argument]',
+    ]);
+    assert.match(copy!.step('system(buf)').values[0].symbol, /^derived_\$\d+\{.*Element\{buf,/, 'what the buffer holds, not the pointer');
+
+    // Arithmetic and an inlined call change no symbol of the map: no step. The sink is the array bound checker's.
+    const idx = await flow(t, flowsC, 't_index');
+    assert.deepEqual(idx!.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value → i]', '    sink table[scale(i)] [scale(i)]']);
+    const sunk = idx!.step('table[scale(i)]');
+    assert.equal(sunk.checker, BOUNDS);
+    assert.match(sunk.message!, INDEX);
+    assert.deepEqual(sunk.from, [idx!.step('atoi(s)').id], 'from the step whose symbol is in the index, not from every step above');
+
+    // An assignment names the field it stores to.
+    const field = await flow(t, flowsC, 't_field');
+    assert.deepEqual(field!.tree, ['source getenv("T_INDEX") [return value → r.raw]', '  propagation atoi(r.raw) [return value → r.len]', '    sink table[r.len] [r.len]']);
+
+    // Two sources into one call: under the first, and it takes from both.
+    const two = await flow(t, flowsC, 't_two');
+    assert.deepEqual(two!.tree, [
+      'source getenv("T_A") [return value → a]',
+      '  propagation snprintf(buf, sizeof buf, "%s %s", a, b) [return value, 1st argument]',
+      '    sink system(buf) [1st argument]',
+      'source getenv("T_B") [return value → b]',
+    ]);
+    assert.deepEqual(two!.step('snprintf(buf, sizeof buf, "%s %s", a, b)').from, [two!.step('getenv("T_A")').id, two!.step('getenv("T_B")').id]);
+  });
+
+  it('has one step per statement for a loop, and one per call site for an inlined helper', async (t) => {
+    // stdin is taken for tainted where it is passed: a step before the call, and the rule's step after it.
+    const loop = await flow(t, flowsC, 't_loop');
+    if (!loop) return;
+    assert.deepEqual(loop.tree, [
+      'source fgets(line, sizeof line, stdin) [3rd argument]',
+      '  propagation fgets(line, sizeof line, stdin) [return value, 1st argument]',
+      '    propagation atoi(line) [return value → total]',
+    ]);
+    assert.deepEqual(loop.model!.steps.map((s) => s.nodes.length), [3, 3, 3], 'three iterations');
+
+    const sites = await flow(t, flowsC, 't_sites');
+    assert.deepEqual(sites!.tree, [
+      'source getenv("T_A") [return value → a]',
+      '  propagation atoi(s) in to_int(a) [return value]',
+      '    stop opaque(x) [return value]',
+      'source getenv("T_B") [return value → b]',
+      '  propagation atoi(s) in to_int(b) [return value]',
+      '    stop opaque(y) [return value]',
+    ]);
+  });
+
+  it('finds the calls that drop the taint: a new return value, a buffer the call may write to, a global', async (t) => {
+    const lost = await flow(t, flowsC, 't_lost');
+    if (!lost) return;
+    assert.deepEqual(lost.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value → i]', '    stop opaque(i) [return value → m]']);
+    assert.equal(lost.reports, 0, 'the index is a new symbol: nothing to report');
+    const stop = lost.step('opaque(i)');
+    assert.equal(lost.reasons[stop.site!]?.kind, 'no-body', 'the reason the call was not inlined is under the step\'s site');
+    assert.match(stop.values[0].symbol, /^conj_\$\d+\{int/);
+
+    // What an argument points to: new after a call that may write to it, kept after one that takes it as const.
+    const scrub = await flow(t, flowsC, 't_scrub');
+    assert.deepEqual(scrub!.tree.slice(1), ['  propagation fgets(buf, sizeof buf, stdin) [return value, 1st argument]', '    stop scrub(buf) [1st argument]']);
+    assert.equal(scrub!.reports, 0);
+    const peek = await flow(t, flowsC, 't_peek');
+    assert.deepEqual(peek!.tree.slice(1), ['  propagation fgets(buf, sizeof buf, stdin) [return value, 1st argument]', '    sink system(buf) [1st argument]']);
+
+    // A global: the call took no tainted value at all.
+    const global = await flow(t, flowsC, 't_global');
+    assert.deepEqual(global!.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value → g_len]', '    stop log_event("parsed") [g_len]']);
+    assert.equal(global!.reports, 0);
+
+    // A call that returns nothing is a step only when its body is known to be elsewhere.
+    const unknown = await flow(t, flowsC, 't_void', { noIndex: true });
+    assert.deepEqual(unknown!.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value]']);
+    if (!index) return;
+    const known = await flow(t, flowsC, 't_void');
+    assert.deepEqual(known!.tree, [...unknown!.tree, '    stop store_at(atoi(s)) []']);
+    assert.equal(known!.reasons[known!.step('store_at(atoi(s))').site!]?.kind, 'ctu-off');
+    const inlined = await flow(t, flowsC, 't_void', { ctu: true });
+    assert.deepEqual(inlined!.tree, unknown!.tree, 'inlined: it is followed');
+  });
+
+  it('shows a taint that stops at a call into another file, and reaches the sink with CTU', async (t) => {
+    const off = await flow(t, flowsC, 't_ctu');
+    if (!off) return;
+    assert.deepEqual(off.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value → i]', '    stop row_at(i) [return value]']);
+    assert.equal(off.reports, 0);
+    if (index) {
+      const why = off.reasons[off.step('row_at(i)').site!];
+      assert.deepEqual([why.kind, why.callee, why.fixes?.map((f) => f.option)], ['ctu-off', 'row_at', ['experimental-enable-naive-ctu-analysis', 'ctu-dir']]);
+    }
+    const on = await flow(t, flowsC, 't_ctu', { ctu: true });
+    if (!on) return;
+    assert.deepEqual(on.tree, ['source getenv("T_INDEX") [return value → s]', '  propagation atoi(s) [return value → i]', '    sink table[row_at(i)] [row_at(i)]']);
+    assert.match(on.step('table[row_at(i)]').message!, INDEX);
+  });
+
+  it('follows the rules of a taint configuration: its sources, propagations, filters and sinks', async (t) => {
+    const config = { [CONFIG]: path.join(taintDir, 'rules.yaml') };
+    const rules = await flow(t, flowsC, 't_rules', { config });
+    if (!rules) return;
+    assert.deepEqual(rules.tree, ['source read_request() [return value → req]', '  propagation decode(req) [return value → q]', '    sink run_query(q) [1st argument]']);
+    assert.match(rules.step('run_query(q)').message!, /user-defined sink/);
+    const filter = await flow(t, flowsC, 't_filter', { config });
+    assert.deepEqual(filter!.tree, ['source read_request() [return value → req]', '  filter sanitize(req) [1st argument]']);
+    assert.equal(filter!.reports, 0);
+    // Without the rules nothing is tainted there.
+    const none = await flow(t, flowsC, 't_rules');
+    assert.equal(none!.model, undefined);
+  });
+
+  it('gives nothing without a taint map, and debug.TaintTest adds no sinks', async (t) => {
+    const core = await flow(t, flowsC, 't_env', { checkers: ['core'] });
+    if (!core) return;
+    assert.equal(core.model, undefined);
+    // clang 19 and newer: with only the part that tracks, the steps are there and the checker reports no sink.
+    const tracker = CONFIG.replace(/:Config$/, '');
+    if (TAINT !== tracker) {
+      const tracked = await flow(t, flowsC, 't_env', { checkers: ['core', tracker] });
+      assert.deepEqual(tracked!.tree, ['source getenv("T_CMD") [return value → cmd]']);
+      assert.equal(taintReporterOff(NAMES, ['core', tracker]), TAINT);
+    }
+    assert.equal(taintReporterOff(NAMES, ['core', TAINT, BOUNDS]), undefined);
+    const marked = await flow(t, flowsC, 't_copy', { checkers: ['core', TAINT, 'debug.TaintTest'] });
+    assert.ok(marked!.reports > 1, 'debug.TaintTest reports every tainted expression');
+    assert.deepEqual(marked!.tree, [
+      'source getenv("T_NAME") [return value → name]',
+      '  propagation snprintf(buf, sizeof buf, "ls %s", name) [return value, 1st argument]',
+      '    sink system(buf) [1st argument]',
+    ]);
+  });
+
+  it('C++: the taint stops at std::string\'s constructor, and goes through an inlined method', async (t) => {
+    const str = await flow(t, flowsCxx, 't_string()');
+    if (!str) return;
+    assert.deepEqual(str.tree, ['source std::getenv("T_CMD") [return value → e]', '  stop e [constructed object → cmd]']);
+    const ctor = str.step('e');
+    assert.equal(ctor.stmtKind, 'CXXConstructExpr', 'clang prints a constructor call as its argument: the panel names the constructor');
+    assert.match(str.reasons[ctor.site!]?.callee ?? '', /basic_string/);
+    assert.equal(str.reports, 0, 'system(cmd.c_str()) is not reported');
+
+    const method = await flow(t, flowsCxx, 't_method()');
+    assert.deepEqual(method!.tree, [
+      'source std::getenv("T_SIZE") [return value → r]',
+      '  propagation std::atoi(this->raw) in r.size() [return value]',
+      '    sink table[r.size()] [r.size()]',
+    ]);
+  });
+
+  // For another clang or C library, whose headers print some calls in another way (a macro for stdin, a
+  // fortified snprintf): CSA_TAINT_TREES=1 prints the steps of every flow, whatever the tests above expect.
+  it('prints the steps of every flow on request', async (t) => {
+    if (!process.env.CSA_TAINT_TREES) {
+      t.skip('set CSA_TAINT_TREES=1 to print them');
+      return;
+    }
+    const c = ['t_env', 't_copy', 't_index', 't_lost', 't_ctu', 't_loop', 't_two', 't_sites', 't_scrub', 't_peek', 't_global', 't_void', 't_field'];
+    const demoFns = ['run_command', 'list_directory', 'scaled_index', 'lookup_row'];
+    const runs: [string, string, Parameters<typeof flow>[3]][] = [
+      ...c.map((fn): [string, string, Parameters<typeof flow>[3]] => [flowsC, fn, {}]),
+      [flowsC, 't_ctu', { ctu: true }],
+      [flowsC, 't_rules', { config: { [CONFIG]: path.join(taintDir, 'rules.yaml') } }],
+      [flowsC, 't_filter', { config: { [CONFIG]: path.join(taintDir, 'rules.yaml') } }],
+      [flowsCxx, 't_string()', {}],
+      [flowsCxx, 't_method()', {}],
+      ...demoFns.map((fn): [string, string, Parameters<typeof flow>[3]] => [demoFlow, fn, {}]),
+      [demoFlow, 'lookup_row', { ctu: true }],
+    ];
+    for (const [file, fn, o] of runs) {
+      const f = await flow(t, file, fn, o);
+      if (!f) return;
+      const sinks = (f.model?.steps ?? []).filter((s) => s.kind === 'sink').map((s) => `      ${s.checker}: ${s.message} (taint map of ${f.model?.checker})`);
+      const why = (f.model?.steps ?? []).filter((s) => s.site).map((s) => `      ${s.stmt}: ${f.reasons[s.site!]?.kind} ${f.reasons[s.site!]?.callee ?? ''}`);
+      console.log([`${path.basename(file)} ${fn}${o?.ctu ? ' (CTU)' : ''}: ${f.reports} report(s)`, ...(f.tree.length ? f.tree : ['(no taint)']).map((l) => `    ${l}`), ...sinks, ...why].join('\n'));
+    }
+  });
+
+  it('the demo: each function of taint_flow.c gives the steps its comment says', async (t) => {
+    const run = await flow(t, demoFlow, 'run_command');
+    if (!run) return;
+    assert.deepEqual(run.tree, ['source getenv("DEMO_CMD") [return value → cmd]', '  sink system(cmd) [1st argument]']);
+    // The demo includes the system headers. On macOS snprintf is a macro there:
+    // __builtin___snprintf_chk(buf, sizeof buf, 0, __builtin_object_size(…), "ls %s", dir).
+    const unfortified = (l: string) => l.replace(/__builtin___(\w+)_chk\(([^,]+), ([^,]+), 0, __builtin_object_size\([^"]*?\), "/, '$1($2, $3, "');
+    const list = await flow(t, demoFlow, 'list_directory');
+    assert.deepEqual(list!.tree.map(unfortified), [
+      'source getenv("DEMO_DIR") [return value → dir]',
+      '  propagation snprintf(buf, sizeof buf, "ls %s", dir) [return value, 1st argument]',
+      '    sink system(buf) [1st argument]',
+    ]);
+    const scaled = await flow(t, demoFlow, 'scaled_index');
+    assert.deepEqual(scaled!.tree, ['source getenv("DEMO_INDEX") [return value → s]', '  propagation atoi(s) [return value → i]', '    sink table[scale(i)] [scale(i)]']);
+    assert.equal(scaled!.step('table[scale(i)]').checker, BOUNDS);
+
+    // Before the index is built, and with it: the same step, another reason.
+    const fresh = await flow(t, demoFlow, 'lookup_row', { noIndex: true });
+    assert.deepEqual(fresh!.tree, ['source getenv("DEMO_ROW") [return value → s]', '  propagation atoi(s) [return value → i]', '    stop row_of(i) [return value]']);
+    const why = fresh!.reasons[fresh!.step('row_of(i)').site!];
+    assert.deepEqual([why.kind, why.action], ['no-body', 'buildCtu']);
+    assert.equal(fresh!.reports, 0);
+    const ctu = await flow(t, demoFlow, 'lookup_row', { ctu: true });
+    if (!ctu) return;
+    assert.deepEqual(ctu.tree, ['source getenv("DEMO_ROW") [return value → s]', '  propagation atoi(s) [return value → i]', '    sink table[row_of(i)] [row_of(i)]']);
+    assert.match(ctu.step('table[row_of(i)]').message!, INDEX);
   });
 });
 

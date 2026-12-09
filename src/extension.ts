@@ -18,7 +18,7 @@ import {
 } from './clangRunner';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
-import { GapContext, compileMismatch, explainCalls, isCxxUnit } from './callGaps';
+import { GapContext, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit } from './callGaps';
 import { CtuIndex, buildCtuIndex, readCtuIndex, sourcesNotInIndex } from './ctu';
 import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
@@ -26,7 +26,7 @@ import { installStamp, staleInstall, Stale } from './install';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
 import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
-import { blockCoverage, droppedReports, pathEnds, reportOwners, systemHeaderTest } from './pathEnds';
+import { blockCoverage, droppedReports, pathEnds, reportOwners, reportWarnings, systemHeaderTest } from './pathEnds';
 import { controlMap, deriveDataDeps } from './dataDeps';
 import { deriveLiveness } from './liveness';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
@@ -79,6 +79,7 @@ import {
   unlocatedErrors,
 } from './parsers';
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
+import { taintFlows, taintReporterOff } from './taint';
 import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
 import { bugPathPreds, crosscheckModel } from './z3walk';
 import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
@@ -1085,6 +1086,7 @@ async function inspect(
               const ends = pathEnds(g, calls, egFo.analyzerConfig);
               const root = rootFor(file);
               const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
+              const reasons = explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors));
               if (fn && !pending) {
                 // The whole graph stays on disk while it is on screen: the other solver's graph is compared with it.
                 keep = !trim;
@@ -1101,6 +1103,13 @@ async function inspect(
                   ...(keep ? { dotPath: eg.dotPath } : {}),
                 };
               }
+              const taint = taintFlows(g, calls, {
+                warnings: reportWarnings(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) }),
+                hasBody: (site) => hasBodyElsewhere(reasons[site]),
+              });
+              if (taint) {
+                taint.reporterOff = taintReporterOff((await getCheckerCatalog()).all.map((c) => c.name), [...pathCheckers.base, ...pathCheckers.extra]);
+              }
               egraphModel = {
                 nodeCount: g.nodes.length,
                 tooLarge: g.nodes.length > maxNodes,
@@ -1109,6 +1118,7 @@ async function inspect(
                 nodes: g.nodes,
                 edges: g.edges,
                 actors: checkerActivity(g),
+                taint,
                 reportBy,
                 // The crosscheck's visitor reads ranges: with Z3 as the solver the states have none, and only the bug path is kept.
                 crosscheck: solver === 'range' ? crosscheckModel(g, reportBy) : { pred: bugPathPreds(g), walks: {}, bugs: [] },
@@ -1117,7 +1127,7 @@ async function inspect(
                 frames: calls.frames,
                 nodeFrame: calls.nodeFrame,
                 sites: calls.sites,
-                reasons: explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors)),
+                reasons,
                 importErrors,
                 ctuLoaded,
                 ends,

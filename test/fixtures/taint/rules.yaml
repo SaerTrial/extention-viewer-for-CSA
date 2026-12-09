@@ -1,0 +1,13 @@
+# Rules for t_rules() and t_filter() in flows.c (the taint checker's Config option).
+Propagations:
+  - Name: read_request
+    DstArgs: [-1]
+  - Name: decode
+    SrcArgs: [0]
+    DstArgs: [-1]
+Filters:
+  - Name: sanitize
+    Args: [0]
+Sinks:
+  - Name: run_query
+    Args: [0]

@@ -50,6 +50,7 @@ binary.
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
 | `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
 | `src/pathEnds.ts` | Where the analysis stopped short: why a path ends at a sink, which CFG blocks no path entered and what kept it out, and report nodes clang printed no warning for |
+| `src/taint.ts` | The taint checker's steps, read out of an exploded graph: where its list of tainted symbols grows or shrinks (source, propagation, filter), reports on tainted data (sink), and calls that were not inlined after which a tainted value is gone |
 | `src/z3walk.ts` | The replay of clang's Z3 crosscheck on the exploded graph: the bug path of a report node, and the ranges the visitor keeps on its way back to the root |
 | `src/z3verdict.ts` | The verdict of the crosscheck for one report, from clang: the function analyzed without and with `crosscheck-with-z3`, and the warnings compared |
 | `src/solverDiff.ts` | Z3 as the solver: lines up the exploded graphs of one function explored with the range solver and with `-analyzer-constraints=z3`, and finds where one solver goes on and the other does not, with the constraints of both there |
@@ -363,6 +364,59 @@ panel paints a report red only under one of its names as the focus checker,
 with a CSS class and not in the dot, so another focus needs no new layout. The
 bold source text in a node label is made the same way, from the label's `text`
 elements after the layout.
+
+### Taint steps
+
+The dump has no record of a taint rule firing: the checker's transitions carry
+a note tag, which the dump prints as `Note Tag` without its text, and a report
+names the origin of its own path only. `taintFlows()` (`src/taint.ts`) reads
+the steps out of the states.
+
+**The taint map.** The checker prints it into every state's `checker_messages`:
+`Tainted symbols:` and one symbol per line (`taintedSymbols()`). A node whose
+list grew is a source or a propagation, one whose list shrank is a filter. The
+statement is the node's first program point: the dump folds the points that
+follow with the same state into the node.
+
+**What a step takes.** The nearest node above with a `PreStmt` point of the
+statement has the state before the call, with the values of the argument
+expressions in its environment. `carried()` finds the tainted symbols in a
+value the way the checker asks (`taint::isTainted`): any symbol in it, a symbol
+of the region it points into, the parent of a derived symbol; not the region a
+derived symbol was read from, and nothing in a metadata or extent symbol. For a
+call, what an argument points to counts too: the symbols bound in that
+memory's store cluster, or derived from what is bound there. A step that takes
+a tainted value is a propagation, placed under the step that tainted the value
+(the deepest one, when it takes several); a step that takes none is a source.
+
+**What a step taints.** Each new symbol is looked for in the state after the
+call: in the call's own value (*return value*, and the path below is followed
+to the variable or field it is bound to), or in or behind an argument.
+
+**Sinks.** A report node whose warning is on tainted data: the taint checker's,
+or one that says *tainted* (the array bound checker's index, a divisor, a VLA
+size), as `reportWarnings()` matches warnings to nodes. `debug.TaintTest` is
+left out: it reports every tainted expression. For a statement that is not a
+call, the operands are the expressions alive in the state whose text is part of
+the statement's and of no other such expression's.
+
+**Not propagated.** For each call `egraphCalls()` has as not inlined, the states
+before and after it are compared: the call took a tainted value and its result
+is a new symbol that is stored or used; or a store cluster held a tainted value
+before and holds another one after (what an argument points to, a global). A
+call that took a tainted value and left nothing behind is a step only when
+`hasBodyElsewhere()` says its reason names a body the analyzer could have gone
+into. A call the checker has a rule for is not looked at.
+
+One statement is one step per chain of call sites that leads to it, whatever the
+path and the loop iteration; `nodes` has the node of each.
+
+**The part that reports.** Since clang 19 the checker is two: `TaintPropagation`
+keeps the map, and `GenericTaint`, which depends on it, reports. The map is
+printed under the first name and the warnings carry the second, which is why
+nothing above goes by the checker's name. `taintReporterOff()` names the
+reporting checker when the clang has one and the run leaves it off, and the
+panel offers to add it.
 
 ### The Z3 crosscheck
 

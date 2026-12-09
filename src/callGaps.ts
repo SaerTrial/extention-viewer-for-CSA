@@ -535,6 +535,15 @@ export function explainCall(site: EGraphCallSite, ctx: GapContext): CallReason |
   };
 }
 
+/**
+ * Whether the reason says the callee has a body the analyzer could have gone into:
+ * one in another file, or one it left out for an option or a limit. Not a call
+ * that is inlined on other paths, and not one whose body nothing knows of.
+ */
+export function hasBodyElsewhere(r: CallReason | undefined): boolean {
+  return !!r && !r.info && !['no-body', 'pointer', 'ambiguous', 'builtin', 'allocator'].includes(r.kind);
+}
+
 /** explainCall() for every call site that was not inlined somewhere, by site key. */
 export function explainCalls(sites: EGraphCallSite[], ctx: GapContext): Record<string, CallReason> {
   const out: Record<string, CallReason> = {};

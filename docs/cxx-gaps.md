@@ -53,6 +53,19 @@ under *Report not emitted*, and the Reports tab lists them.
 | The path went through a library function that has a branch: `auto p = std::make_shared<int>(1); int *n = nullptr; return *n;` | Dropped: every report that tracks a variable (null dereference, division by zero, undefined value) is discarded when an inlined system-header function with a branch returned without writing that variable (`NoStoreFuncVisitor`, `dropped_after_call`). The same happens after a call of a `std::function`. | `c++-stdlib-inlining=false`, which gives up the inlining itself |
 | The error is in your code, called back by the library: the lambda in `std::function<int(int)> div = [](int d) { return 100 / d; }; div(0);` | Dropped the same way: the constructor of the `std::function` has a branch (`dropped_in_callback`). | nothing: with `c++-stdlib-inlining=false` the lambda is not called |
 
+## Taint
+
+The taint checker's sources, propagations and sinks are C library functions.
+[*Taint propagation*](features.md#taint-propagation) in the Checkers tab shows
+where a taint stops (`t_string` and `t_method` are in `taint/flows.cpp`).
+
+| Code | What clang does | To try |
+| --- | --- | --- |
+| `std::string cmd = e; system(cmd.c_str());` with a tainted `e` | The constructor is not inlined, and the string it makes has values of its own: *not propagated* at the constructor, and no report for `system()` (`t_string`). | `c++-container-inlining=true` follows the taint into the constructor (libstdc++ copies with `__builtin_memcpy`, a propagation), and `system()` is still not reported |
+| `std::stoi(e)` | The taint is lost at the temporary `std::string` the call makes of `e`. | `std::atoi(e)`, `std::strtol` |
+| `std::cin >> n` | No source: `n` is not tainted. | nothing |
+| A method of an object that holds the tainted pointer: `int size() const { return std::atoi(raw); }` | Inlined and followed: the propagation is a step in **r.size()**, and the index it returns is reported (`t_method`). | |
+
 ## Not modeled, and nothing to show
 
 | Code | What clang does |

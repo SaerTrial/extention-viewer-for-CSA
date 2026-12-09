@@ -605,6 +605,9 @@ terminal. The same goes to the *CSA Inspector* output channel.
   transitions it tagged (●) and every change of its own state (◆, a diff of its
   `checker_messages`, e.g. MallocChecker's `Allocated → Released`). Click an event
   to open that node in the exploded graph.
+
+  With the taint checker selected, [**Taint propagation**](#taint-propagation)
+  lists its steps from a source to a sink.
 * **Reports tab.** Every report with its bug path. *Next step* / *Prev step* move
   the editor along the path. *Show in exploded graph* selects the node that
   emitted the report and highlights a path to it from the root. The Problems view
@@ -616,6 +619,67 @@ terminal. The same goes to the *CSA Inspector* output channel.
 * **Header.** `debug.Stats` for the function: CFG blocks, blocks not reached, and
   whether the node budget (`max-nodes`) or the block visit limit
   (`-analyzer-max-loop`) cut exploration short.
+
+### Taint propagation
+
+The taint checker's timeline shows symbols: `conj_$4{int, LC1, S15694, #1}`
+became tainted. *Taint propagation*, above it in the Checkers tab, says the same
+in source terms, as a tree: each step is under the step whose tainted value it
+takes.
+
+![Taint propagation of scaled_index: getenv is the source, atoi passes the taint on, and the array bound checker reports the index](images/taint-propagation.png)
+
+| Step | What happened |
+| --- | --- |
+| *source* | The checker tainted a value and took no tainted value for it: what `getenv()` returns, what `scanf()` writes. `stdin` is one where it is passed. |
+| *propagation* | A rule of the checker passed the taint on: to the *return value* of `atoi(s)`, to the *1st argument* of `snprintf(buf, …)`. |
+| *filter* | A rule took a value off the checker's list. |
+| *sink* | A report on tainted data: the taint checker's own (`system(cmd)`), or another checker's (a tainted index, divisor or size). The message opens the report. |
+| *not propagated* | A call that was not inlined and that no rule covers. What it returned, a buffer it may write to and every global are new values after it, and the taint is gone from them. The row says why the call was not inlined, with the buttons of [*Calls*](#calls-that-were-not-inlined). |
+
+After *return value →* is where the value is stored, and a value's tooltip has
+its symbol. Each row links to the statement and to its nodes in the exploded
+graph, one per path or loop iteration that reached it.
+
+Arithmetic, an assignment and an inlined call are no steps: the value they make
+has the tainted symbol in it, and the checker's list does not change. The rules
+of a taint configuration file (the checker's `Config` option) show like the
+built-in ones.
+
+A call that takes a tainted value and leaves nothing behind in the function
+(`log(name)`) is listed as *not propagated* only when its body is known to be
+elsewhere: in another file of the CTU index, or behind an inlining option.
+
+The checker to enable has another name in every clang:
+`alpha.security.taint.TaintPropagation` up to clang 18,
+`alpha.security.taint.GenericTaint` in clang 19, `optin.taint.GenericTaint` in
+newer ones. Since clang 19 `TaintPropagation` is a part of its own that only
+tracks the taint, and `GenericTaint`, which turns it on, reports. With only the
+tracking part in the run the steps are there and the taint checker reports no
+sink: the section says so, with *Add to the run for this file*.
+
+A step shows the statement as clang has it, which with the macOS headers is not
+always the source line: `snprintf` is a macro there, and its step reads
+`__builtin___snprintf_chk(…)`. `stdin` is the macro `__stdinp`, which clang 19
+takes for no source: `fgets(buf, n, stdin)` taints nothing on a Mac.
+
+Where `fgets` is declared as the C standard has it (glibc's headers), clang 19
+has another trap for that line. Its default checker `unix.StdCLibraryFunctions`
+knows the function, and with a local array as the buffer it keeps only the path
+on which `fgets` fails: the steps end at the `fgets`, and nothing after
+`if (!fgets(buf, sizeof buf, stdin)) return;` is analyzed
+([llvm-project#115410](https://github.com/llvm/llvm-project/issues/115410);
+clang 18 follows both paths). `-analyzer-disable-checker=unix.StdCLibraryFunctions`
+under *Extra -cc1 flags* in **Options** brings the path back.
+
+To try: [`src/taint_flow.c`](../examples/demo/src/taint_flow.c) in the demo
+project. `lookup_row` loses the taint at a call into another file, and *Build
+CTU index* on that row gets the index reported:
+
+![Taint propagation of lookup_row: not propagated at row_of(i), with the reason and Build CTU index](images/taint-stop.png)
+
+Tried with clang 18 on Linux and clang 19.1.7 on macOS. What the taint checker
+misses on C++ is in [cxx-gaps.md](cxx-gaps.md#taint).
 
 ## Re-running and comparing
 

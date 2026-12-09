@@ -1235,9 +1235,7 @@
     const ctuBadge = (f) => (f && f.foreign ? el('span', { class: 'badge ctu', title: 'Imported from another translation unit by CTU' }, 'CTU') : null);
     // Why a call was not inlined, with the options that change it (set for this file, then re-run).
     const reasons = eg.reasons || {};
-    const fixButton = (r) => (r.fixes && r.fixes.length ? fixButtons([r.fixes], 'egraph') : null);
-    const reasonView = (r) => [r.text, (r.links || []).map((l) => [' ', locLink(l)]), ' ', fixButton(r),
-      r.action === 'buildCtu' ? btn('Build CTU index', (e) => { e.stopPropagation(); post({ type: 'buildCtu' }); }, 'small') : null];
+    const reasonView = (r) => callReasonView(r, 'egraph');
     const opaqueSite = {};
     for (const c of eg.sites || []) for (const id of c.opaque) opaqueSite[id] = c;
     // For the node after a call that was evaluated without inlining: which call, and why.
@@ -1953,6 +1951,13 @@
       (e) => { e.stopPropagation(); post({ type: 'setFileOptions', options: Object.fromEntries(opts.map((o) => [o.option, o.value])), tab }); },
       'small', 'Set for this file and re-run'));
   }
+  // Why a call was not inlined, with the options that change it: set for this file, then re-run and come back to `tab`.
+  function callReasonView(r, tab) {
+    const at = (loc) => link(locText(loc), (e) => { e.stopPropagation(); reveal(loc); });
+    return [r.text, (r.links || []).map((l) => [' ', at(l)]), ' ',
+      r.fixes && r.fixes.length ? fixButtons([r.fixes], tab) : null,
+      r.action === 'buildCtu' ? btn('Build CTU index', (e) => { e.stopPropagation(); post({ type: 'buildCtu' }); }, 'small') : null];
+  }
   function gotoEGraphNode(id, withPath) {
     S.selected.egraph = id;
     S.egPathFor = withPath ? id : null;
@@ -2230,6 +2235,7 @@
         el('p', { class: 'note' }, `${actor.taggedNodes} ● · ${actor.stateChanges} ◆ · ${reps.length} report${reps.length === 1 ? '' : 's'}`),
         el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
         reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
+        /taint/i.test(actor.name) ? taintSection(m) : null,
         el('h4', {}, `Timeline (${actor.events.length})`),
         el('ol', { class: 'timeline mono' }, actor.events.slice(0, 400).map((e) =>
           el('li', { class: e.kind },
@@ -2256,6 +2262,59 @@
           el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
     );
     return splitView('checkers', left, timeline, false);
+  }
+
+  // The taint checker's steps as a tree: each step under the step whose tainted value it takes.
+  const TAINT_KINDS = {
+    source: ['source', 'The checker tainted a value here and took no tainted value for it.'],
+    propagation: ['propagation', 'A rule of the checker: the call took a tainted value, and what is listed is tainted after it.'],
+    filter: ['filter', 'A rule of the checker: what is listed is no longer tainted.'],
+    sink: ['sink', 'A report on tainted data.'],
+    stop: ['not propagated', 'The call took a tainted value, was not inlined, and the checker has no rule for it. What is listed is a new value after it.'],
+  };
+  function taintSection(m) {
+    const eg = m.egraph;
+    const t = eg && eg.taint;
+    if (!t || !t.steps.length) return null;
+    const byId = new Map(t.steps.map((s) => [s.id, s]));
+    const orderOf = new Map(eg.nodes.map((n) => [n.id, (n.points.find((p) => p.node_id !== undefined) || {}).node_id]));
+    const value = (v) => [v.where || '', v.where && v.name ? ' → ' : '', v.name ? el('b', {}, v.name) : null];
+    // A sink's message says what is tainted (index, size); only a call's argument is named.
+    const values = (s) => s.values.filter((v) => s.kind !== 'sink' || v.where).map((v, i) => el('span', { title: v.symbol || undefined }, i ? ', ' : ' ', value(s.kind === 'sink' ? { where: v.where } : v)));
+    const text = (s, r) => {
+      if (!/Construct|TemporaryObject/.test(s.stmtKind || '')) return s.stmt;
+      // clang prints a constructor call as its arguments.
+      return r && r.callee ? `${r.callee}(${s.stmt})` : `(constructor) ${s.stmt}`;
+    };
+    return [
+      el('h4', {}, 'Taint propagation'),
+      // clang 19 and newer: the part that tracks the taint is on without the part that reports.
+      t.reporterOff ? el('p', { class: 'eg-why' }, el('span', { class: 'mono' }, t.reporterOff), ' is not in the run: the taint is tracked, and the taint checker reports no sink.',
+        btn('Add to the run for this file', () => { post({ type: 'setPathCheckers', checkers: [...m.pathCheckers.filter((c) => c !== 'debug.Stats'), t.reporterOff], tab: 'checkers' }); S.checkerDraft = null; }, 'small')) : null,
+      el('ol', { class: 'taint mono' }, t.steps.map((s) => {
+        const [word, title] = TAINT_KINDS[s.kind] || [s.kind, ''];
+        const r = s.site ? (eg.reasons || {})[s.site] : null;
+        const report = s.kind === 'sink' ? (m.reports || []).findIndex((x) => x.checker === s.checker && x.message === s.message && (!s.location || x.line === s.location.line)) : -1;
+        // Under the deepest step it takes from; the others are named.
+        const also = s.from.filter((f) => byId.has(f)).sort((a, b) => byId.get(b).depth - byId.get(a).depth || a - b).slice(1);
+        return el('li', { style: `padding-left:${s.depth * 16}px` },
+          s.depth ? '↳ ' : '',
+          el('span', { class: 'badge taint-' + s.kind, title }, word), ' ',
+          el('b', {}, text(s, r)),
+          values(s),
+          s.call ? [' in ', el('b', {}, s.call)] : null,
+          el('span', { class: 'taint-at' },
+            s.location ? [' ', link(locText(s.location), () => reveal(s.location))] : null,
+            s.nodes.slice(0, 3).map((id) => [' ', link('#' + (orderOf.get(id) ?? '?'), () => gotoEGraphNode(id, true))]),
+            s.nodes.length > 3 ? ` +${s.nodes.length - 3}` : ''),
+          // The lines under a step start where its badge does.
+          el('div', { class: s.depth ? 'taint-more' : '' },
+            also.length ? el('div', { class: 'note' }, 'also from ', also.map((f, i) => [i ? ', ' : '', el('b', {}, byId.get(f).stmt)])) : null,
+            s.kind === 'sink' ? el('div', {}, s.checker, s.message ? ': ' : '',
+              report >= 0 ? link(s.message, () => { S.report = { idx: report, step: -1 }; S.tab = 'reports'; render(); }) : s.message || '') : null,
+            r ? el('div', { class: r.info ? 'note' : 'eg-why' }, callReasonView(r, 'checkers')) : null));
+      })),
+    ];
   }
 
   function diffView(before, after) {
