@@ -11,6 +11,16 @@ and writes `.vscode/settings.json` (which clang to use) and
 `.vscode/csa-inspector.json` (per-file checkers). Open the folder in VS Code
 (with Remote-SSH, on the machine where clang lives).
 
+To update a demo folder after a new version, run it again without `--clang`:
+
+```sh
+examples/demo/setup.sh ~/Development/csa-inspector-demo
+```
+
+The example files are replaced, the `.vscode` files stay as you saved them, and
+an example file that has no entry in `.vscode/csa-inspector.json` gets its
+checkers, under the names the folder's clang has for them.
+
 | File | What to look at |
 | --- | --- |
 | `src/buffer.c` | `unix.Malloc`: a leak on an error path and a use after free. **Checkers** tab → `unix.DynamicMemoryModeling` timeline (Allocated → Released). **Reports** → step through both paths. |

@@ -8,7 +8,7 @@
 # (which clang to use) and .vscode/csa-inspector.json (demo analyzer options).
 # Existing .vscode files are kept unless --clang is given (settings.json) or
 # --force is given (both); example files new to csa-inspector.json get their
-# entry added.
+# entry added, with the checker names of the clang settings.json is set to.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,7 +25,16 @@ while [ $# -gt 0 ]; do
 done
 target="${target:-$PWD/csa-inspector-demo}"
 
-# Pick a clang: --clang, $CSA_CLANG, `clang`, then the newest clang-NN on PATH.
+# Pick a clang: --clang, $CSA_CLANG, the one a demo that is already there is set to
+# (the checker names below must be this clang's), `clang`, then the newest clang-NN on PATH.
+if [ -z "$clang" ] && [ -f "$target/.vscode/settings.json" ]; then
+  saved="$(sed -n 's/.*"csaInspector\.clangPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$target/.vscode/settings.json" | head -1)"
+  case "$saved" in
+    */*) ;;
+    ?*) saved="$(command -v "$saved" 2>/dev/null || true)" ;;
+  esac
+  if [ -n "$saved" ] && "$saved" --version >/dev/null 2>&1; then clang="$saved"; fi
+fi
 if [ -z "$clang" ]; then
   if command -v clang >/dev/null 2>&1; then
     clang="$(command -v clang)"
