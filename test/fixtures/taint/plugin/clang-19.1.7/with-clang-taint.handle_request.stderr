@@ -1,0 +1,26 @@
+ANALYZE (Syntax): /fixtures/q.c handle_request : 0.2 ms
+ANALYZE (Path,  Inline_Regular): /fixtures/q.c handle_request : 0.4 ms
+writing to the newly created file /fixtures/tmp-plugin/egraph-1796833256725-py58h2.dot
+ done. 
+Every top-level function was skipped.
+/fixtures/q.c:7:40:{7:51-7:54}: warning: Query built from a request [demo.QuerySink]
+    7 |  void handle_request(const char *req) { exec_query(req); }
+      |                                         ^          ~~~
+/fixtures/q.c:7:6: note: [debug] analyzing from handle_request
+    7 |  void handle_request(const char *req) { exec_query(req); }
+      |       ^
+/fixtures/q.c:7:40:{7:51-7:54}: note: Query built from a request
+    7 |  void handle_request(const char *req) { exec_query(req); }
+      |                                         ^          ~~~
+===-------------------------------------------------------------------------===
+                                Analyzer timers
+===-------------------------------------------------------------------------===
+  Total Execution Time: 0.0006 seconds (0.0006 wall clock)
+
+   ---User Time---   --System Time--   --User+System--   ---Wall Time---  ---Instr---  --- Name ---
+   0.0003 ( 74.1%)   0.0001 ( 46.4%)   0.0004 ( 64.5%)   0.0004 ( 64.5%)    2816709  Path exploration time
+   0.0001 ( 22.5%)   0.0001 ( 52.3%)   0.0002 ( 32.9%)   0.0002 ( 32.9%)    1304828  Syntax-based analysis time
+   0.0000 (  3.4%)   0.0000 (  1.4%)   0.0000 (  2.7%)   0.0000 (  2.7%)      80351  Path-sensitive report post-processing time
+   0.0004 (100.0%)   0.0002 (100.0%)   0.0006 (100.0%)   0.0006 (100.0%)    4201888  Total
+
+1 warning generated.

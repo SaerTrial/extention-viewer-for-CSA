@@ -53,6 +53,7 @@ import {
   saveOptions,
 } from '../src/options';
 import {
+  DIAGNOSTIC_LINE,
   analysisTimeMs,
   analyzedFunctionFiles,
   checkerActivity,
@@ -77,6 +78,7 @@ import {
   progressLines,
   splitCallGraphNames,
   unlocatedErrors,
+  type BugReport,
 } from '../src/parsers';
 import { cfgHasLoop, diffRuns, summarizeRun, type RunSummary } from '../src/runDiff';
 import { baseRegion, callArguments, carried, isTaintReport, symbolRegion, taintFlows, taintReporterOff, taintedSymbols, type TaintModel, type TaintStep } from '../src/taint';
@@ -3235,6 +3237,7 @@ describe('taint propagation', () => {
   const demo = path.join(root, 'examples', 'demo');
   const flowsC = path.join(taintDir, 'flows.c');
   const flowsCxx = path.join(taintDir, 'flows.cpp');
+  const othersC = path.join(taintDir, 'others.c');
   const demoFlow = path.join(demo, 'src', 'taint_flow.c');
   let dir: string;
   let taintRunner: ClangRunner;
@@ -3253,7 +3256,7 @@ describe('taint propagation', () => {
     dir = fs.mkdtempSync(path.join(work, 'taint-'));
     db = path.join(dir, 'compile_commands.json');
     fs.writeFileSync(db, JSON.stringify([
-      ...['flows.c', 'rows.c'].map((f) => ({ directory: taintDir, file: f, arguments: ['cc', '-std=c11', '-c', f] })),
+      ...['flows.c', 'rows.c', 'others.c'].map((f) => ({ directory: taintDir, file: f, arguments: ['cc', '-std=c11', '-c', f] })),
       { directory: taintDir, file: 'flows.cpp', arguments: ['c++', '-std=c++17', '-c', 'flows.cpp'] },
       ...['src/taint_flow.c', 'src/table.c'].map((f) => ({ directory: demo, file: f, arguments: ['cc', '-std=c11', '-Iinclude', '-c', f] })),
     ]));
@@ -3279,7 +3282,7 @@ describe('taint propagation', () => {
 
   interface Flow {
     model: TaintModel | undefined;
-    /** One line per step, indented by its depth: kind, statement, "in <call>", [values]. */
+    /** One line per step, indented by its depth: kind, statement (or "(entry)" where there is none), "in <call>", [values]. */
     tree: string[];
     step: (stmt: string) => TaintStep;
     reasons: Record<string, CallReason>;
@@ -3287,14 +3290,14 @@ describe('taint propagation', () => {
     reports: number;
   }
   const line = (s: TaintStep) =>
-    `${'  '.repeat(s.depth)}${s.kind} ${s.stmt}${s.call ? ` in ${s.call}` : ''} [${s.values.map((v) => [v.where, v.name].filter(Boolean).join(' → ')).join(', ')}]`;
+    `${'  '.repeat(s.depth)}${s.kind} ${s.at ? `(${s.at})` : s.stmt}${s.call ? ` in ${s.call}` : ''} [${s.values.map((v) => [v.where, v.name].filter(Boolean).join(' → ')).join(', ')}]`;
 
   /** One function, run and read the way the panel does it. */
   async function flow(
     t: TestContext,
     file: string,
     fn: string,
-    o: { config?: Record<string, string>; ctu?: boolean; noIndex?: boolean; checkers?: string[] } = {},
+    o: { config?: Record<string, string>; ctu?: boolean; noIndex?: boolean; checkers?: string[]; reports?: (r: BugReport[]) => BugReport[] } = {},
   ): Promise<Flow | undefined> {
     if (o.ctu && !index) {
       t.skip('set CSA_EXTDEF to build a CTU index');
@@ -3310,7 +3313,7 @@ describe('taint propagation', () => {
     const top = fn.replace(/\(.*$/, '');
     const calls = egraphCalls(g, { top, foreign: (f) => isCtuSource(f, r.cwd, loaded) });
     const all = parseClangDiagnostics(r.stderr);
-    const reports = groupReports(all);
+    const reports = (o.reports ?? ((x) => x))(groupReports(all));
     const known = o.noIndex ? undefined : index;
     const reasons = explainCalls(calls.sites, {
       top,
@@ -3379,6 +3382,9 @@ describe('taint propagation', () => {
     assert.equal(taintReporterOff(clang19, ['alpha.security.tai']), 'alpha.security.taint.GenericTaint', 'a package is a whole name part');
     assert.equal(taintReporterOff(['optin.taint.GenericTaint', 'optin.taint.TaintPropagation'], ['core', 'optin.taint.TaintPropagation']), 'optin.taint.GenericTaint');
     assert.equal(taintReporterOff(['core.DivideZero', 'alpha.security.taint.TaintPropagation'], ['core', 'alpha.security.taint.TaintPropagation']), undefined, 'clang 18: one checker tracks and reports');
+    // Only when the map is the tracking part's: a checker of the user's that prints it says nothing about clang's.
+    assert.equal(taintReporterOff(clang19, ['core', 'alpha.security.taint.TaintPropagation'], 'alpha.security.taint.TaintPropagation'), 'alpha.security.taint.GenericTaint');
+    assert.equal(taintReporterOff(clang19, ['core', 'demo.PacketSource', 'demo.TaintPrinter'], 'demo.TaintPrinter'), undefined);
 
     assert.equal(baseRegion('Element{buf,0 S64b,char}'), 'buf');
     assert.equal(baseRegion('r.len'), 'r');
@@ -3549,6 +3555,111 @@ describe('taint propagation', () => {
     ]);
   });
 
+  it('reads what a diagnostic highlights: the ranges behind its location', () => {
+    const out = [
+      'q.c:5:65:{5:76-5:77}: warning: Query built from a request [demo.QuerySink]',
+      '    5 | void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }',
+      '      |                                                                 ^          ~',
+      "q.c:5:53:{5:53-5:55}{5:49-6:2}: note: Assuming 'p' is non-null",
+      'q.c:5:49: note: Taking false branch',
+      "q.c:9:3: warning: Potential leak of memory pointed to by 'p' [unix.Malloc]",
+      "C:\\src\\q.c:9:3:{9:3-9:4}: error: use of undeclared identifier 'x'",
+    ].join('\n');
+    const diags = parseClangDiagnostics(out);
+    const arg = { line: 5, column: 76, endLine: 5, endColumn: 77 };
+    assert.deepEqual(
+      diags.map((d) => [d.file, d.line, d.column, d.severity, d.checker, d.ranges]),
+      [
+        ['q.c', 5, 65, 'warning', 'demo.QuerySink', [arg]],
+        ['q.c', 5, 53, 'note', undefined, [{ line: 5, column: 53, endLine: 5, endColumn: 55 }, { line: 5, column: 49, endLine: 6, endColumn: 2 }]],
+        ['q.c', 5, 49, 'note', undefined, undefined],
+        ['q.c', 9, 3, 'warning', 'unix.Malloc', undefined],
+        ['C:\\src\\q.c', 9, 3, 'error', undefined, [{ line: 9, column: 3, endLine: 9, endColumn: 4 }]],
+      ],
+    );
+    const [query, leak] = groupReports(diags);
+    assert.deepEqual([query.message, query.ranges, query.path.length], ['Query built from a request', [arg], 2]);
+    assert.equal('ranges' in leak, false, 'a report with a path end of its own has none');
+    // With its ranges a diagnostic is still no line of a checker's dump.
+    assert.deepEqual(out.split('\n').map((l) => DIAGNOSTIC_LINE.test(l)), [true, false, false, true, true, true, true]);
+    assert.deepEqual(parseTrace('debug.DumpCalls', out), []);
+  });
+
+  it('takes the report of any checker for a sink when what it highlights is tainted', async (t) => {
+    const checkers = ['core', TAINT, BOUNDS, 'unix.Malloc'];
+    const above = ['source getenv("T_N") [return value]', '  propagation atoi(getenv("T_N")) [return value → n]'];
+    // An index past the end: the array bound checker says nothing of taint here, and its warning highlights the subscript.
+    const index = await flow(t, othersC, 'o_index', { checkers });
+    if (!index) return;
+    assert.deepEqual(index.tree, [...above, '    sink table[n] [n]']);
+    const sink = index.step('table[n]');
+    assert.equal(sink.checker, BOUNDS);
+    assert.deepEqual(index.model!.checkers, [index.model!.checker, BOUNDS], 'who takes part: the checker that prints the map, the one that reports');
+    assert.deepEqual(index.model!.steps.slice(0, 2).map((s) => s.checker), [undefined, undefined], "clang's taint checker does not name itself on its transitions");
+    if (!/taint/i.test(sink.message!)) {
+      // Without the range nothing ties the warning to the tainted index.
+      const bare = await flow(t, othersC, 'o_index', { checkers, reports: (rs) => rs.map((r) => ({ ...r, ranges: undefined })) });
+      assert.deepEqual(bare!.tree, above);
+    }
+    // A report about something else in a statement that takes a tainted value: a null pointer stored
+    // through, a freed pointer passed next to it, a garbage operand, a divisor that is the constant 0 by now.
+    for (const fn of ['o_null', 'o_freed', 'o_garbage', 'o_zero']) {
+      const other = await flow(t, othersC, fn, { checkers });
+      assert.ok(other!.reports >= 1, `${fn}: clang reports there`);
+      assert.deepEqual(other!.tree, above, fn);
+    }
+    // The limit of going by what is highlighted: a pointer from getenv() freed twice is a tainted value in a report.
+    const twice = await flow(t, othersC, 'o_twice', { checkers });
+    assert.deepEqual(twice!.tree, ['source getenv("T_E") [return value → e]', '  sink free(e) [1st argument]']);
+    assert.equal(twice!.step('free(e)').checker, 'unix.Malloc');
+  });
+
+  it("a checker of the user's own: its source, a parameter it taints on entry, its report as a sink", () => {
+    // Saved runs of a plugin (test/fixtures/taint/plugin) with Homebrew clang 19.1.7: demo.PacketSource taints
+    // what read_packet() returns and handle_request()'s parameter, demo.QuerySink reports
+    // "Query built from a request" at exec_query(), demo.TaintPrinter only prints the taint map.
+    const dir = path.join(taintDir, 'plugin', 'clang-19.1.7');
+    const saved = (name: string, fn: string) => {
+      const g = parseExplodedGraphDot(zlib.gunzipSync(fs.readFileSync(path.join(dir, `${name}.dot.gz`))).toString('utf8'));
+      const reports = groupReports(parseClangDiagnostics(fs.readFileSync(path.join(dir, `${name}.stderr`), 'utf8')));
+      const model = taintFlows(g, egraphCalls(g, { top: fn }), { warnings: reportWarnings(g, { reports, resolve: (f) => f }), hasBody: () => false });
+      assert.ok(model, name);
+      return { model: model!, steps: model!.steps, tree: model!.steps.map(line), reports, rows: checkerActivity(g).map((a) => a.name) };
+    };
+
+    // With clang's taint checker in the run, which prints the map.
+    const call = saved('with-clang-taint.from_call', 'from_call');
+    assert.deepEqual(call.tree, ['source read_packet() [return value → p]', '  sink exec_query(p) [1st argument]']);
+    assert.deepEqual(call.steps.map((s) => [s.checker, s.message]), [['demo.PacketSource', undefined], ['demo.QuerySink', 'Query built from a request']]);
+    assert.equal(call.reports.length, 1);
+    assert.ok(!isTaintReport(call.reports[0]), 'neither its name nor its words say taint');
+    assert.deepEqual(call.reports[0].ranges, [{ line: 5, column: 76, endLine: 5, endColumn: 77 }], 'it highlights the argument');
+    assert.deepEqual(call.model.checkers, ['alpha.security.taint.TaintPropagation', 'demo.PacketSource', 'demo.QuerySink']);
+    assert.ok(call.model.checkers.every((c) => call.rows.includes(c)), 'each has a row in the Checkers tab');
+
+    // checkBeginFunction: the node goes on with the first statement of the body, which did not taint req.
+    const entry = saved('with-clang-taint.handle_request', 'handle_request');
+    assert.deepEqual(entry.tree, ['source (entry) [req]', '  sink exec_query(req) [1st argument]']);
+    assert.deepEqual([entry.steps[0].stmt, entry.steps[0].at, entry.steps[0].checker, entry.steps[0].stmtKind], ['', 'entry', 'demo.PacketSource', undefined]);
+    assert.equal(entry.steps[0].values[0].symbol, 'reg_$1<const char * req>');
+    assert.equal(entry.steps[1].checker, 'demo.QuerySink');
+
+    // Its source, then a rule of clang's and the array bound checker's sink.
+    const index = saved('with-clang-taint.to_index', 'to_index');
+    assert.deepEqual(index.tree, ['source read_packet() [return value → p]', '  propagation atoi(p) [return value → n]', '    sink table[n] [n]']);
+    assert.deepEqual(index.steps.map((s) => s.checker), ['demo.PacketSource', undefined, 'alpha.security.ArrayBoundV2']);
+
+    // Without clang's taint checker: the map is in the dump because a checker prints it (taint::printTaint).
+    const own = saved('printer-only.from_call', 'from_call');
+    assert.deepEqual(own.tree, call.tree);
+    assert.equal(own.model.checker, 'demo.TaintPrinter');
+    assert.deepEqual(own.model.checkers, ['demo.TaintPrinter', 'demo.PacketSource', 'demo.QuerySink']);
+    // The hint about the reporting part of clang's taint checker is for clang's map.
+    const names = ['alpha.security.taint.GenericTaint', 'alpha.security.taint.TaintPropagation', 'debug.TaintTest'];
+    assert.equal(taintReporterOff(names, ['core', 'demo.PacketSource', 'demo.QuerySink', 'demo.TaintPrinter'], own.model.checker), undefined);
+    assert.equal(taintReporterOff(names, ['core', 'demo.PacketSource', 'demo.QuerySink', 'alpha.security.taint.GenericTaint'], call.model.checker), undefined);
+  });
+
   it('C++: the taint stops at std::string\'s constructor, and goes through an inlined method', async (t) => {
     const str = await flow(t, flowsCxx, 't_string()');
     if (!str) return;
@@ -3584,6 +3695,7 @@ describe('taint propagation', () => {
       [flowsCxx, 't_method()', {}],
       ...demoFns.map((fn): [string, string, Parameters<typeof flow>[3]] => [demoFlow, fn, {}]),
       [demoFlow, 'lookup_row', { ctu: true }],
+      ...['o_index', 'o_null', 'o_freed', 'o_garbage', 'o_twice', 'o_zero'].map((fn): [string, string, Parameters<typeof flow>[3]] => [othersC, fn, { checkers: ['core', TAINT, BOUNDS, 'unix.Malloc'] }]),
     ];
     for (const [file, fn, o] of runs) {
       const f = await flow(t, file, fn, o);

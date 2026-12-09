@@ -1,0 +1,32 @@
+ANALYZE (Syntax): /fixtures/q.c from_call : 12.6 ms
+ANALYZE (Path,  Inline_Regular): /fixtures/q.c from_call : 10.9 ms
+writing to the newly created file /fixtures/tmp-plugin/egraph-1796833255148-de5tc3.dot
+ done. 
+Every top-level function was skipped.
+/fixtures/q.c:5:65:{5:76-5:77}: warning: Query built from a request [demo.QuerySink]
+    5 |  void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }
+      |                                                                  ^          ~
+/fixtures/q.c:5:6: note: [debug] analyzing from from_call
+    5 |  void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }
+      |       ^
+/fixtures/q.c:5:53:{5:53-5:55}: note: Assuming 'p' is non-null
+    5 |  void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }
+      |                                                      ^~
+/fixtures/q.c:5:49: note: Taking false branch
+    5 |  void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }
+      |                                                  ^
+/fixtures/q.c:5:65:{5:76-5:77}: note: Query built from a request
+    5 |  void from_call(void) { char *p = read_packet(); if (!p) return; exec_query(p); }
+      |                                                                  ^          ~
+===-------------------------------------------------------------------------===
+                                Analyzer timers
+===-------------------------------------------------------------------------===
+  Total Execution Time: 0.0044 seconds (0.0246 wall clock)
+
+   ---User Time---   --System Time--   --User+System--   ---Wall Time---  ---Instr---  --- Name ---
+   0.0001 ( 21.8%)   0.0018 ( 47.0%)   0.0019 ( 43.9%)   0.0135 ( 55.2%)   10183003  Syntax-based analysis time
+   0.0004 ( 74.2%)   0.0020 ( 51.5%)   0.0024 ( 54.3%)   0.0109 ( 44.2%)   12895800  Path exploration time
+   0.0000 (  4.0%)   0.0001 (  1.5%)   0.0001 (  1.8%)   0.0001 (  0.6%)     390439  Path-sensitive report post-processing time
+   0.0006 (100.0%)   0.0039 (100.0%)   0.0044 (100.0%)   0.0246 (100.0%)   23469242  Total
+
+1 warning generated.

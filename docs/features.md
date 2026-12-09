@@ -634,7 +634,7 @@ takes.
 | *source* | The checker tainted a value and took no tainted value for it: what `getenv()` returns, what `scanf()` writes. `stdin` is one where it is passed. |
 | *propagation* | A rule of the checker passed the taint on: to the *return value* of `atoi(s)`, to the *1st argument* of `snprintf(buf, …)`. |
 | *filter* | A rule took a value off the checker's list. |
-| *sink* | A report on tainted data: the taint checker's own (`system(cmd)`), or another checker's (a tainted index, divisor or size). The message opens the report. |
+| *sink* | A report on tainted data: the taint checker's own (`system(cmd)`), or another checker's (a tainted index, divisor or size). A report counts when it says taint, or when what it highlights holds a tainted value. The message opens the report. |
 | *not propagated* | A call that was not inlined and that no rule covers. What it returned, a buffer it may write to and every global are new values after it, and the taint is gone from them. The row says why the call was not inlined, with the buttons of [*Calls*](#calls-that-were-not-inlined). |
 
 After *return value →* is where the value is stored, and a value's tooltip has
@@ -678,8 +678,40 @@ CTU index* on that row gets the index reported:
 
 ![Taint propagation of lookup_row: not propagated at row_of(i), with the reason and Build CTU index](images/taint-stop.png)
 
-Tried with clang 18 on Linux and clang 19.1.7 on macOS. What the taint checker
-misses on C++ is in [cxx-gaps.md](cxx-gaps.md#taint).
+#### A taint checker of your own
+
+The steps come from the taint list clang keeps for every checker that uses its
+taint API (`clang/StaticAnalyzer/Checkers/Taint.h`), so a checker of your own
+shows in them like clang's:
+
+![Taint propagation with a plugin's checkers: demo.PacketSource taints a parameter on function entry, demo.QuerySink reports the call that takes it](images/taint-own-checker.png)
+
+| Your checker | In the list |
+| --- | --- |
+| taints a value (`taint::addTaint`) | A *source*, or a *propagation* when the statement took a tainted value. The line under the step names the checker. |
+| taints a value in `checkBeginFunction` | A *source* at *function entry*, with the parameter or global the value is of. |
+| reports (`emitReport`) | A *sink* when what the report highlights holds a tainted value: the range it was given with `addRange`, or else its statement. Its wording does not matter. |
+
+The list needs the taint list in clang's dump. clang's taint checker prints it,
+so keep that one in the run next to yours; its rules then carry your taint on
+(`atoi`, `snprintf`, …) and its sinks report it. Without it, have a checker of
+yours print the list from `printState`, with `taint::printTaint(State, Out, NL,
+Sep)`; a library call is then *not propagated* unless your checker has a rule
+for it. With neither there are no steps, and nothing in the dump to say why.
+
+*Taint propagation* is under every checker a step names, and under the one
+that prints the list. A plugin is loaded with two lines under *Extra -cc1
+flags* in **Options**, `-load` and the path of the library, and its checkers are
+typed into the checker field by name: the list there has clang's own.
+
+What a report highlights is all the list goes by. A null dereference at
+`p->f = n` with a tainted `n` is no sink, because it highlights `p`. A double
+free of a pointer that came from `getenv()` is one, though taint is not what it
+is about.
+
+Tried with clang 18 on Linux and clang 19.1.7 on macOS, a plugin's checkers
+with clang 19.1.7 on macOS. What the taint checker misses on C++ is in
+[cxx-gaps.md](cxx-gaps.md#taint).
 
 ## Re-running and comparing
 

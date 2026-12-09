@@ -89,7 +89,7 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
    | CFG, live variables, live expressions, dominators, post-dominators, control dependencies | `-analyzer-checker=debug.DumpX -analyze-function=<fn>`, driver flag `--analyzer-no-default-checks` |
    | Call graph | `-analyzer-checker=debug.DumpCallGraph` (whole TU) |
    | Function list | `-analyzer-display-progress`, driver flag `--analyzer-no-default-checks`: with no checker on, clang names every function it would analyze and explores nothing. The list is the syntax-mode entries, the functions the dumps have a CFG for (not a lambda's call operator) |
-   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot -analyzer-opt-analyze-headers [-trim-egraph] -analyze-function=<fn>` (with `-analyze-function`, analyze-headers only lets the one function be in a header) |
+   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot -fdiagnostics-print-source-range-info -analyzer-opt-analyze-headers [-trim-egraph] -analyze-function=<fn>` (with `-analyze-function`, analyze-headers only lets the one function be in a header; the ranges say what each report highlights, for the [taint sinks](#taint-steps)) |
    | Whole file (TU view, CTU on) | `-analyzer-display-progress` with clang's default checkers: its errors say what CTU could not import |
 
    The toolchain check runs alongside and is cached per clang path and mtime.
@@ -376,7 +376,22 @@ the steps out of the states.
 `Tainted symbols:` and one symbol per line (`taintedSymbols()`). A node whose
 list grew is a source or a propagation, one whose list shrank is a filter. The
 statement is the node's first program point: the dump folds the points that
-follow with the same state into the node.
+follow with the same state into the node. When that point is no statement, a
+checker changed the map in `checkBeginFunction` (the edge out of the entry
+block, with the checker's tag) or in `checkEndFunction`: the step has no
+statement then (`at`: `entry`, `exit`), and its values are named after the
+regions in their symbols (`reg_$1<const char * req>` is `req`). The statements
+that follow in the node are the body's first ones and have nothing to do with
+it.
+
+**Whose step.** The map is clang's (`Taint.h`), shared by every checker that
+calls `taint::addTaint`, and printed by whichever checker prints it: clang's
+taint checker, or one that calls `taint::printTaint` in its `printState`. So
+nothing here goes by a checker's name. A step's `checker` is the tag of the
+node's first point, when that names a checker: clang's taint checker tags its
+transitions with a note tag (`Note Tag`), a plugin's `addTransition` leaves the
+checker's own name. `TaintModel.checkers` has the printer and every checker a
+step names; the Checkers tab shows the section under each.
 
 **What a step takes.** The nearest node above with a `PreStmt` point of the
 statement has the state before the call, with the values of the argument
@@ -393,12 +408,27 @@ a tainted value is a propagation, placed under the step that tainted the value
 call: in the call's own value (*return value*, and the path below is followed
 to the variable or field it is bound to), or in or behind an argument.
 
-**Sinks.** A report node whose warning is on tainted data: the taint checker's,
-or one that says *tainted* (the array bound checker's index, a divisor, a VLA
-size), as `reportWarnings()` matches warnings to nodes. `debug.TaintTest` is
-left out: it reports every tainted expression. For a statement that is not a
-call, the operands are the expressions alive in the state whose text is part of
-the statement's and of no other such expression's.
+**Sinks.** A report node whose warning is on tainted data, as
+`reportWarnings()` matches warnings to nodes. Two ways to tell. The warning
+highlights a tainted operand of its statement: the exploded-graph run has
+`-fdiagnostics-print-source-range-info`, clang prints `file:5:65:{5:76-5:77}:
+warning: …`, and the ranges are those of the report's last path piece, which
+are the checker's `addRange()` ones or else the statement's. That needs the
+path notes (`-analyzer-output=text`, which every run has): without them clang
+puts the statement's own range in front of the checker's, `{38:3-38:12}{38:7-38:8}`
+for a freed pointer passed to a call, and every report would be one on its
+whole statement. An operand is in a
+range when the start of its expression is: a state lists expressions without
+locations, so the starts come from the program points that evaluated them
+(`stmt_id`). Or the warning says so (`isTaintReport()`: the taint checker's, or
+one with *tainted* in its words, as the array bound checker's index, a divisor,
+a VLA size), which is what is left when a warning has no range or the node none
+of its own warnings. The checkers of `debug.*` are left out: `debug.TaintTest`
+reports every tainted expression. For a statement that is not a call, the
+operands are the expressions alive in the state whose text is part of the
+statement's and of no other such expression's. A value that was tainted and is
+a constant on this path (`10 / n` after `n == 0`) is no tainted value: the
+state has the constant.
 
 **Not propagated.** For each call `egraphCalls()` has as not inlined, the states
 before and after it are compared: the call took a tainted value and its result
@@ -413,10 +443,11 @@ path and the loop iteration; `nodes` has the node of each.
 
 **The part that reports.** Since clang 19 the checker is two: `TaintPropagation`
 keeps the map, and `GenericTaint`, which depends on it, reports. The map is
-printed under the first name and the warnings carry the second, which is why
-nothing above goes by the checker's name. `taintReporterOff()` names the
-reporting checker when the clang has one and the run leaves it off, and the
-panel offers to add it.
+printed under the first name and the warnings carry the second.
+`taintReporterOff()` names the reporting checker when the clang has one, the
+run leaves it off and the map is the tracking part's, and the panel offers to
+add it. With the map of another checker it says nothing: clang's tracking part
+may not be in the run at all.
 
 ### The Z3 crosscheck
 

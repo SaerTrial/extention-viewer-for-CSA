@@ -421,6 +421,14 @@ export function parsePairsDump(text: string): TreePairs[] {
   return out;
 }
 
+/** What a diagnostic highlights, in its own file: from a line and column up to, not including, another. */
+export interface DiagnosticRange {
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+}
+
 export interface Diagnostic {
   file: string;
   line: number;
@@ -428,22 +436,40 @@ export interface Diagnostic {
   severity: string;
   message: string;
   checker?: string;
+  /** With -fdiagnostics-print-source-range-info: the ranges clang underlines. A report's are what its checker gave it, or else its statement. */
+  ranges?: DiagnosticRange[];
 }
+
+/**
+ * `file:line:column: ` in front of a diagnostic, with the ranges clang prints
+ * behind the column under -fdiagnostics-print-source-range-info:
+ * `q.c:5:65:{5:76-5:77}: warning: …`.
+ */
+const DIAGNOSTIC_AT = String.raw`:(\d+):(\d+):(?:((?:\{\d+:\d+-\d+:\d+\})+):)? `;
+/** A line that is a located diagnostic of clang: not part of a checker's dump. */
+export const DIAGNOSTIC_LINE = new RegExp(String.raw`^\S.*` + DIAGNOSTIC_AT + '(warning|error|note|remark): ');
 
 /** Parse clang's textual diagnostics (used for debug.ExprInspection etc.). */
 export function parseClangDiagnostics(text: string): Diagnostic[] {
   const out: Diagnostic[] = [];
-  const re = /^(.*?):(\d+):(\d+): (warning|error|fatal error|note|remark): (.*?)(?: \[([\w.,-]+)\])?$/;
+  const re = new RegExp('^(.*?)' + DIAGNOSTIC_AT + String.raw`(warning|error|fatal error|note|remark): (.*?)(?: \[([\w.,-]+)\])?$`);
   for (const line of progressLines(text)) {
     const m = re.exec(line);
     if (m) {
+      const ranges = [...(m[4] ?? '').matchAll(/\{(\d+):(\d+)-(\d+):(\d+)\}/g)].map((r) => ({
+        line: Number(r[1]),
+        column: Number(r[2]),
+        endLine: Number(r[3]),
+        endColumn: Number(r[4]),
+      }));
       out.push({
         file: m[1],
         line: Number(m[2]),
         column: Number(m[3]),
-        severity: m[4],
-        message: m[5],
-        checker: m[6],
+        severity: m[5],
+        message: m[6],
+        checker: m[7],
+        ...(ranges.length ? { ranges } : {}),
       });
     }
   }
@@ -931,6 +957,8 @@ export interface BugReport {
   file: string;
   line: number;
   column: number;
+  /** What the warning highlights (Diagnostic.ranges). */
+  ranges?: DiagnosticRange[];
   /** Path notes in order; with -analyzer-output=text the last one repeats the message at the bug location. */
   path: Diagnostic[];
 }
@@ -954,6 +982,7 @@ export function groupReports(diags: Diagnostic[]): BugReport[] {
       file: d.file,
       line: d.line,
       column: d.column,
+      ...(d.ranges ? { ranges: d.ranges } : {}),
       path: [],
     };
     out.push(cur);
@@ -1117,7 +1146,7 @@ const TRACE_NOISE = [
   /^writing to the newly created file /,
   /^ ?done\.\s*$/,
   /^\d+ (warnings?|errors?)( and \d+ \w+)? generated\.$/,
-  /^\S.*:\d+:\d+: (warning|error|note|remark): /,
+  DIAGNOSTIC_LINE,
   /^\s*\d* \|/, // caret / source excerpt lines
 ];
 

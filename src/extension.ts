@@ -55,6 +55,7 @@ import {
   BugReport,
   CallGraphEdge,
   CtuImportError,
+  DIAGNOSTIC_LINE,
   EGraph,
   checkerActivity,
   compileErrors,
@@ -461,7 +462,7 @@ function dumpText(r: RunResult): string {
     .split(/\r?\n/)
     .filter(
       (l) =>
-        !/^\S.*:\d+:\d+: (warning|error|note|remark): /.test(l) &&
+        !DIAGNOSTIC_LINE.test(l) &&
         // A diagnostic's include stack, source excerpt ("  22 |   return buf[0];") and caret line.
         !/^In file included from |^\s+from \S.*:\d+:$/.test(l) &&
         !/^\s*\d+ \| /.test(l) &&
@@ -1108,7 +1109,7 @@ async function inspect(
                 hasBody: (site) => hasBodyElsewhere(reasons[site]),
               });
               if (taint) {
-                taint.reporterOff = taintReporterOff((await getCheckerCatalog()).all.map((c) => c.name), [...pathCheckers.base, ...pathCheckers.extra]);
+                taint.reporterOff = taintReporterOff((await getCheckerCatalog()).all.map((c) => c.name), [...pathCheckers.base, ...pathCheckers.extra], taint.checker);
               }
               egraphModel = {
                 nodeCount: g.nodes.length,

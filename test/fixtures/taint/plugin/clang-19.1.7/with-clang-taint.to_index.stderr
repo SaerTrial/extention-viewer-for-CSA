@@ -1,0 +1,33 @@
+ANALYZE (Syntax): /fixtures/q.c to_index : 0.2 ms
+ANALYZE (Path,  Inline_Regular): /fixtures/q.c to_index : 1.6 ms
+writing to the newly created file /fixtures/tmp-plugin/egraph-1796833256753-afthtq.dot
+ done. 
+Every top-level function was skipped.
+/fixtures/q.c:6:79:{6:79-6:87}: warning: Potential out of bound access to 'table' with tainted index [alpha.security.ArrayBoundV2]
+    6 |  int to_index(void) { char *p = read_packet(); int n = p ? atoi(p) : 0; return table[n]; }
+      |                                                                                ^~~~~~~~
+/fixtures/q.c:6:5: note: [debug] analyzing from to_index
+    6 |  int to_index(void) { char *p = read_packet(); int n = p ? atoi(p) : 0; return table[n]; }
+      |      ^
+/fixtures/q.c:6:55:{6:55-6:56}: note: Assuming 'p' is non-null
+    6 |  int to_index(void) { char *p = read_packet(); int n = p ? atoi(p) : 0; return table[n]; }
+      |                                                        ^
+/fixtures/q.c:6:55: note: '?' condition is true
+/fixtures/q.c:6:59:{6:59-6:66}: note: Taint propagated to the return value
+    6 |  int to_index(void) { char *p = read_packet(); int n = p ? atoi(p) : 0; return table[n]; }
+      |                                                            ^~~~~~~
+/fixtures/q.c:6:79:{6:79-6:87}: note: Access of 'table' with a tainted index that may be negative or too large
+    6 |  int to_index(void) { char *p = read_packet(); int n = p ? atoi(p) : 0; return table[n]; }
+      |                                                                                ^~~~~~~~
+===-------------------------------------------------------------------------===
+                                Analyzer timers
+===-------------------------------------------------------------------------===
+  Total Execution Time: 0.0010 seconds (0.0018 wall clock)
+
+   ---User Time---   --System Time--   --User+System--   ---Wall Time---  ---Instr---  --- Name ---
+   0.0004 ( 76.8%)   0.0003 ( 70.0%)   0.0007 ( 73.9%)   0.0016 ( 85.8%)    4560207  Path exploration time
+   0.0001 ( 18.2%)   0.0001 ( 28.3%)   0.0002 ( 22.5%)   0.0002 ( 12.3%)    1428101  Syntax-based analysis time
+   0.0000 (  5.0%)   0.0000 (  1.6%)   0.0000 (  3.6%)   0.0000 (  2.0%)     176840  Path-sensitive report post-processing time
+   0.0006 (100.0%)   0.0004 (100.0%)   0.0010 (100.0%)   0.0018 (100.0%)    6165148  Total
+
+1 warning generated.

@@ -28,6 +28,13 @@ export interface FileOptions {
 
 /** Has clang print the time it spent on each function it analyzes. */
 export const SHOW_TIME = '-analyzer-display-progress';
+/**
+ * Has clang print what each diagnostic highlights behind its location (parseClangDiagnostics() reads it).
+ * A warning's ranges are its checker's only together with -analyzer-output=text, which run() always adds:
+ * without the path notes clang puts the range of the whole statement in front of them. The flag also
+ * indents each source excerpt and caret line by one more space.
+ */
+export const PRINT_RANGES = '-fdiagnostics-print-source-range-info';
 
 /**
  * The options of the exploded graph run of the panel: what the file has, and clang also says how
@@ -485,7 +492,8 @@ export class ClangRunner {
   ): Promise<RunResult & { dotPath: string }> {
     const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
     const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
-    const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`];
+    // The ranges tell what a report points at: `q.c:5:65:{5:76-5:77}: warning: …` (taintFlows() looks for a tainted value there).
+    const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`, PRINT_RANGES];
     if (analyzeFunction) {
       // A function defined in a header gets path-sensitive analysis (and a graph) only
       // with this. With -analyze-function it adds nothing else: only that function runs.

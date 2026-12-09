@@ -2235,7 +2235,7 @@
         el('p', { class: 'note' }, `${actor.taggedNodes} ● · ${actor.stateChanges} ◆ · ${reps.length} report${reps.length === 1 ? '' : 's'}`),
         el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
         reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
-        /taint/i.test(actor.name) ? taintSection(m) : null,
+        takesPartInTaint(m, actor.name) ? taintSection(m) : null,
         el('h4', {}, `Timeline (${actor.events.length})`),
         el('ol', { class: 'timeline mono' }, actor.events.slice(0, 400).map((e) =>
           el('li', { class: e.kind },
@@ -2264,13 +2264,19 @@
     return splitView('checkers', left, timeline, false);
   }
 
-  // The taint checker's steps as a tree: each step under the step whose tainted value it takes.
+  // A taint checker by its name, or any checker a taint step names: one that taints a value, one that reports on one.
+  function takesPartInTaint(m, name) {
+    const t = m.egraph && m.egraph.taint;
+    return /taint/i.test(name) || !!(t && (t.checkers || []).includes(name));
+  }
+
+  // The taint steps as a tree: each step under the step whose tainted value it takes.
   const TAINT_KINDS = {
     source: ['source', 'The checker tainted a value here and took no tainted value for it.'],
     propagation: ['propagation', 'A rule of the checker: the call took a tainted value, and what is listed is tainted after it.'],
     filter: ['filter', 'A rule of the checker: what is listed is no longer tainted.'],
-    sink: ['sink', 'A report on tainted data.'],
-    stop: ['not propagated', 'The call took a tainted value, was not inlined, and the checker has no rule for it. What is listed is a new value after it.'],
+    sink: ['sink', 'A report on tainted data: it says so, or what it highlights holds a tainted value.'],
+    stop: ['not propagated', 'The call took a tainted value, was not inlined, and no rule of a checker covers it. What is listed is a new value after it.'],
   };
   function taintSection(m) {
     const eg = m.egraph;
@@ -2286,6 +2292,9 @@
       // clang prints a constructor call as its arguments.
       return r && r.callee ? `${r.callee}(${s.stmt})` : `(constructor) ${s.stmt}`;
     };
+    // Where a checker changed the taint without a statement: analyzer words, not source text.
+    const TAINT_AT = { entry: 'function entry', exit: 'function exit' };
+    const what = (s, r) => (s.at ? (TAINT_AT[s.at] || s.at) : el('b', {}, text(s, r)));
     return [
       el('h4', {}, 'Taint propagation'),
       // clang 19 and newer: the part that tracks the taint is on without the part that reports.
@@ -2300,7 +2309,7 @@
         return el('li', { style: `padding-left:${s.depth * 16}px` },
           s.depth ? '↳ ' : '',
           el('span', { class: 'badge taint-' + s.kind, title }, word), ' ',
-          el('b', {}, text(s, r)),
+          what(s, r),
           values(s),
           s.call ? [' in ', el('b', {}, s.call)] : null,
           el('span', { class: 'taint-at' },
@@ -2309,9 +2318,11 @@
             s.nodes.length > 3 ? ` +${s.nodes.length - 3}` : ''),
           // The lines under a step start where its badge does.
           el('div', { class: s.depth ? 'taint-more' : '' },
-            also.length ? el('div', { class: 'note' }, 'also from ', also.map((f, i) => [i ? ', ' : '', el('b', {}, byId.get(f).stmt)])) : null,
+            also.length ? el('div', { class: 'note' }, 'also from ', also.map((f, i) => [i ? ', ' : '', byId.get(f).at ? what(byId.get(f)) : el('b', {}, byId.get(f).stmt)])) : null,
             s.kind === 'sink' ? el('div', {}, s.checker, s.message ? ': ' : '',
-              report >= 0 ? link(s.message, () => { S.report = { idx: report, step: -1 }; S.tab = 'reports'; render(); }) : s.message || '') : null,
+              report >= 0 ? link(s.message, () => { S.report = { idx: report, step: -1 }; S.tab = 'reports'; render(); }) : s.message || '')
+              // The checker whose transition it is, when the node names it (clang's own taint checker does not).
+              : s.checker ? el('div', {}, s.checker) : null,
             r ? el('div', { class: r.info ? 'note' : 'eg-why' }, callReasonView(r, 'checkers')) : null));
       })),
     ];

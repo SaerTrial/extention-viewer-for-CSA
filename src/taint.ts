@@ -18,8 +18,22 @@
 // what a report's statement uses (a sink), and around a call that was not inlined
 // (its result is a new symbol, and memory it could write to holds new values:
 // taint that stops there).
+//
+// None of this asks which checker it is. The map is the one clang keeps for every
+// checker that uses its taint API (Taint.h: addTaint, isTainted), so a checker of
+// the user's own that taints a value or reports on one gives steps like clang's:
+//   - the map has to be printed: by clang's taint checker when it is in the run,
+//     or by a checker that calls taint::printTaint() in its printState();
+//   - a transition is the checker's whose tag is on its node. clang's own taint
+//     checker tags its transitions with a NoteTag, which names no checker;
+//   - a report is a sink when it says taint (isTaintReport()), or when what it
+//     highlights holds a tainted value: clang prints a warning's ranges with
+//     -fdiagnostics-print-source-range-info, and a report without a range of its
+//     own highlights its statement. So "Null pointer dereference" at `p->f = n`
+//     with a tainted `n` is no sink (it highlights `p`), and a checker's
+//     "Query built from a request" at `exec_query(p)` with a tainted `p` is one.
 import { CONSERVATIVE_TAG, type EGraphCalls, type EGraphFrame, type SourceLoc } from './egraphCalls';
-import type { BugReport, EGraph, EGraphNode, ProgramPoint } from './parsers';
+import type { BugReport, DiagnosticRange, EGraph, EGraphNode, ProgramPoint } from './parsers';
 
 export type TaintStepKind = 'source' | 'propagation' | 'filter' | 'sink' | 'stop';
 
@@ -40,18 +54,28 @@ export interface TaintStep {
   /** node_id of the first: roughly the exploration order. */
   order: number;
   location?: SourceLoc;
-  /** The statement, as clang prints it. */
+  /** The statement, as clang prints it. Empty when the taint changed where no statement is (`at`). */
   stmt: string;
   /** Its class: CallExpr, CXXConstructExpr, ArraySubscriptExpr… */
   stmtKind?: string;
+  /**
+   * Where the taint changed, when that is not a statement: "entry" (a checker's
+   * checkBeginFunction, on the edge into the function's first block), "exit"
+   * (checkEndFunction), or else the kind of the program point as clang prints it.
+   */
+  at?: string;
   /** The inlined call the statement is in, when it is not in the function the graph starts in. */
   call?: string;
   /** The steps whose tainted values this one takes. None for a source. */
   from: number[];
   /** source, propagation: what became tainted. filter: what no longer is. sink: the tainted operands. stop: what is a new value after the call. */
   values: TaintValue[];
-  /** sink: who reported, and what. */
+  /**
+   * sink: who reported. Another step: the checker whose transition it is, when
+   * its tag is on the node (not for clang's own taint checker: see above).
+   */
   checker?: string;
+  /** sink: the warning. */
   message?: string;
   /** stop: the call site (EGraphCallSite.key); the reason it was not inlined is under that key. */
   site?: string;
@@ -62,6 +86,8 @@ export interface TaintStep {
 export interface TaintModel {
   /** The checker that prints the taint map. */
   checker: string;
+  /** Every checker that takes part: the one that prints the map, those a step names. */
+  checkers: string[];
   /** Every source followed by the steps that take its values, each under the step it takes them from. */
   steps: TaintStep[];
   /** The reporting part of the taint checker, when this clang has one and the run leaves it off (taintReporterOff()). */
@@ -322,9 +348,14 @@ export function isTaintReport(r: BugReport): boolean {
  * optin.taint.*). With only the tracking part in the run the taint map is there
  * and the checker never reports a sink. The reporting checker's name when this
  * clang has one (`available`: every checker name) and the run (`enabled`:
- * checkers and packages) leaves it off.
+ * checkers and packages) leaves it off, while the map is the tracking part's
+ * (`printer`: TaintModel.checker).
  */
-export function taintReporterOff(available: string[], enabled: string[]): string | undefined {
+export function taintReporterOff(available: string[], enabled: string[], printer?: string): string | undefined {
+  // The map of another checker (one that only prints it) says nothing about clang's: its tracking part may be off too.
+  if (printer !== undefined && !/(^|\.)taint\.TaintPropagation$/.test(printer)) {
+    return undefined;
+  }
   const reporter = available.find((n) => /(^|\.)taint\.GenericTaint$/.test(n));
   if (!reporter || enabled.some((e) => e === reporter || reporter.startsWith(e + '.'))) {
     return undefined;
@@ -442,8 +473,42 @@ export function taintFlows(
   };
 
   const isStmt = (p: ProgramPoint) => p.kind === 'Statement' && p.stmt_id !== undefined;
-  /** The statement that changed the state of a node: its first point (clang's dump folds the points that follow with the same state into the node). */
+  /** The statement a node is about: its call, or else its first statement. */
   const firstStmt = (n: EGraphNode): ProgramPoint | undefined => n.points.find((p) => isStmt(p) && CALL_KIND.test(String(p.stmt_kind))) ?? n.points.find(isStmt);
+  /**
+   * The point that changed the state of a node: its first one (clang's dump folds
+   * the points that follow with the same state into the node). Not a statement
+   * when a checker changed the state on function entry or exit: the node then goes
+   * on with the first statements of the body, which have nothing to do with it.
+   */
+  const changePoint = (n: EGraphNode): { stmt?: ProgramPoint; at?: string } => {
+    const first = n.points[0];
+    if (!first || isStmt(first)) {
+      return { stmt: first ?? firstStmt(n) };
+    }
+    if (first.kind === 'Edge' && !first.terminator) {
+      return { at: 'entry' };
+    }
+    return { at: first.kind === 'FunctionExit' ? 'exit' : first.kind };
+  };
+  /** The checker a point is tagged by: not the engine, and not "Note Tag", which names no checker. */
+  const taggedBy = (p: ProgramPoint | undefined): string | undefined => {
+    const owner = String(p?.tag ?? '').split(' : ')[0];
+    return !owner || owner === 'ExprEngine' || owner === 'Note Tag' ? undefined : owner;
+  };
+  /** Where each statement starts. A state lists its expressions without a location; the points that evaluated them have it. */
+  const startOf = new Map<number, SourceLoc>();
+  for (const n of g.nodes) {
+    for (const p of n.points) {
+      if (typeof p.stmt_id === 'number' && p.location && !startOf.has(p.stmt_id)) {
+        startOf.set(p.stmt_id, p.location);
+      }
+    }
+  }
+  const within = (id: number, r: DiagnosticRange): boolean => {
+    const at = startOf.get(id);
+    return at !== undefined && (at.line > r.line || (at.line === r.line && at.column >= r.column)) && (at.line < r.endLine || (at.line === r.endLine && at.column < r.endColumn));
+  };
   /** The node before the statement was evaluated: the nearest one above with a PreStmt point of it. */
   const before = (id: string, stmtId: number): string => {
     let at: string | undefined = id;
@@ -465,6 +530,8 @@ export function taintFlows(
     text: string;
     /** Its values in the state: of the expression, and of the expressions it wraps that print the same. */
     values: string[];
+    /** The expressions the values are of (stmt_id). */
+    ids: number[];
   }
   /**
    * What a statement takes: a call's arguments and the object it is called on;
@@ -473,10 +540,13 @@ export function taintFlows(
    */
   const operands = (kind: string, text: string, stmtId: number, s: State | undefined): Operand[] => {
     const alive = exprs(s).filter((e) => e.stmt_id !== stmtId && e.pretty && e.value);
-    const valuesOf = (t: string) => alive.filter((e) => e.pretty === t).map((e) => e.value!);
+    const take = (t: string, index?: number): Operand => {
+      const es = alive.filter((e) => e.pretty === t);
+      return { index, text: t, values: es.map((e) => e.value!), ids: es.map((e) => e.stmt_id).filter((x): x is number => typeof x === 'number') };
+    };
     const parts = (whole: string): Operand[] => {
       const found = [...new Set(alive.map((e) => e.pretty!).filter((p) => hasToken(whole, p)))];
-      return found.filter((p) => !found.some((q) => q !== p && hasToken(q, p))).map((p) => ({ text: p, values: valuesOf(p) }));
+      return found.filter((p) => !found.some((q) => q !== p && hasToken(q, p))).map((p) => take(p));
     };
     const call = CALL_KIND.test(kind) && !CTOR_KIND.test(kind) ? splitCall(text) : undefined;
     if (!call) {
@@ -484,8 +554,13 @@ export function taintFlows(
     }
     return [
       ...call.args.map((a, i): Operand => {
-        const values = valuesOf(a);
-        return { index: i + 1, text: a, values: values.length ? values : parts(a).flatMap((o) => o.values) };
+        const o = take(a, i + 1);
+        if (!o.values.length) {
+          const inner = parts(a);
+          o.values = inner.flatMap((x) => x.values);
+          o.ids = inner.flatMap((x) => x.ids);
+        }
+        return o;
       }),
       ...parts(call.callee),
     ];
@@ -534,6 +609,12 @@ export function taintFlows(
     }
     return undefined;
   };
+  /** A tainted value by what holds it, or by the region its symbol is named after: `reg_$1<const char * req>` is the first value of `req`. */
+  const held0 = (symbol: string, s: State | undefined): TaintValue => {
+    const holder = clusters(s).find((c) => c.cluster && IDENT.test(c.cluster) && held(c, [symbol]).length)?.cluster;
+    const region = symbolRegion(symbol);
+    return { symbol, name: holder ?? (region === undefined ? undefined : baseRegion(region)) };
+  };
   /** A value the checker tainted, in source terms: the call's return value, or the argument that is it or points to it. */
   const describe = (symbol: string, id: string, kind: string, text: string, stmtId: number): TaintValue => {
     const s = state(id);
@@ -547,10 +628,7 @@ export function taintFlows(
         return o.index === undefined ? { symbol, name: o.text } : { symbol, where: `${ordinal(o.index)} argument` };
       }
     }
-    // Neither: whatever holds it, or the region the symbol is named after.
-    const holder = clusters(s).find((c) => c.cluster && IDENT.test(c.cluster) && held(c, [symbol]).length)?.cluster;
-    const region = symbolRegion(symbol);
-    return { symbol, name: holder ?? (region === undefined ? undefined : baseRegion(region)) };
+    return held0(symbol, s);
   };
 
   const steps: TaintStep[] = [];
@@ -601,7 +679,7 @@ export function taintFlows(
       continue;
     }
     const added = now.filter((t) => !was.includes(t));
-    const point = firstStmt(n);
+    const { stmt: point, at } = changePoint(n);
     // A symbol dropped where dead symbols are purged is cleanup, not a rule.
     const removed = /PurgeDeadSymbols/.test(String(n.points[0]?.stmt_point_kind)) ? [] : was.filter((t) => !now.includes(t));
     if (!added.length && !removed.length) {
@@ -612,25 +690,26 @@ export function taintFlows(
     const stmtId = point?.stmt_id as number | undefined;
     // Before the call (stdin is taken for tainted when it is passed) and after it (a rule's targets) are two steps.
     const pre = point !== undefined && /^PreStmt/.test(String(point.stmt_point_kind));
-    const key = `${chainKey(n.id)}|${String(stmtId)}${pre ? '<' : ''}`;
+    const key = `${chainKey(n.id)}|${at === undefined ? String(stmtId) : `@${at}`}${pre ? '<' : ''}`;
+    const who = { at, checker: taggedBy(n.points[0]) };
     if (added.length) {
       changed.add(n.id);
       const took = stmtId === undefined ? [] : inputs(kind, text, stmtId, before(n.id, stmtId));
-      const step = add(`+${key}`, n, point, () => ({ kind: 'source' }));
+      const step = add(`+${key}`, n, point, () => ({ kind: 'source', ...who }));
       merge(
         step,
         owners(took),
-        added.map((t) => (stmtId === undefined ? { symbol: t } : describe(t, n.id, kind, text, stmtId))),
+        added.map((t) => (stmtId === undefined ? held0(t, state(n.id)) : describe(t, n.id, kind, text, stmtId))),
       );
       step.kind = step.from.length ? 'propagation' : 'source';
       added.forEach((t) => owner.has(t) || owner.set(t, step.id));
     }
     if (removed.length) {
-      const step = add(`-${key}`, n, point, () => ({ kind: 'filter' }));
+      const step = add(`-${key}`, n, point, () => ({ kind: 'filter', ...who }));
       merge(
         step,
         owners(removed),
-        removed.map((t) => (stmtId === undefined || p === undefined ? { symbol: t } : describe(t, p, kind, text, stmtId))),
+        removed.map((t) => (stmtId === undefined || p === undefined ? held0(t, state(p)) : describe(t, p, kind, text, stmtId))),
       );
     }
   }
@@ -657,13 +736,9 @@ export function taintFlows(
     if (!n.hasReport) {
       continue;
     }
-    const mine = (ctx.warnings?.[n.id] ?? []).filter(isTaintReport);
+    const all = ctx.warnings?.[n.id] ?? [];
     const point = [...n.points].reverse().find((p) => p.has_report) ?? n.points[n.points.length - 1];
     const tag = String(point?.tag ?? '').split(' : ')[0];
-    const tagged = /taint/i.test(tag) && tag !== 'debug.TaintTest';
-    if (!mine.length && !tagged) {
-      continue;
-    }
     const stmt = point && isStmt(point) ? point : firstStmt(n);
     const text = String(stmt?.pretty ?? '');
     const kind = String(stmt?.stmt_kind ?? '');
@@ -671,23 +746,43 @@ export function taintFlows(
     const set = tainted(n.id);
     const s = state(n.id);
     const call = CALL_KIND.test(kind);
-    const took = new Set<string>();
-    const values: TaintValue[] = [];
+    // What the statement takes that is tainted.
+    const hits: { o: Operand; symbols: string[] }[] = [];
     for (const o of stmtId === undefined ? [] : operands(kind, text, stmtId, s)) {
-      const hit = [...new Set(o.values.flatMap((v) => [...carried(v, set), ...(call ? pointee(v, s, set) : [])]))];
-      if (hit.length) {
-        hit.forEach((t) => took.add(t));
-        values.push(o.index === undefined ? { symbol: hit[0], name: o.text } : { symbol: hit[0], where: `${ordinal(o.index)} argument` });
+      const symbols = [...new Set(o.values.flatMap((v) => [...carried(v, set), ...(call ? pointee(v, s, set) : [])]))];
+      if (symbols.length) {
+        hits.push({ o, symbols });
       }
     }
-    const from = owners(took);
-    const report = mine[0];
-    const step = add(`!${chainKey(n.id)}|${String(stmtId)}:${report?.checker ?? tag}:${report?.message ?? ''}`, n, stmt, () => ({
-      kind: 'sink',
-      checker: report?.checker ?? tag,
-      message: report?.message,
-    }));
-    merge(step, from.length ? from : stepAbove(n.id), values);
+    // A report that highlights one of them is on tainted data, whoever made it and whatever it says.
+    const pointedAt = (r: BugReport) => (/^debug\./.test(r.checker ?? '') || !r.ranges ? [] : hits.filter((h) => h.o.ids.some((id) => r.ranges!.some((range) => within(id, range)))));
+    const pointing = all.filter((r) => pointedAt(r).length);
+    // One that says taint is too: the first, when its ranges settle nothing.
+    const saying = pointing.some(isTaintReport) ? [] : all.filter(isTaintReport).slice(0, 1);
+    const reports: (BugReport | undefined)[] = [...pointing, ...saying];
+    if (!reports.length) {
+      // No warning of its own (clang prints one of several alike): the node still names the taint checker.
+      if (!/taint/i.test(tag) || tag === 'debug.TaintTest') {
+        continue;
+      }
+      reports.push(undefined);
+    }
+    for (const report of reports) {
+      const mine = report ? pointedAt(report) : [];
+      const took = new Set<string>();
+      const values: TaintValue[] = [];
+      for (const h of mine.length ? mine : hits) {
+        h.symbols.forEach((t) => took.add(t));
+        values.push(h.o.index === undefined ? { symbol: h.symbols[0], name: h.o.text } : { symbol: h.symbols[0], where: `${ordinal(h.o.index)} argument` });
+      }
+      const from = owners(took);
+      const step = add(`!${chainKey(n.id)}|${String(stmtId)}:${report?.checker ?? tag}:${report?.message ?? ''}`, n, stmt, () => ({
+        kind: 'sink',
+        checker: report?.checker ?? tag,
+        message: report?.message,
+      }));
+      merge(step, from.length ? from : stepAbove(n.id), values);
+    }
   }
 
   /** Whether a call's result goes anywhere: into another expression's value or a binding, within the next nodes. */
@@ -817,5 +912,6 @@ export function taintFlows(
     .filter((s) => !parent.has(s.id))
     .sort((a, b) => a.order - b.order)
     .forEach(place);
-  return { checker: checker ?? '', steps: ordered };
+  const taking = [...new Set([checker ?? '', ...ordered.map((x) => x.checker ?? '')])].filter(Boolean);
+  return { checker: checker ?? '', checkers: taking, steps: ordered };
 }
