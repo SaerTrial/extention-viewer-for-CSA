@@ -16,6 +16,7 @@ import {
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
+import { registerAgent } from './agentCommands';
 import { Analysis, AnalysisContext, EGRAPH_MAX_BYTES, analyze, solverOfRun, statsFor } from './analysis';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
@@ -2458,6 +2459,39 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     { dispose: () => runner?.dispose() },
+    ...registerAgent({
+      context,
+      rootFor,
+      runner: getRunner,
+      fileOptions: fileOptionsFor,
+      defaultCheckers: (file) => readConfig(file).pathCheckers,
+      extraCheckers: () => defaultPathDebugCheckers(settings().get<boolean>('collectStats', true)),
+      compileCommands: (file) => findCompileCommands(readConfig(file)),
+      indexCacheDir,
+      extdefPath,
+      jobs: () => Math.max(1, settings().get<number>('ctuJobs', 0) || os.cpus().length),
+      ctuDir: (root) => path.resolve(root, settings().get<string>('ctuDir') || '.csa-ctu'),
+      toolchain: (file) => getToolchain(file),
+      checkerNames: async () => (await getCheckerCatalog()).all.map((c) => c.name),
+      keepIndex: (cacheDir, index) => {
+        projectIndex = { cacheDir, index };
+      },
+      scope: async () => {
+        // The function at the cursor; from the panel (no text editor in focus), the one it shows.
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.uri.scheme === 'file' && SUPPORTED.has(ed.document.languageId)) {
+          const fn = await functionAtCursor(ed);
+          if (fn || last?.uri.fsPath !== ed.document.uri.fsPath) {
+            return { file: ed.document.uri.fsPath, fn };
+          }
+        }
+        return last ? { file: last.uri.fsPath, fn: last.fn } : undefined;
+      },
+      ready: async () => {
+        warnIfStale();
+        await ensureClang();
+      },
+    }),
   );
 }
 

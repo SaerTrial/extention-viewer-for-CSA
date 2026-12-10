@@ -39,13 +39,17 @@ and lays it out with the same Graphviz wasm the webview uses. A parser that
 drifts from what clang prints fails here, not in the panel.
 `test/index.test.ts` runs `analyze()` the same way, and builds the project call
 graph of `test/fixtures/index` and of the demo (`examples/demo/setup.sh` into a
-temporary folder).
+temporary folder). `test/agent.test.ts` runs the agent's loop against a stand-in
+server that plays the model (scripted tool calls, errors, timeouts), and its
+tools with the real clang on the demo; one test asks a real model when the
+`CSA_AGENT_*` variables are set.
 
 | Variable | Default | |
 | --- | --- | --- |
 | `CSA_CLANG` | `clang` | the clang under test |
 | `CSA_EXTDEF` | `clang-extdef-mapping` | for the CTU tests |
 | `CSA_BEAR` | `bear` | for the test that records a build under Bear, transforms it and analyzes it |
+| `CSA_AGENT_BASE_URL`, `CSA_AGENT_MODEL`, `CSA_AGENT_API_KEY` | unset | all three: the live agent test asks that model about the demo (`CSA_AGENT_MAX_TOKENS` sets `max_tokens`). Behind a proxy, add `NODE_USE_ENV_PROXY=1` |
 | `CSA_TAINT_TREES` | unset | `1` prints the taint steps of every taint fixture and demo function, to see what another clang or C library makes of them (its headers may print `stdin` or `snprintf` as a macro's expansion) |
 
 `CSA_CLANG` and `CSA_EXTDEF` are not only for the tests: the extension and the
@@ -135,6 +139,7 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 | `scripts/check-liveness.js` | liveness cross-check on a real project |
 | `scripts/z3-solver-fixtures.js` | writes the exploded graphs in `test/fixtures/z3solver/`, with a clang built with Z3 |
 | `tools/compile-db/` | the compile command transformer and its rules, see its [README](../tools/compile-db/README.md) |
+| `tools/agent/csa-agent.sh` | the agent on the command line, see [agent.md](agent.md#from-the-command-line) |
 | `docs/images/` | the screenshots in the README and `docs/features.md` (zlib's `updatewindow`; `inlined-calls.png` is the demo's `delete_without_virtual_dtor`, `taint-propagation.png` and `taint-stop.png` its `scaled_index` and `lookup_row`; clang 18). `z3-crosscheck.png`, `z3-solver.png` and `z3-solver-graph.png` are the demo's `z3_refined`, the last two drawn from the dumps of Homebrew clang 19.1.7 in `test/fixtures/z3solver/`. `taint-own-checker.png` is drawn from the saved plugin run `with-clang-taint.handle_request` of that clang in `test/fixtures/taint/plugin/` |
 | `docs/` | these documents |
 

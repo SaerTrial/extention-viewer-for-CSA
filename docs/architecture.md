@@ -44,6 +44,13 @@ binary.
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
+| `src/agent/provider.ts` | The agent's model API: one OpenAI-compatible chat completion with tools, over node's `http`/`https` (VS Code's proxy settings apply); errors with the provider's words and what to check |
+| `src/agent/tools.ts` | The agent's five tools (`call_graph`, `find_definition`, `run_checkers`, `cross_procedure_cfg`, `project_index`): each gives the model a text and the user a step, from `analyze()` and the project call graph; `AgentToolContext` is what they need |
+| `src/agent/loop.ts` | `runAgent()`: the model asks for tools, they run, the model answers; steps numbered and cited, a step limit, stopping, follow-ups |
+| `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index) |
+| `src/agent/sessions.ts`, `src/agent/transcript.ts` | Sessions in `.vscode/csa-agent/sessions/`, without the key; a run as text |
+| `src/agentCommands.ts` | The agent's commands in VS Code: the key in `SecretStorage` per origin, *Ask the Agent…* with the steps in an output channel |
+| `src/cli/agent.ts` | The agent's command line, run by `tools/agent/csa-agent.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import; `FLAG_OPTIONS`, the `-cc1` flags listed as options (`-analyzer-max-loop`, `-analyzer-inline-max-stack-depth`): under the flag's name in `analyzerConfig` while in memory (`liftFlagOptions()` on load), in `cc1Args` on disk and in a setup file (`lowerFlagOptions()` on save), passed as the flag and its value (`analyzerConfigFlags()`) |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
 | `src/liveness.ts` | Derives IN, use and def per block and per statement from the CFG dump, and checks them against clang's OUT; per statement also what it writes and reads for data dependencies (whole variable, element, field, pointee, call, capture) |
@@ -653,11 +660,13 @@ opens the definition's file. With no index yet, it offers to build one.
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
+| `.vscode/csa-agent/sessions/*.json` | *Ask the Agent…*, `csa-agent.sh` | agent sessions: questions, steps, answers, and the conversation to continue it; never the key, see [agent.md](agent.md#sessions) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
 | workspace storage `project-index/<hash of the compile_commands.json path>/units/*.json`, `db/compile_commands.json` | *Build Project Call Graph Index*, a double-click on a dashed call graph node | the [project call graph](#the-project-call-graph): a part per TU, and the adapted commands `clang-extdef-mapping` read |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed; the one of the graph on screen is kept until the next) and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab, and which sections of the Options tab are open |
+| VS Code secret storage `csaInspector.agent.apiKey:<origin>` | *Set Agent API Key…* | the agent's API key for one origin |
 
 ## Messages
 
