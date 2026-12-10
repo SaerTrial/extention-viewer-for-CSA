@@ -37,6 +37,9 @@ CSA_CLANG=/path/to/clang CSA_EXTDEF=/path/to/clang-extdef-mapping npm test
 sources in `test/fixtures/src`, parses every dump, derives the facts, writes dot
 and lays it out with the same Graphviz wasm the webview uses. A parser that
 drifts from what clang prints fails here, not in the panel.
+`test/index.test.ts` runs `analyze()` the same way, and builds the project call
+graph of `test/fixtures/index` and of the demo (`examples/demo/setup.sh` into a
+temporary folder).
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -80,6 +83,8 @@ Fixtures (`test/fixtures/src`):
 | `../taint/others.c` | reports of checkers that are not taint checkers at a statement that takes a tainted value, one function per case: a sink when the report highlights the tainted value (an index past the end, a pointer freed twice), none when it is about something else there (a null pointer stored through, a freed pointer in the next argument, a garbage operand, a divisor that is the constant 0 by then) |
 | `../taint/plugin/` | a plugin with three checkers on clang's taint API (`TaintDemo.cpp`: a source, a sink with its own wording, one that only prints the taint map), the file it was run on (`q.c`), and in `clang-19.1.7/` the exploded graphs (gzipped) and the output of the extension's run with Homebrew clang 19.1.7: the tests of a taint checker that is not clang's own read them, so they run with any clang and without clang's headers. Its `README.md` has the runs |
 | `loops.c` | loop options (`unroll-loops`), the re-run diff, a function without loops |
+| `../index/a.c`, `b.c`, `tool.c`, `shared.h` | the project call graph: a `static helper()` in two files, a header's `static inline` function both include, a call into another file, a function two programs define (`dup`), and a call to a function that is only `static` elsewhere (`hidden`). The test writes its own compile database |
+| `../index/over1.cpp`, `over2.cpp`, `over.h` | C++ overloads of one name defined in two files, told apart by the number of arguments |
 | `strings.c` | exploded graph labels with escaped string literals |
 | `z3.c` | the Z3 crosscheck: a report Z3 refutes, one where a nearer range replaces an older one, and one Z3 keeps. The verdicts need a clang built with Z3; without one the test expects *no Z3* |
 
@@ -136,11 +141,14 @@ there are any. Run it after touching `parseCfgDump()` or `src/liveness.ts`.
 ## Adding a view or a debug checker
 
 1. Run it: add a method to `ClangRunner` if the flags are new, and call it from
-   `inspect()` (every run there happens in parallel). Debug dumps go through
-   `runDebugChecker()`, so they run without the default checkers.
+   `analyze()` in `src/analysis.ts` (every run there happens in parallel). Debug
+   dumps go through `runDebugChecker()`, so they run without the default
+   checkers.
 2. Parse it in `src/parsers.ts`. Parsers must not throw on unknown lines: keep
    them out of the result, because the text changes between LLVM releases.
-3. Add the result to `InspectorModel` in `src/panel.ts`, and render it in
+3. Add the parsed result to `Analysis` (`src/analysis.ts`), and what the panel
+   draws of it to `InspectorModel` in `src/panel.ts` (filled in by
+   `panelModel()` in `src/extension.ts`); render it in
    `media/main.js` (a `tabX(m)` function and an entry in `TABS`). Graphs go
    through `dot.ts` and `graphView()`; give nodes stable ids so the panel can
    select them.

@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -12,23 +13,19 @@ import {
   clearAdaptCache,
   compileEntryCommand,
   compileFlagsFor,
-  egraphRunOptions,
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
+import { Analysis, AnalysisContext, EGRAPH_MAX_BYTES, analyze, solverOfRun, statsFor } from './analysis';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
-import { GapContext, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit } from './callGaps';
-import { CtuIndex, buildCtuIndex, readCtuIndex, sourcesNotInIndex } from './ctu';
-import { ToolchainReport, checkToolchain, llvmMajor, toolchainSummary } from './toolchain';
+import { buildCtuIndex } from './ctu';
+import { IndexedFunction, ProjectIndex, buildProjectIndex, readProjectIndex } from './projectIndex';
+import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
 import { installStamp, staleInstall, Stale } from './install';
 import { DEBUG_CHECKERS, EXPR_INSPECTION_SNIPPET, coverageFor, defaultPathDebugCheckers } from './debugCheckers';
-import { callGraphScope, callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
-import { EGraphFrame, ctuLoadedSources, egraphCalls, isCtuSource } from './egraphCalls';
-import { blockCoverage, droppedReports, pathEnds, reportOwners, reportWarnings, systemHeaderTest } from './pathEnds';
-import { controlMap, deriveDataDeps } from './dataDeps';
-import { deriveLiveness } from './liveness';
+import { callGraphToDot, cfgToDot, egraphToDot, pairsToDot } from './dot';
 import { Note, NoteContext, NoteState, NoteView, loadNotes, newNote, notesPath, resolveNotes, saveNotes } from './notes';
 import {
   AnalyzerConfigOption,
@@ -53,38 +50,22 @@ import {
 import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
 import {
   BugReport,
-  CallGraphEdge,
   CtuImportError,
-  DIAGNOSTIC_LINE,
   EGraph,
-  checkerActivity,
   compileErrors,
-  countExplodedGraphFile,
-  ctuImportErrors,
   groupReports,
-  isCtuImportDiagnostic,
-  analyzedFunctionFiles,
   parseAnalyzedFunctions,
-  egraphDumpProblem,
-  parseCallGraphDump,
-  parseCfgDump,
   parseCheckerHelp,
   parseClangDiagnostics,
   parseConfigDump,
-  parseExplodedGraphDot,
-  parseLivenessDump,
-  parsePairsDump,
-  parsePrintStateDumps,
   parseStats,
   parseTrace,
   unlocatedErrors,
 } from './parsers';
 import { RunSummary, diffRuns, summarizeRun } from './runDiff';
-import { taintFlows, taintReporterOff } from './taint';
 import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
-import { bugPathPreds, crosscheckModel } from './z3walk';
 import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
-import { Solver, solverOf, withSolver } from './solverDiff';
+import { Solver, withSolver } from './solverDiff';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -131,10 +112,6 @@ function dropShownGraph() {
   shownGraph = undefined;
 }
 
-/** The solver clang was told to use (the last -analyzer-constraints of the command; none: the range solver). */
-function solverOfRun(args: string[]): Solver {
-  return solverOf(args.filter((a) => a !== '-Xclang'));
-}
 let configHelpCache: AnalyzerConfigOption[] | undefined;
 let catalogCache: CheckerCatalog | undefined;
 let toolchainCache: { key: string; report: ToolchainReport } | undefined;
@@ -143,8 +120,6 @@ let clangChoice: { key: string; clang: string; extdef: string } | undefined;
 let clangSettling: { key: string; done: Promise<void> } | undefined;
 /** Panel toggle for -trim-egraph; undefined = use the csaInspector.trimExplodedGraph setting. */
 let trimOverride: boolean | undefined;
-/** Larger exploded graph dumps are counted, not loaded. */
-const EGRAPH_MAX_BYTES = 128 * 1024 * 1024;
 /** The last run of each file and function, to tell what a re-run changed. */
 const lastRuns = new Map<string, RunSummary>();
 
@@ -456,24 +431,6 @@ function activeSource(): vscode.TextEditor | undefined {
   return ed;
 }
 
-/** Strip compiler diagnostics so they don't get mixed into checker dumps. */
-function dumpText(r: RunResult): string {
-  return (r.stdout + '\n' + r.stderr)
-    .split(/\r?\n/)
-    .filter(
-      (l) =>
-        !DIAGNOSTIC_LINE.test(l) &&
-        // A diagnostic's include stack, source excerpt ("  22 |   return buf[0];") and caret line.
-        !/^In file included from |^\s+from \S.*:\d+:$/.test(l) &&
-        !/^\s*\d+ \| /.test(l) &&
-        !/^\s*\|\s*[\^~]/.test(l) &&
-        !/^\d+ (warnings?|errors?)( and \d+ \w+)? generated\.$/.test(l) &&
-        !/^CTU loaded AST file/.test(l) &&
-        !/^(Every top-level function was skipped\.|Pass the -analyzer-display-progress)/.test(l),
-    )
-    .join('\n');
-}
-
 /** The innermost function/method symbol around the cursor, if a symbol provider (e.g. clangd) exists. */
 async function functionAtCursor(ed: vscode.TextEditor): Promise<string | undefined> {
   let symbols: vscode.DocumentSymbol[] | undefined;
@@ -623,73 +580,6 @@ function importErrorAlert(errors: CtuImportError[], oneFunction: boolean): Alert
   };
 }
 
-const ctuIndexCache = new Map<string, { mtimeMs: number; index: CtuIndex }>();
-
-/** The CTU index in `dir`, re-read when the file changes. */
-function ctuIndexAt(dir: string, indexName?: string): CtuIndex | undefined {
-  const file = path.join(dir, indexName || 'externalDefMap.txt');
-  let mtimeMs: number;
-  try {
-    mtimeMs = fs.statSync(file).mtimeMs;
-  } catch {
-    return undefined;
-  }
-  const hit = ctuIndexCache.get(file);
-  if (hit && hit.mtimeMs === mtimeMs) {
-    return hit.index;
-  }
-  const index = readCtuIndex(dir, indexName);
-  if (index) {
-    ctuIndexCache.set(file, { mtimeMs, index });
-  }
-  return index;
-}
-
-/** What explainCalls() needs to say why a call of `file` was not inlined. */
-function gapContext(
-  file: string,
-  fn: string | undefined,
-  fo: FileOptions,
-  tc: ToolchainReport,
-  frames: EGraphFrame[],
-  edges: CallGraphEdge[],
-  bodies: string[],
-  loaded: string[],
-  importErrors: CtuImportError[],
-): GapContext {
-  const cfg = readConfig(file);
-  const self = compileFlagsFor(cfg, file);
-  const root = rootFor(file);
-  const dir = fo.analyzerConfig['ctu-dir'] || (root ? path.resolve(root, settings().get<string>('ctuDir') || '.csa-ctu') : undefined);
-  const index = dir ? ctuIndexAt(dir, fo.analyzerConfig['ctu-index-name']) : undefined;
-  const major = llvmMajor(tc.clangVersion);
-  const mismatches = new Map<string, ReturnType<typeof compileMismatch>>();
-  const db = index && dir ? findCompileCommands(cfg) : undefined;
-  return {
-    top: fn?.replace(/\(.*$/, ''),
-    frames,
-    edges,
-    bodies,
-    config: fo.analyzerConfig,
-    cxx: isCxxUnit(file, self.flags),
-    ctu: {
-      on: fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true',
-      dir: index ? dir : undefined,
-      index,
-      notIndexed: db && dir ? sourcesNotInIndex(dir, db)?.length : undefined,
-      loaded,
-      importErrors,
-      mismatch: (source) => {
-        if (!mismatches.has(source)) {
-          const other = compileFlagsFor(cfg, source);
-          mismatches.set(source, other.fromCompileDb ? compileMismatch({ file, flags: self.flags }, { file: source, flags: other.flags }, major) : undefined);
-        }
-        return mismatches.get(source);
-      },
-    },
-  };
-}
-
 async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined, forcePick: boolean) {
   const file = uri.fsPath;
   const r = getRunner(file);
@@ -813,11 +703,6 @@ function runSettings(fo: FileOptions, checkers: string[], trim: boolean, tc: Too
   return s;
 }
 
-/** debug.Stats for this function (stats name it without the parameter list). */
-function statsFor(stats: ReturnType<typeof parseStats>, fn: string) {
-  return stats.find((x) => x.function === fn || x.function === fn.replace(/\(.*$/, '')) ?? (stats.length === 1 ? stats[0] : undefined);
-}
-
 /** Remember this run and say what changed since the previous run of the same function. */
 function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSummary) {
   const key = `${file}\0${fn}`;
@@ -920,9 +805,15 @@ function notifyWhenSlow(run: Inspection) {
   void run.done.then(() => clearTimeout(timer));
 }
 
-const GRAPH_RUN = 'exploded graph + path checkers';
-const FILE_RUN = 'whole file, default checkers (CTU imports)';
-const megabytes = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
+/** What analyze() needs besides the request: the runner, the workspace, the checkers of this clang. */
+function analysisContext(file: string): AnalysisContext {
+  return {
+    runner: getRunner(file),
+    root: rootFor(file),
+    ctuDir: settings().get<string>('ctuDir') || '.csa-ctu',
+    checkerNames: async () => (await getCheckerCatalog()).all.map((c) => c.name),
+  };
+}
 
 async function inspect(
   uri: vscode.Uri,
@@ -930,329 +821,84 @@ async function inspect(
   opts: { tab?: string; rerun?: boolean; focusNote?: string; using?: string } = {},
 ) {
   const file = uri.fsPath;
-  const r = getRunner(file);
   const trim = trimEnabled();
   const pathCheckers = pathCheckersFor(file);
-  const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const fo = fileOptionsFor(file);
-  const egFo = egraphRunOptions(fo);
   // A re-run of what the panel shows keeps those views until the new ones are complete.
   const onScreen = InspectorPanel.isOpen() && last?.uri.fsPath === file && last.fn === fn;
   last = { uri, fn };
 
   const panel = InspectorPanel.show(onWebviewMessage);
   const run = startInspection(`${path.basename(file)}${fn ? ' :: ' + fn : ''}`);
-  const signal = run.abort.signal;
   /** Cancelled, or another function was opened since: this one's results go nowhere. */
   const stale = () => run !== inspection;
   reportStep(run, fn ? 'clang: CFG, liveness, dominators, call graph' : 'clang: call graph');
   notifyWhenSlow(run);
+  const logRun = (name: string, res: RunResult) => output.appendLine(`[${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
+  const keepCwd = (a: Analysis) => {
+    if (last?.uri.fsPath === file) {
+      last.cwd = a.cwd;
+    }
+  };
+  const view = { run, opts, trim, pathCheckers, fileOptions: fo, sentPartial: false };
 
   try {
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Window, title: 'CSA Inspector: running analyzer' },
       async () => {
-        // Without a function we only build the TU-level views (call graph, function list).
-        const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
-        const noGraph = { ...empty, dotPath: '' };
-        const only = <T>(start: () => Promise<T>, fallback: T) => (fn ? start() : Promise.resolve(fallback));
-        // One run is slow (seconds to minutes). Of a function: its paths, for the
-        // exploded graph. Of a file with CTU on: the whole analysis, which says what
-        // the importer could not bring in. The dumps below take milliseconds: their
-        // views are shown without waiting for it.
-        const ctuOn = fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true';
-        const hasSlow = !!fn || ctuOn;
-        const slowName = fn ? GRAPH_RUN : FILE_RUN;
-        let graphDone = !hasSlow;
-        const graphRun: Promise<RunResult & { dotPath: string }> = (
-          fn
-            ? r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra, signal)
-            : ctuOn
-              ? r.analyzeFile(file, fo, signal).then((res) => ({ ...res, dotPath: '' }))
-              : Promise.resolve(noGraph)
-        ).then((res) => {
-          graphDone = true;
-          return res;
-        });
-        const dropGraph = () => void graphRun.then((res) => res.dotPath && fs.rmSync(res.dotPath, { force: true }));
-        const [tc, cfg, liveVars, liveExprs, dom, pdom, cdep, cg, list] = await Promise.all([
-          getToolchain(file),
-          only(() => r.runDebugChecker(file, 'debug.DumpCFG', fn, fo, signal), empty),
-          only(() => r.runDebugChecker(file, 'debug.DumpLiveVars', fn, fo, signal), empty),
-          only(() => r.runDebugChecker(file, 'debug.DumpLiveExprs', fn, fo, signal), empty),
-          only(() => r.runDebugChecker(file, 'debug.DumpDominators', fn, fo, signal), empty),
-          only(() => r.runDebugChecker(file, 'debug.DumpPostDominators', fn, fo, signal), empty),
-          only(() => r.runDebugChecker(file, 'debug.DumpControlDependencies', fn, fo, signal), empty),
-          r.runDebugChecker(file, 'debug.DumpCallGraph', undefined, fo, signal),
-          r.listFunctions(file, fo, signal),
-        ]);
-        if (stale()) {
-          dropGraph();
-          return;
-        }
-        const functions = parseAnalyzedFunctions(list.stderr + '\n' + list.stdout);
-        // The body of the inspected function can be in a header this file includes.
-        const bodyFile = fn ? analyzedFunctionFiles(list.stderr + '\n' + list.stdout)[fn] : undefined;
-        const functionIn = bodyFile && path.resolve(list.cwd, bodyFile) !== path.resolve(file) ? path.resolve(list.cwd, bodyFile) : undefined;
-        if (last?.uri.fsPath === file) {
-          last.cwd = cg.cwd;
-        }
-
-        const quickRuns: Record<string, RunResult> = fn
-          ? {
-              'debug.DumpCFG': cfg,
-              'debug.DumpLiveVars': liveVars,
-              'debug.DumpLiveExprs': liveExprs,
-              'debug.DumpDominators': dom,
-              'debug.DumpPostDominators': pdom,
-              'debug.DumpControlDependencies': cdep,
-              'debug.DumpCallGraph': cg,
-              'function list': list,
-            }
-          : { 'debug.DumpCallGraph': cg, 'function list': list };
-        const logRun = (name: string, res: RunResult) => output.appendLine(`[${name}] (exit ${res.code}) cd ${res.cwd} && ${res.args.join(' ')}`);
-        Object.entries(quickRuns).forEach(([name, res]) => logRun(name, res));
-        let sentPartial = false;
-
-        /**
-         * The model of the views. `pending`: the slow run is not back yet, so `slow`
-         * is empty and the model has everything but the exploded graph, the reports
-         * and the statistics (of a file: but what CTU could not import).
-         */
-        const build = async (slow: RunResult & { dotPath: string }, pending: boolean): Promise<InspectorModel | undefined> => {
-          // The path-sensitive run of the function. A file has none: its slow run only adds alerts.
-          const eg = fn ? slow : noGraph;
-          const alerts = fileAlerts(file, tc, list, hasSlow && !pending ? [slow] : []);
-
-          const runs: Record<string, RunResult> = { ...quickRuns, ...(hasSlow && !pending ? { [slowName]: slow } : {}) };
-
-          const cfgFns = parseCfgDump(dumpText(cfg));
-          const lv = parseLivenessDump(dumpText(liveVars));
-          const le = parseLivenessDump(dumpText(liveExprs));
-          // With -analyze-function there is a single body.
-          const cfgFn = cfgFns[0];
-          const facts = cfgFn ? deriveLiveness(cfgFn, lv[0]) : undefined;
-          const trees = [...parsePairsDump(dumpText(dom)), ...parsePairsDump(dumpText(pdom)), ...parsePairsDump(dumpText(cdep))]
-            // Without -analyze-function each tree repeats per body; keep the first of each title.
-            .filter((t, i, all) => all.findIndex((x) => x.title === t.title) === i);
-          const callGraph = parseCallGraphDump(dumpText(cg));
-          const cgFocus = fn?.replace(/\(.*$/, '');
-          const cgScope = callGraphScope(callGraph.nodes, callGraph.edges, functions, cgFocus);
-          const cgHidden = callGraph.nodes.filter((n) => !cgScope.has(n)).length;
-
-          // CTU's importer reports what it can't import as errors located in the other file:
-          // they are neither compile errors of this file nor reports.
-          const allDiags = parseClangDiagnostics(slow.stderr);
-          const importErrors = ctuImportErrors(allDiags).map((e) => ({ ...e, file: path.resolve(slow.cwd, e.file) }));
-          if (importErrors.length) {
-            alerts.push(importErrorAlert(importErrors, !!fn));
-          }
-
-          const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
-          const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
-          const stats = parseStats(diags);
-
-          let egraphModel: InspectorModel['egraph'];
-          let g: ReturnType<typeof parseExplodedGraphDot> | undefined;
-          if (!pending) {
-            // This model replaces the views of the last run.
-            dropShownGraph();
-          }
-          if (eg.dotPath && fs.existsSync(eg.dotPath)) {
-            const bytes = fs.statSync(eg.dotPath).size;
-            const solver = solverOfRun(eg.args);
-            let keep = false;
-            if (bytes > EGRAPH_MAX_BYTES) {
-              // Only count the nodes: loading every state would not fit (or crawl over Remote-SSH).
-              const size = megabytes(bytes);
-              reportStep(run, `reading the exploded graph (${size})`, 0);
-              const counts = await countExplodedGraphFile(eg.dotPath, {
-                signal,
-                progress: (read, total) => reportStep(run, `reading the exploded graph (${size})`, Math.floor((read / Math.max(1, total)) * 100)),
-              });
-              if (stale()) {
-                fs.rmSync(eg.dotPath, { force: true });
-                return undefined;
-              }
-              egraphModel = { nodeCount: counts.nodes, tooLarge: true, drawLimit: maxNodes, unloadedBytes: bytes, dot: '', nodes: [], edges: [], actors: [], reportBy: {}, solver, trimmed: trim, frames: [], nodeFrame: {}, sites: [], reasons: {}, importErrors, ctuLoaded: [], ends: {}, dropped: [] };
-            } else {
-              if (bytes > (4 << 20)) {
-                // Parsing holds this thread for a moment: say so first, and let the message leave.
-                reportStep(run, `reading the exploded graph (${megabytes(bytes)})`);
-                await new Promise((resolve) => setImmediate(resolve));
-              }
-              g = parseExplodedGraphDot(fs.readFileSync(eg.dotPath, 'utf8'));
-              const ctuLoaded = ctuLoadedSources(eg.stderr);
-              const calls = egraphCalls(g, { top: fn?.replace(/\(.*$/, ''), foreign: (f) => isCtuSource(f, eg.cwd, ctuLoaded) });
-              const ends = pathEnds(g, calls, egFo.analyzerConfig);
-              const root = rootFor(file);
-              const reportBy = reportOwners(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) });
-              const reasons = explainCalls(calls.sites, gapContext(file, fn, egFo, tc, calls.frames, callGraph.edges, functions, ctuLoaded, importErrors));
-              if (fn && !pending) {
-                // The whole graph stays on disk while it is on screen: the other solver's graph is compared with it.
-                keep = !trim;
-                shownGraph = {
-                  file,
-                  fn,
-                  cwd: eg.cwd,
-                  reportNodes: { nodes: g.nodes.filter((n) => n.hasReport).map((n) => ({ ...n, state: undefined, raw: undefined })), edges: [] },
-                  reports,
-                  result: { stdout: eg.stdout, stderr: eg.stderr, code: eg.code, aborted: eg.aborted },
-                  fileOptions: egFo,
-                  extraCheckers: pathCheckers.extra,
-                  solver,
-                  ...(keep ? { dotPath: eg.dotPath } : {}),
-                };
-              }
-              const taint = taintFlows(g, calls, {
-                warnings: reportWarnings(g, { reports, resolve: (f) => path.resolve(eg.cwd, f) }),
-                hasBody: (site) => hasBodyElsewhere(reasons[site]),
-              });
-              if (taint) {
-                taint.reporterOff = taintReporterOff((await getCheckerCatalog()).all.map((c) => c.name), [...pathCheckers.base, ...pathCheckers.extra], taint.checker);
-              }
-              egraphModel = {
-                nodeCount: g.nodes.length,
-                tooLarge: g.nodes.length > maxNodes,
-                drawLimit: maxNodes,
-                dot: g.nodes.length > maxNodes ? '' : egraphToDot(g, 4, calls),
-                nodes: g.nodes,
-                edges: g.edges,
-                actors: checkerActivity(g),
-                taint,
-                reportBy,
-                // The crosscheck's visitor reads ranges: with Z3 as the solver the states have none, and only the bug path is kept.
-                crosscheck: solver === 'range' ? crosscheckModel(g, reportBy) : { pred: bugPathPreds(g), walks: {}, bugs: [] },
-                solver,
-                trimmed: trim,
-                frames: calls.frames,
-                nodeFrame: calls.nodeFrame,
-                sites: calls.sites,
-                reasons,
-                importErrors,
-                ctuLoaded,
-                ends,
-                dropped: droppedReports(g, calls, {
-                  reports,
-                  config: egFo.analyzerConfig,
-                  system: systemHeaderTest({ cwd: eg.cwd, roots: root ? [root] : [], flags: compileFlagsFor(readConfig(file), file).flags }),
-                  resolve: (f) => path.resolve(eg.cwd, f),
-                }),
-                // A trimmed graph only has the paths to reports: it says nothing about the rest.
-                coverage: cfgFn && fn && !trim ? blockCoverage(cfgFn.blocks, calls, ends, { budget: statsFor(stats, fn)?.emptyWorkList === false }) : undefined,
-              };
-            }
-            // Everything the views need is in the model now, and a dump can be large.
-            if (!keep) {
-              fs.rmSync(eg.dotPath, { force: true });
-            }
-          }
-
-          if (fn && !pending) {
-            publishDiagnostics(uri, eg.cwd, reports, stats);
-          }
-          const root = rootFor(file);
-          noteContext = root
-            ? { root, file: fileKey(root, file), functionName: fn, cfg: cfgFn, egraph: g, callGraph: callGraph.nodes }
-            : undefined;
-          const notes = currentNotes();
-          const focusNote = opts.focusNote ? notes.find((n) => n.id === opts.focusNote && n.at !== undefined) : undefined;
-
-          const changes = fn && !pending
-            ? compareWithLastRun(file, fn, opts.rerun === true, summarizeRun({
-                settings: runSettings(fo, [...pathCheckers.base, ...pathCheckers.extra], trim, tc),
-                egraph: g,
-                reports,
-                stats: statsFor(stats, fn),
-                cfgBlocks: cfgFn?.blocks,
-                errors: unlocatedErrors(eg.stderr).map((e) => e.message),
-              }))
-            : undefined;
-          if (changes && opts.using) {
-            changes.using = opts.using;
-          }
-
-          const model: InspectorModel = {
-            file,
-            fileName: path.basename(file),
-            functionName: fn,
-            functionIn,
-            cfg: cfgFn
-              ? {
-                  signature: cfgFn.signature,
-                  blocks: cfgFn.blocks,
-                  dot: cfgToDot(cfgFn),
-                  dotWithLiveness: cfgToDot(cfgFn, { liveVars: lv[0], liveExprs: le[0], facts }),
+        const a = await analyze(analysisContext(file), {
+          file,
+          fn,
+          fileOptions: fo,
+          pathCheckers,
+          trim,
+          toolchain: getToolchain(file),
+          signal: run.abort.signal,
+          // The graph on screen stays on disk: the other solver's graph is compared with it.
+          keepDot: true,
+          onStep: (step, percent) => reportStep(run, step, percent),
+          onRun: logRun,
+          // Another function or file: show what the quick runs have while clang explores.
+          onPartial: onScreen
+            ? undefined
+            : async (partial, running) => {
+                keepCwd(partial);
+                const model = await panelModel(partial, view);
+                if (!stale() && running()) {
+                  view.sentPartial = true;
+                  panel.setModel(model);
                 }
-              : undefined,
-            liveness: { vars: lv[0] ?? [], exprs: le[0] ?? [], facts },
-            trees: trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn), ...(t.incomplete ? { incomplete: true } : {}) })),
-            ...(cfgFn && facts
-              ? { dataDeps: { ...deriveDataDeps(cfgFn, facts), control: controlMap(trees.find((t) => /control dep/i.test(t.title))?.pairs ?? []) } }
-              : {}),
-            callGraph: {
-              // Without the inside of libraries; `dotAll` has everything, when that is more.
-              dot: callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions, cgScope),
-              dotAll: cgHidden ? callGraphToDot(callGraph.nodes, callGraph.edges, cgFocus, functions) : undefined,
-              hidden: cgHidden,
-              nodes: callGraph.nodes,
-              edges: callGraph.edges,
-            },
-            functions,
-            initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
-            toolchain: panelToolchain(tc),
-            alerts,
-            changes,
-            egraph: egraphModel,
-            egraphUnavailable: fn && !egraphModel && !pending ? egraphDumpProblem(eg.stderr) : undefined,
-            pending: pending ? { since: run.since } : undefined,
-            completes: !pending && sentPartial ? true : undefined,
-            diagnostics: diags,
-            reports,
-            stats,
-            printStates: parsePrintStateDumps(eg.stdout + '\n' + eg.stderr),
-            pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
-            catalog: await getCheckerCatalog(),
-            options: await optionsModel(file),
-            layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
-            notes,
-            focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
-            raw: Object.entries(runs).map(([name, res]) => ({
-              name,
-              command: `cd ${res.cwd} && ${res.args.join(' ')}`,
-              exitCode: res.code,
-              output: (res.stdout + res.stderr).slice(0, 200_000),
-            })),
-          };
-          return model;
-        };
-
-        if (!graphDone && !onScreen) {
-          // Another function: its CFG, liveness and dominators now, the rest when clang is done.
-          // Another file: its call graph now.
-          const partial = await build(noGraph, true);
-          if (stale()) {
-            dropGraph();
-            return;
+              },
+        });
+        if (!a || stale()) {
+          if (a?.egraph?.dotPath) {
+            fs.rmSync(a.egraph.dotPath, { force: true });
           }
-          if (partial && !graphDone) {
-            sentPartial = true;
-            panel.setModel(partial);
-          }
-        }
-        if (!graphDone) {
-          reportStep(run, fn ? 'clang is still exploring paths (exploded graph)' : 'clang is analyzing the whole file with CTU (import errors)');
-        }
-        const eg = await graphRun;
-        if (stale()) {
-          dropGraph();
           return;
         }
-        if (hasSlow) {
-          logRun(slowName, eg);
+        keepCwd(a);
+        // This analysis replaces the views of the last run.
+        dropShownGraph();
+        const g = a.egraph?.graph;
+        if (fn && g && a.egraphRun) {
+          shownGraph = {
+            file,
+            fn,
+            cwd: a.egraphRun.cwd,
+            reportNodes: { nodes: g.nodes.filter((n) => n.hasReport).map((n) => ({ ...n, state: undefined, raw: undefined })), edges: [] },
+            reports: a.reports,
+            result: { stdout: a.egraphRun.stdout, stderr: a.egraphRun.stderr, code: a.egraphRun.code, aborted: a.egraphRun.aborted },
+            fileOptions: a.egraphOptions,
+            extraCheckers: pathCheckers.extra,
+            solver: a.egraph!.solver,
+            ...(a.egraph?.dotPath ? { dotPath: a.egraph.dotPath } : {}),
+          };
         }
-        const model = await build(eg, false);
-        if (model && !stale()) {
+        if (fn && a.egraphRun) {
+          publishDiagnostics(uri, a.egraphRun.cwd, a.reports, a.stats);
+        }
+        const model = await panelModel(a, view);
+        if (!stale()) {
           panel.setModel(model);
         }
       },
@@ -1268,6 +914,156 @@ async function inspect(
     }
     run.finish();
   }
+}
+
+/** The panel's model of an analysis: the dot of each view, alerts, notes, options and the change since the last run. */
+async function panelModel(
+  a: Analysis,
+  view: {
+    run: Inspection;
+    opts: { tab?: string; rerun?: boolean; focusNote?: string; using?: string };
+    trim: boolean;
+    pathCheckers: { base: string[]; extra: string[] };
+    fileOptions: FileOptions;
+    /** A model without the exploded graph went to the panel first. */
+    sentPartial: boolean;
+  },
+): Promise<InspectorModel> {
+  const { file, fn, pending, toolchain: tc } = a;
+  const { opts, pathCheckers } = view;
+  const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
+  const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : []);
+  if (a.importErrors.length) {
+    alerts.push(importErrorAlert(a.importErrors, !!fn));
+  }
+  const g = a.egraph?.graph;
+  const root = rootFor(file);
+  noteContext = root ? { root, file: fileKey(root, file), functionName: fn, cfg: a.cfg, egraph: g, callGraph: a.callGraph.nodes } : undefined;
+  const notes = currentNotes();
+  const focusNote = opts.focusNote ? notes.find((n) => n.id === opts.focusNote && n.at !== undefined) : undefined;
+
+  const changes =
+    fn && !pending
+      ? compareWithLastRun(
+          file,
+          fn,
+          opts.rerun === true,
+          summarizeRun({
+            settings: runSettings(view.fileOptions, [...pathCheckers.base, ...pathCheckers.extra], view.trim, tc),
+            egraph: g,
+            reports: a.reports,
+            stats: statsFor(a.stats, fn),
+            cfgBlocks: a.cfg?.blocks,
+            errors: unlocatedErrors(a.egraphRun?.stderr ?? '').map((e) => e.message),
+          }),
+        )
+      : undefined;
+  if (changes && opts.using) {
+    changes.using = opts.using;
+  }
+
+  const e = a.egraph;
+  const egraph: InspectorModel['egraph'] = !e
+    ? undefined
+    : e.graph && e.calls
+      ? {
+          nodeCount: e.nodeCount,
+          tooLarge: e.nodeCount > maxNodes,
+          drawLimit: maxNodes,
+          dot: e.nodeCount > maxNodes ? '' : egraphToDot(e.graph, 4, e.calls),
+          nodes: e.graph.nodes,
+          edges: e.graph.edges,
+          actors: e.actors,
+          taint: e.taint,
+          reportBy: e.reportBy,
+          crosscheck: e.crosscheck,
+          solver: e.solver,
+          trimmed: e.trimmed,
+          frames: e.calls.frames,
+          nodeFrame: e.calls.nodeFrame,
+          sites: e.calls.sites,
+          reasons: e.reasons,
+          importErrors: e.importErrors,
+          ctuLoaded: e.ctuLoaded,
+          ends: e.ends,
+          dropped: e.dropped,
+          coverage: e.coverage,
+        }
+      : {
+          // Too large to load: only the node count is known.
+          nodeCount: e.nodeCount,
+          tooLarge: true,
+          drawLimit: maxNodes,
+          unloadedBytes: e.unloadedBytes,
+          dot: '',
+          nodes: [],
+          edges: [],
+          actors: [],
+          reportBy: {},
+          solver: e.solver,
+          trimmed: e.trimmed,
+          frames: [],
+          nodeFrame: {},
+          sites: [],
+          reasons: {},
+          importErrors: e.importErrors,
+          ctuLoaded: [],
+          ends: {},
+          dropped: [],
+        };
+
+  const cfgFn = a.cfg;
+  const cg = a.callGraph;
+  return {
+    file,
+    fileName: path.basename(file),
+    functionName: fn,
+    functionIn: a.functionIn,
+    cfg: cfgFn
+      ? {
+          signature: cfgFn.signature,
+          blocks: cfgFn.blocks,
+          dot: cfgToDot(cfgFn),
+          dotWithLiveness: cfgToDot(cfgFn, { liveVars: a.liveVars, liveExprs: a.liveExprs, facts: a.facts }),
+        }
+      : undefined,
+    liveness: { vars: a.liveVars ?? [], exprs: a.liveExprs ?? [], facts: a.facts },
+    trees: a.trees.map((t) => ({ title: t.title, pairs: t.pairs, dot: pairsToDot(t, cfgFn), ...(t.incomplete ? { incomplete: true } : {}) })),
+    ...(a.dataDeps ? { dataDeps: a.dataDeps } : {}),
+    callGraph: {
+      // Without the inside of libraries; `dotAll` has everything, when that is more.
+      dot: callGraphToDot(cg.nodes, cg.edges, cg.focus, a.functions, cg.scope),
+      dotAll: cg.hidden ? callGraphToDot(cg.nodes, cg.edges, cg.focus, a.functions) : undefined,
+      hidden: cg.hidden,
+      nodes: cg.nodes,
+      edges: cg.edges,
+    },
+    functions: a.functions,
+    initialTab: opts.tab ?? (fn ? undefined : 'callgraph'),
+    toolchain: panelToolchain(tc),
+    alerts,
+    changes,
+    egraph,
+    egraphUnavailable: a.egraphUnavailable,
+    pending: pending ? { since: view.run.since } : undefined,
+    completes: !pending && view.sentPartial ? true : undefined,
+    diagnostics: a.diagnostics,
+    reports: a.reports,
+    stats: a.stats,
+    printStates: a.printStates,
+    pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
+    catalog: await getCheckerCatalog(),
+    options: await optionsModel(file),
+    layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
+    notes,
+    focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
+    raw: Object.entries(a.runs).map(([name, res]) => ({
+      name,
+      command: `cd ${res.cwd} && ${res.args.join(' ')}`,
+      exitCode: res.code,
+      output: (res.stdout + res.stderr).slice(0, 200_000),
+    })),
+  };
 }
 
 function publishDiagnostics(
@@ -1882,6 +1678,128 @@ async function buildCtu(): Promise<void> {
   }
 }
 
+/** The project call graph index on screen: the last one built or read, and where its parts are. */
+let projectIndex: { cacheDir: string; index: ProjectIndex } | undefined;
+
+/** Where the index of a compile_commands.json keeps its parts: this workspace's storage (on the SSH host under Remote-SSH). */
+function indexCacheDir(compileCommands: string): string {
+  const base = extensionContext?.storageUri?.fsPath ?? path.join(os.tmpdir(), 'csa-inspector');
+  return path.join(base, 'project-index', createHash('sha1').update(path.resolve(compileCommands)).digest('hex').slice(0, 12));
+}
+
+/** The index of the compile_commands.json in use, as it was last built; undefined when it never was. */
+function currentProjectIndex(file?: string): ProjectIndex | undefined {
+  const cc = findCompileCommands(readConfig(file));
+  if (!cc) {
+    return undefined;
+  }
+  const cacheDir = indexCacheDir(cc);
+  if (projectIndex?.cacheDir !== cacheDir) {
+    const index = readProjectIndex(cacheDir);
+    projectIndex = index ? { cacheDir, index } : undefined;
+  }
+  return projectIndex?.index;
+}
+
+/**
+ * "CSA Inspector: Build Project Call Graph Index": clang's call graph of every file in
+ * compile_commands.json, joined (projectIndex.ts). Files that did not change since the
+ * last build are not run again, unless `force` (a header changed).
+ */
+async function buildProjectIndexCmd(force = false): Promise<ProjectIndex | undefined> {
+  const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const cc = findCompileCommands(readConfig(file));
+  if (!cc) {
+    await noCompileDb();
+    return undefined;
+  }
+  const cacheDir = indexCacheDir(cc);
+  const r = getRunner(file);
+  const result = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'CSA Inspector: indexing the project call graph', cancellable: true },
+    (progress, token) => {
+      const abort = new AbortController();
+      token.onCancellationRequested(() => abort.abort());
+      let shown = 0;
+      return buildProjectIndex({
+        runner: r,
+        compileCommands: cc,
+        extdefMapping: extdefPath(),
+        cacheDir,
+        jobs: Math.max(1, settings().get<number>('ctuJobs', 0) || os.cpus().length),
+        force,
+        signal: abort.signal,
+        onProgress: (done, total, f) => {
+          const pct = Math.round((done / total) * 100);
+          progress.report({ increment: pct - shown, message: `${done}/${total} ${path.basename(f)}` });
+          shown = pct;
+        },
+      });
+    },
+  );
+  if (result.aborted) {
+    vscode.window.showInformationMessage('CSA Inspector: indexing cancelled. The files done so far are kept for the next build.');
+    return undefined;
+  }
+  projectIndex = { cacheDir, index: result.index };
+  const s = result.index.summary();
+  const failed = result.index.units.filter((u) => u.error);
+  output.appendLine(
+    `[project index] ${cc}: ${s.units} files (${result.built} run, ${result.cached} unchanged), ${s.functions} functions, ${s.calls} calls, ` +
+      `${s.crossFile} into another file, ${s.ambiguous} with more than one candidate. Parts in ${cacheDir}`,
+  );
+  for (const u of failed) {
+    output.appendLine(`[project index] clang could not build ${u.unit}: ${u.error}`);
+  }
+  if (result.extdefProblem) {
+    output.appendLine(`[project index] ${result.extdefProblem}`);
+  }
+  const msg =
+    `CSA Inspector: the project call graph has ${s.functions} functions in ${s.units} files; ${s.crossFile} calls go into another file.` +
+    (failed.length ? ` clang could not build ${failed.length} files (see the output).` : '') +
+    (result.extdefProblem ? ` ${result.extdefProblem}.` : '');
+  if (failed.length || result.extdefProblem) {
+    vscode.window.showWarningMessage(msg);
+  } else {
+    vscode.window.showInformationMessage(msg);
+  }
+  return result.index;
+}
+
+/** From the call graph, a callee without a body in this TU: open the file the project index says has it. */
+async function drillElsewhere(from: string, name: string, tab: string) {
+  let index = currentProjectIndex(from);
+  if (!index) {
+    const build = 'Build Project Index';
+    const pick = await vscode.window.showInformationMessage(
+      `CSA Inspector: "${name}" has no body in this translation unit. The project call graph index finds the file that has it.`,
+      build,
+    );
+    index = pick === build ? await buildProjectIndexCmd() : undefined;
+    if (!index) {
+      return;
+    }
+  }
+  const target = index.resolveCall(from, name);
+  let def: IndexedFunction | undefined;
+  if (target.kind === 'defined') {
+    def = target.def;
+  } else if (target.kind === 'ambiguous') {
+    const pick = await vscode.window.showQuickPick(
+      target.candidates.map((c) => ({ label: c.analyzerName, description: vscode.workspace.asRelativePath(c.file), def: c })),
+      { placeHolder: `${name}: ${target.why}. Pick one.` },
+    );
+    def = pick?.def;
+  } else {
+    vscode.window.showInformationMessage(`CSA Inspector: "${name}" has no body in this translation unit. Project index: ${target.why}.`);
+    return;
+  }
+  if (def) {
+    // A function in a header is analyzed in a file that includes it.
+    await inspect(vscode.Uri.file(def.units.find((u) => u === def!.file) ?? def.units[0]), def.analyzerName, { tab });
+  }
+}
+
 /** No compile_commands.json: offer to pick one. */
 async function noCompileDb() {
   const pick = await vscode.window.showErrorMessage(
@@ -2288,9 +2206,8 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
             : undefined;
       if (!fn) {
         if (!hits.length) {
-          vscode.window.showInformationMessage(
-            `CSA Inspector: "${name}" has no body in this translation unit, so there is no CFG for it here.`,
-          );
+          // No body in this TU: the project index knows the file that has it.
+          await drillElsewhere(last.uri.fsPath, name, typeof msg.tab === 'string' ? msg.tab : 'cfg');
         }
         return;
       }
@@ -2481,6 +2398,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     command('csaInspector.buildCtuIndex', buildCtu),
+    command('csaInspector.buildProjectIndex', () => buildProjectIndexCmd()),
+    command('csaInspector.rebuildProjectIndex', () => buildProjectIndexCmd(true)),
     command('csaInspector.checkToolchain', checkToolchainCmd),
     command('csaInspector.showDebugCheckers', async () => {
       if (!last) {

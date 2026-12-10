@@ -17,6 +17,8 @@ CSA Inspector has two halves that talk through VS Code's webview message API:
  │   pan / zoom                  │           │   dot.ts      (dot source only, no layout)     │
  └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json       │
                                              │   notes.ts    .vscode/csa-inspector-notes.json │
+                                             │   analysis.ts  analyze(): runs → facts         │
+                                             │   projectIndex.ts  the project call graph      │
                                              │   ctu.ts ──▶ clang -emit-ast, extdef-mapping   │
                                              │   compileDb.ts  transform.ts  flagRules.ts     │
                                              │   toolchain.ts  debugCheckers.ts  panel.ts     │
@@ -34,7 +36,9 @@ binary.
 
 | File | Responsibility |
 | --- | --- |
-| `src/extension.ts` | Activation, commands, the `inspect()` pipeline, webview message handling, Problems view, caches |
+| `src/extension.ts` | Activation, commands, `inspect()` (an analysis turned into the panel's model by `panelModel()`), webview message handling, Problems view, caches |
+| `src/analysis.ts` | `analyze()`: the clang runs of one inspection and every fact derived from them, without the panel and without `vscode`. `inspect()` shows its result; anything else that needs the same facts (the agent's tools) calls it too |
+| `src/projectIndex.ts` | The project call graph: clang's call graph of every TU in `compile_commands.json`, joined, with a part per TU cached on disk; `resolveCall()` says which definition a call refers to, see [The project call graph](#the-project-call-graph) |
 | `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
@@ -72,6 +76,11 @@ binary.
 
 `inspect(uri, fn)` in `extension.ts` is the core path. It runs for *Inspect
 Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
+Steps 1 to 4 are `analyze()` in `src/analysis.ts`, which has no `vscode` import:
+it takes the runner, the file's options and an `AbortSignal`, and gives back an
+`Analysis` (the runs, the parsed dumps, the derived facts). Steps 5 and 6 are the
+panel's: `inspect()` keeps the one inspection in flight and the graph on screen,
+and `panelModel()` turns an `Analysis` into the `InspectorModel`.
 
 1. **Compile command.** `compileFlagsFor()` looks for `compile_commands.json`
    (`csaInspector.compileCommandsPath`, else the workspace root, `build/`, `out/`,
@@ -100,8 +109,10 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
    One inspection runs at a time (`Inspection` in `extension.ts`). Every clang
    process gets its `AbortSignal`: `cancel` from the panel, *Cancel* in the
    notification, closing the panel, closing the window or the next `inspect()`
-   aborts it, which kills clang (`RunResult.aborted`). A run that was replaced
-   posts nothing (`stale()`).
+   aborts it, which kills clang (`RunResult.aborted`), and `analyze()` gives
+   nothing back. A run that was replaced posts nothing (`stale()`). `analyze()`
+   called with a signal of its own runs beside the panel's inspection and is
+   not stopped by it.
    `reportStep()` posts each step as `loading`; after `SLOW_RUN_MS` the same
    steps also go to a cancellable `withProgress` notification.
 4. **Parse and derive.** `parsers.ts` turns each output into data,
@@ -112,10 +123,11 @@ Function at Cursor*, a drill-down from the call graph, a save, and ↻ Re-run.
    the new views (`resolveNotes()`), everything goes into one `InspectorModel`
    (`panel.ts`), and `InspectorPanel.setModel()` posts it.
    The exploded graph run (of a file: the whole-file run) is the slow one, so
-   `build()` runs twice for a function or file that is not on screen yet: once
-   the other runs are in, for a model without the exploded graph, reports and
-   statistics (`pending: { since }`), and again when the run ends
-   (`completes: true`: the webview keeps its tab, selection and zoom).
+   for a function or file that is not on screen yet `analyze()` calls
+   `onPartial` once the other runs are in, with an `Analysis` without the
+   exploded graph, reports and statistics (`pending`), and the panel gets a
+   model of it (`pending: { since }`). The complete one follows when the run
+   ends (`completes: true`: the webview keeps its tab, selection and zoom).
    Diagnostics and the comparison with the last run wait for the complete model.
 6. **Render.** The webview keeps the model, renders the active tab, and lays out
    graphs lazily (only when their tab is shown). `dot.ts` sets
@@ -569,6 +581,72 @@ The dot file is deleted as soon as it is parsed or counted, except the one of
 a whole graph on screen: [the comparison of the solvers](#z3-as-the-solver)
 reads it again, and it goes when another graph takes its place.
 
+## The project call graph
+
+`src/projectIndex.ts` joins clang's call graph of every TU in
+`compile_commands.json` into one. clang's own call graph is the index: no other
+indexer runs.
+
+**A part per TU.** One clang run per source gives both halves:
+`-analyzer-checker=debug.DumpCallGraph -analyzer-display-progress`, with
+`--analyzer-no-default-checks`, so nothing is explored. The call graph names
+what each function calls, by qualified name (`geo::area`, no parameters); the
+progress lines name each function the TU defines, as `-analyze-function` takes
+it (`geo::area(int)`), and the file its body is in: the source, or a user header
+it includes. Then `clang-extdef-mapping` runs once over the TUs that need it, on
+the commands adapted to this clang (`<cache>/db/compile_commands.json`, as the CTU
+index does), and gives the USR of every definition with external linkage in each
+source itself. A definition of the source that the tool does not list is
+internal: `static`, or in an anonymous namespace. A source in the database twice
+is indexed once.
+
+Each part is a JSON file in `<cache>/units/`, keyed by the compile command, the
+source's mtime, the clang binary and its mtime, the extra flags and the index
+format (`unitKey()`). A build runs clang only for the parts whose key changed,
+and drops the parts of sources the database no longer has. A header's change
+does not change any key: *Rebuild Project Call Graph Index* runs every TU again.
+The extension keeps the cache in the workspace's storage
+(`ExtensionContext.storageUri`, on the SSH host under Remote-SSH), a folder per
+`compile_commands.json`.
+
+**One function, wherever it is included.** A function is its body's file and its
+analyzer name. A function in a header is one function with every TU that
+includes it in `units`: each of them has its own copy (`static inline`, an
+inline method, a template), and any of them can analyze it.
+
+**Which definition a call refers to.** `resolveCall(unit, callee)` does what the
+linker does, with what the parts know:
+
+1. The caller's own TU first. A TU that defines the name (in its source or in a
+   header it includes) binds the call to that definition, `static` or not: in C
+   a name has one definition in a TU. `how: 'same-unit'`.
+2. Else a definition with external linkage in another TU's source; a function
+   only a header of another TU has comes after those. One of them:
+   `how: 'other-unit'`.
+3. `static` definitions of other TUs are never candidates. Without
+   `clang-extdef-mapping` the linkage is not known, and they are.
+4. More than one candidate is `ambiguous`, with the candidates and why: the same
+   signature in several sources (a database that builds several programs, which
+   does not say which one the caller is linked into), or C++ overloads. In C++ a
+   TU's own overloads don't settle it alone: another TU's overload of the same
+   name can be the one the call picks, so those are candidates too. `args`, the
+   number of arguments at the call, keeps the overloads whose parameter count
+   fits (`arity()` reads it from the analyzer name).
+5. No candidate is `external`: no body in the project (a library function, or a
+   file the database does not have), or only `static` ones elsewhere, which the
+   reason names.
+
+The call graph has no parameter lists and no call sites, so a call is resolved
+by name, per caller name: two overloads of one caller share their callees, and
+which overload a call picks needs the call's argument count from somewhere else
+(the caller's CFG has the call's text). Overloads with the same parameter count
+stay ambiguous. `callees()` and `callers()` give the resolved calls of a
+function; an ambiguous call counts as a possible caller of each candidate.
+
+The panel uses it for a callee with no body in the TU on screen: a double-click
+on its dashed node in the Call graph tab (`drill`) resolves it from that TU and
+opens the definition's file. With no index yet, it offers to build one.
+
 ## Files the extension writes
 
 | Path | Written by | Content |
@@ -577,6 +655,7 @@ reads it again, and it goes when another graph takes its place.
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
+| workspace storage `project-index/<hash of the compile_commands.json path>/units/*.json`, `db/compile_commands.json` | *Build Project Call Graph Index*, a double-click on a dashed call graph node | the [project call graph](#the-project-call-graph): a part per TU, and the adapted commands `clang-extdef-mapping` read |
 | OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed; the one of the graph on screen is kept until the next) and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab, and which sections of the Options tab are open |
 
@@ -604,7 +683,7 @@ Host → webview:
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
-tab), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
+tab; a callee with no body in this TU opens in the file the project call graph says has it), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
 `setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
@@ -638,6 +717,7 @@ webview state.
 | toolchain report | clang path + mtime, extdef-mapping path + mtime | when either setting changes, or *Check Toolchain* |
 | parsed `compile_commands.json` | file path + mtime | automatically |
 | compile command adapted to this clang | clang path, rules files and mtimes, file, directory, flags, extra args | when the clang in use changes, or a database is picked |
+| a TU's part of the project call graph (on disk) | compile command, source mtime, clang path and mtime, extra args, index format | *Rebuild Project Call Graph Index*; a source the database no longer has |
 
 ## Liveness derivation
 

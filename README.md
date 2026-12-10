@@ -122,7 +122,7 @@ More in [Compare values](docs/features.md#compare-values).
 ## Documentation
 
 * [Features](docs/features.md): every view, per-file options and sharing them,
-  notes, CTU, Remote-SSH, settings
+  notes, CTU, the project call graph, Remote-SSH, settings
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,

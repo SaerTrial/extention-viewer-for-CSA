@@ -7,6 +7,7 @@
 * [Notes on nodes](#notes-on-nodes)
 * [Analyzer options per file](#analyzer-options-per-file)
 * [Cross translation unit (CTU) analysis](#cross-translation-unit-ctu-analysis)
+* [Project call graph](#project-call-graph)
 * [Working over SSH](#working-over-ssh)
 * [Which clang](#which-clang)
 * [Settings](#settings)
@@ -138,7 +139,9 @@ and the tabs become its own, the side panel lists its callers and callees, and
 the graph stays where it is, with the open function filled yellow. Double-click
 goes straight to its CFG. Its name, in the side panel and in the header, jumps
 to its definition. Dashed nodes have no body in this TU: a click only selects
-them. An overloaded name is opened from the *Overloads* list in the side panel.
+them, and a double-click opens the function in the file of the project that has
+its body (see [Project call graph](#project-call-graph)). An overloaded name is
+opened from the *Overloads* list in the side panel.
 
 The graph shows the functions of your code (the file and its own headers) and
 what they call directly. What library code calls inside itself is left out: a
@@ -935,6 +938,47 @@ this file, and the re-run finds the division by zero behind the ninth call.
 
 ![Exploded graph of ctu_limit: stage1 to stage8 inlined by CTU, stage9 not inlined because of ctu-import-cpp-threshold=8](images/ctu-limit.png)
 
+## Project call graph
+
+**CSA Inspector: Build Project Call Graph Index** runs clang's own call graph
+(`debug.DumpCallGraph`) on every file in `compile_commands.json`, with the
+functions each one defines, and joins them into one graph of the project. It
+needs no AST dump and no other indexer: one quick clang run per file, in
+parallel (`csaInspector.ctuJobs`). The demo's 27 files take about two seconds.
+The output channel says how many functions and calls it found, how many calls go
+into another file, and which files clang could not build.
+
+The index is kept per file: the next build runs clang again only on the files
+whose compile command or source changed. A changed header changes no file:
+**Rebuild Project Call Graph Index (every file)** runs them all. It is kept in
+VS Code's storage for the workspace (on the SSH host under Remote-SSH), not in
+the project.
+
+In the Call graph tab, a dashed node has no body in the file on screen. Double-click
+it and the index says which file has it, and that file opens on the function's
+CFG: in the demo, `row_of` from `lookup_row` in `taint_flow.c` opens in
+`table.c`. Without an index yet, the double-click offers to build one.
+
+clang's call graph names a callee only by its qualified name. Which definition a
+call refers to is worked out the way the linker would:
+
+* **The caller's own file first.** A file that defines the name, in its source
+  or in a header it includes, calls its own: a `static` function, a `static
+  inline` one from a header. Two files with a `static helper()` each call their
+  own.
+* **Else a definition other files can call.** `clang-extdef-mapping` (the tool
+  the CTU index uses) says which definitions have external linkage: a `static`
+  function of another file is never the one. Without the tool, it can't tell,
+  and the build says so.
+* **More than one candidate** is listed, with the reason, and you pick: a name
+  that two programs built from the same `compile_commands.json` each define
+  (the database does not say which one a file is linked into), or C++ overloads
+  in different files. The call graph has no parameter lists, so overloads are
+  told apart only by the number of arguments, when the caller knows it.
+* **No candidate**: a library function (`getenv`), a file the database doesn't
+  have, or a function that is only `static` in other files. The message says
+  which.
+
 ## Working over SSH
 
 The extension is a *workspace* extension (`"extensionKind": ["workspace"]`). With
@@ -1052,5 +1096,5 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
 | `csaInspector.timeoutSeconds` | `120` | per clang run |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
-| `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index; empty: the one next to the clang, else on PATH |
-| `csaInspector.ctuJobs` | `0` (CPUs) | parallel AST dumps |
+| `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
+| `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |

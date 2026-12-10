@@ -75,6 +75,16 @@
         "category": "CSA Inspector"
       },
       {
+        "command": "csaInspector.buildProjectIndex",
+        "title": "Build Project Call Graph Index",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.rebuildProjectIndex",
+        "title": "Rebuild Project Call Graph Index (every file)",
+        "category": "CSA Inspector"
+      },
+      {
         "command": "csaInspector.refresh",
         "title": "Re-run Analysis",
         "category": "CSA Inspector"
@@ -174,12 +184,12 @@
           "type": "string",
           "scope": "machine-overridable",
           "default": "",
-          "description": "clang-extdef-mapping binary, for CTU (same LLVM version as the clang). Empty: the one next to the clang, else the one on PATH."
+          "description": "clang-extdef-mapping binary, for CTU and the project call graph index (same LLVM version as the clang). Empty: the one next to the clang, else the one on PATH."
         },
         "csaInspector.ctuJobs": {
           "type": "number",
           "default": 0,
-          "description": "Parallel AST dumps when building the CTU index. 0 = number of CPUs."
+          "description": "Parallel clang runs when building the CTU index or the project call graph index. 0 = number of CPUs."
         }
       }
     }
