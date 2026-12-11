@@ -982,10 +982,12 @@ call refers to is worked out the way the linker would:
 
 ## The agent
 
-**CSA Inspector: Ask the Agent…** answers a question about your code with a
-model of your choice (any OpenAI-compatible API), from the project call graph,
-the analyzer's runs and the CFGs: each tool call is a numbered step in the *CSA
-Inspector Agent* output channel, and the answer cites them. See
+The panel's **Agent** mode (the switch next to its title, or **CSA Inspector:
+Ask the Agent**) answers a question about your code with a model of your choice
+(any OpenAI-compatible API), from the project call graph, the analyzer's runs
+and the CFGs. Each tool call is a numbered step you can open, drawn on the
+right: the call graph, the caller's and callee's CFGs joined at the call, a run's
+warnings and the calls it did not inline. The answer cites the steps. See
 [agent.md](agent.md).
 
 ## Working over SSH

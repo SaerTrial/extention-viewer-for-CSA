@@ -61,6 +61,10 @@
     cmp: { option: '', values: null, text: null, running: false, done: 0, total: 0, result: null, error: null },
     // Set by the graph tab on screen: redraws its note badges and side panel when the notes change.
     notesRefresh: null,
+    // The panel shows the Inspector (the tabs) or the Agent.
+    mode: 'inspector',
+    // Agent mode: what the extension sent (agentCommands.ts), the step on the right, the question being typed.
+    agent: { state: null, sel: null, draft: '', scope: null, search: '' },
   };
 
   const TABS = [
@@ -507,18 +511,24 @@
 
   function render() {
     const m = S.model;
+    if (S.mode === 'agent') {
+      renderAgent();
+      return;
+    }
     // The Options tab is redrawn on every save and compare step: keep its place.
     const optionsPane = S.tab === 'options' ? app.querySelector('.pane.options') : null;
     const optionsTop = optionsPane ? optionsPane.scrollTop : 0;
     app.innerHTML = '';
     S.notesRefresh = null;
     if (!m) {
-      add(app, busyBar(), S.busy ? null : el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File".'));
+      add(app, el('header', { class: 'with-mode' }, el('div', { class: 'title' }, 'CSA Inspector'), modeToggle()), busyBar(),
+        S.busy ? null : el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File". Or ask the ', link('Agent', () => setMode('agent')), ' about your code.'));
       return;
     }
-    const header = el('header', {},
+    const header = el('header', { class: 'with-mode' },
       el('div', { class: 'title', title: m.file }, m.fileName, m.functionName ? [' :: ', el('span', { class: 'fn', title: 'Go to source', onclick: () => post({ type: 'gotoFunction', name: m.functionName }) }, m.functionName)] : ' (translation unit)',
         m.functionIn ? el('span', { class: 'note', title: `Defined in ${m.functionIn}, analyzed as part of ${m.fileName} (-analyzer-opt-analyze-headers)` }, ' in ', link(shortLoc(m.functionIn), () => reveal({ file: m.functionIn, line: 1, column: 1 }))) : null),
+      modeToggle(),
     );
     const st = (m.stats || []).find((x) => m.functionName && (x.function === m.functionName || x.function === m.functionName.replace(/\(.*$/, ''))) || (m.stats || [])[0];
     if (st && m.functionName) {
@@ -3040,9 +3050,468 @@
         el('pre', {}, r.output || '(no output)'))));
   }
 
+  // ---------- Agent mode ----------
+  // A question about the code, answered by the model the user set up, from the
+  // steps it takes (agentCommands.ts). Left: the sessions. Middle: the questions,
+  // the step cards and the answers. Right: the step chosen, drawn.
+  function modeToggle() {
+    return el('div', { class: 'mode-toggle' },
+      el('button', { class: S.mode === 'inspector' ? 'active' : '', onclick: () => setMode('inspector'), title: 'The analyzer views of a function' }, 'Inspector'),
+      el('button', { class: S.mode === 'agent' ? 'active' : '', onclick: () => setMode('agent'), title: 'Ask about the code: the agent answers from the call graph and analyzer runs' }, 'Agent'));
+  }
+  function setMode(mode) {
+    if (S.mode === mode) return;
+    S.mode = mode;
+    if (mode === 'agent') post({ type: 'agentState' });
+    render();
+  }
+
+  const agentSteps = (st) => (st ? [...(st.session ? st.session.turns.flatMap((t) => t.steps) : []), ...(st.running ? st.running.steps : [])] : []);
+  const findStep = (st, n) => agentSteps(st).find((s) => s.n === n);
+  /** The step drawn when none was clicked: the newest one while the agent works, else the first one the last answer cites. */
+  function defaultStep(st) {
+    if (!st) return undefined;
+    if (st.running) return st.running.steps[st.running.steps.length - 1];
+    const turns = st.session ? st.session.turns : [];
+    const t = turns[turns.length - 1];
+    if (!t || !t.steps.length) return undefined;
+    return (t.citations.length && t.steps.find((s) => s.n === t.citations[0])) || t.steps[t.steps.length - 1];
+  }
+  const ms = (n) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(1)} s`);
+  /** The number of the step on the right: the one clicked, else the default. */
+  const shownN = () => (S.agent.sel !== null ? S.agent.sel : (defaultStep(S.agent.state) || {}).n);
+  function markShown() {
+    const n = shownN();
+    app.querySelectorAll('.ag-step').forEach((c) => c.classList.toggle('selected', Number(c.getAttribute('data-step')) === n));
+  }
+
+  /** "src/taint_flow.c:49:10" or "49:10" (in `file`): a link that opens the place. */
+  function locLink(loc, file) {
+    const m = /^(?:(.*):)?(\d+):(\d+)$/.exec(loc || '');
+    if (!m) return loc ? el('span', { class: 'mono' }, loc) : null;
+    const f = m[1] || file;
+    return el('span', { class: 'link mono', title: `Open ${f}:${m[2]}`, onclick: (e) => { e.stopPropagation(); post({ type: 'agentReveal', file: f, line: Number(m[2]), column: Number(m[3]) }); } }, loc);
+  }
+  const fileLink = (file, line) => (file ? el('span', { class: 'link mono', title: 'Open ' + file, onclick: (e) => { e.stopPropagation(); post({ type: 'agentReveal', file, line: line || 1 }); } }, file) : null);
+  /** Opens a function in Inspector mode. */
+  function inspectFn(file, fn) {
+    S.mode = 'inspector';
+    render();
+    post({ type: 'agentInspect', file, fn });
+  }
+
+  /** The model's answer, with the little Markdown models write: paragraphs, lists, **bold**, `code`, and [step N] as links. Never HTML. */
+  function mdInline(text) {
+    const out = [];
+    const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[\s*steps?\s+[^\]\n]+\])/gi;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      if (m[1]) out.push(el('code', {}, m[1].slice(1, -1)));
+      else if (m[2]) out.push(el('b', {}, mdInline(m[2].slice(2, -2))));
+      else out.push(citation(m[3]));
+      last = re.lastIndex;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+  /** "[step 2]", "[steps 1, 3]", "[step 2-4]": each number a link to its step. */
+  function citation(text) {
+    const nums = [];
+    for (const part of text.replace(/^\[\s*steps?\s+|\]$/gi, '').split(/,|\band\b|;/)) {
+      const r = /^\s*(\d+)\s*(?:[-–]\s*(\d+))?\s*$/.exec(part);
+      if (!r) continue;
+      const a = Number(r[1]), b = r[2] ? Number(r[2]) : a;
+      for (let i = Math.min(a, b); i <= Math.max(a, b) && nums.length < 20; i++) nums.push(i);
+    }
+    if (!nums.length) return text;
+    return el('span', { class: 'ag-cite' }, '[', nums.map((n, i) => [i ? ', ' : '', el('span', { class: 'link', title: 'Show step ' + n, onclick: () => selectStep(n) }, 'step ' + n)]), ']');
+  }
+  function mdBlocks(text) {
+    const blocks = [];
+    let list = null;
+    let para = [];
+    const flush = () => {
+      if (para.length) blocks.push(el('p', {}, mdInline(para.join(' '))));
+      para = [];
+    };
+    const lines = text.replace(/\r/g, '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        flush(); list = null;
+        const code = [];
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
+        blocks.push(el('pre', { class: 'ag-code' }, code.join('\n')));
+        continue;
+      }
+      const item = /^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/.exec(line);
+      if (item) {
+        flush();
+        const tag = item[1] ? 'ol' : 'ul';
+        if (!list || list.tagName.toLowerCase() !== tag) { list = el(tag, {}); blocks.push(list); }
+        list.append(el('li', {}, mdInline(item[2])));
+        continue;
+      }
+      if (!line.trim()) { flush(); list = null; continue; }
+      const head = /^\s*#{1,6}\s+(.*)$/.exec(line);
+      if (head) { flush(); list = null; blocks.push(el('p', {}, el('b', {}, mdInline(head[1])))); continue; }
+      list = null;
+      para.push(line.trim());
+    }
+    flush();
+    return blocks;
+  }
+
+  function stepCard(s) {
+    return el('div', { class: 'ag-step' + (shownN() === s.n ? ' selected' : '') + (s.ok ? '' : ' failed'), 'data-step': s.n, onclick: () => selectStep(s.n), title: 'Show this step on the right' },
+      el('span', { class: 'ag-num' }, s.n),
+      el('div', { class: 'ag-step-body' },
+        el('div', { class: 'ag-step-head' }, el('b', {}, s.title), s.subtitle ? el('span', { class: 'mono ag-sub' }, s.subtitle) : null, el('span', { class: 'note ag-ms' }, ms(s.ms))),
+        el('div', { class: 'ag-summary' }, s.ok ? s.summary : ['Failed: ', s.summary])));
+  }
+  function selectStep(n) {
+    S.agent.sel = n;
+    markShown();
+    const pane = app.querySelector('.ag-evidence');
+    if (pane) fillEvidence(pane, S.agent.state);
+  }
+
+  /** Under an answer: what it rests on, as links (the steps it cites, the warnings they found). */
+  function evidenceLinks(t) {
+    const links = [];
+    for (const n of t.citations) {
+      const s = t.steps.find((x) => x.n === n);
+      if (!s) continue;
+      links.push(el('span', { class: 'link', onclick: () => selectStep(n) }, `${s.title}, ${s.subtitle.split(' · ')[0]}`));
+      const d = s.data;
+      if (d && d.kind === 'run') for (const w of d.warnings.slice(0, 2)) links.push(el('span', {}, 'Warning, ', locLink(w.loc)));
+    }
+    return links.length ? el('div', { class: 'ag-evidence-links note' }, 'Evidence: ', links.map((l, i) => [i ? ' · ' : '', l])) : null;
+  }
+
+  function turnView(t) {
+    const tail = [
+      t.citations.length ? `cites step${t.citations.length > 1 ? 's' : ''} ${t.citations.join(', ')}` : t.answer ? 'cites no step' : '',
+      `${t.steps.length} step${t.steps.length === 1 ? '' : 's'}`,
+      t.usage && t.usage.total ? `${t.usage.total} tokens` : '',
+    ].filter(Boolean).join(' · ');
+    return el('div', { class: 'ag-turn' },
+      el('div', { class: 'ag-question' }, t.question),
+      t.steps.map(stepCard),
+      t.answer ? el('div', { class: 'ag-answer' }, mdBlocks(t.answer), evidenceLinks(t)) : null,
+      t.stopped === 'max-steps' ? el('p', { class: 'note' }, 'The step limit was reached: the answer rests on the steps so far.') : null,
+      t.stopped === 'aborted' ? el('p', { class: 'note' }, 'Stopped.') : null,
+      t.stopped === 'error' ? el('div', { class: 'alert error' }, el('span', {}, 'No answer: ' + (t.error || 'the model API failed') + '. '), /\b40[13]\b/.test(t.error || '') ? link('Set the API key…', () => post({ type: 'agentSetup' })) : null) : null,
+      el('div', { class: 'ag-meta note' }, tail));
+  }
+  function runningView(r) {
+    return el('div', { class: 'ag-turn running' },
+      el('div', { class: 'ag-question' }, r.question),
+      el('div', { class: 'ag-live' }, r.steps.map(stepCard)),
+      el('div', { class: 'ag-status' }, el('span', { class: 'ag-spinner' }), el('span', { class: 'ag-status-text' }, r.status)));
+  }
+  function setupCard(st) {
+    return el('div', { class: 'ag-setup' },
+      el('h3', {}, 'Connect a model'),
+      el('p', {}, st.setup || 'The agent needs a model API.'),
+      el('p', { class: 'note' }, 'Any OpenAI-compatible API works: OpenAI, DeepSeek, Kimi, or a server on this machine. The key stays in VS Code\'s secret storage and goes only to that API, with your question and what the tools find in your code.'),
+      btn('Set up…', () => post({ type: 'agentSetup' }), 'primary', 'Base URL, model and API key'));
+  }
+  function introCard(st) {
+    const fn = st.scope && st.scope.fn;
+    const ex = fn
+      ? [`Why does ${fn} get no warning?`, `Which calls in ${fn} are not inlined, and why?`, `Would CTU change what the analyzer finds in ${fn}?`]
+      : ['Which calls of this file go into other files?', 'Where is this function defined?', 'Why is there no warning here?'];
+    return el('div', { class: 'ag-intro' },
+      el('p', {}, 'Ask about ', fn ? el('span', { class: 'mono' }, fn) : 'your code', '. The agent looks at the project call graph, runs the analyzer and reads CFGs, and each thing it looks at is a step you can open. The answer cites the steps.'),
+      el('div', { class: 'ag-examples' }, ex.map((q) => el('span', { class: 'ag-example', onclick: () => { S.agent.draft = q; const ta = app.querySelector('.ag-input'); if (ta) { ta.value = q; ta.focus(); } } }, q))));
+  }
+
+  /** The scopes the composer offers: the function and file the user is in, or the whole project. */
+  function scopeChoices(st) {
+    const sc = (st && st.scope) || {};
+    const out = [];
+    if (sc.fn) out.push(['function', `Function: ${sc.fn}`, { file: sc.file, fn: sc.fn }]);
+    if (sc.file) out.push(['file', `File: ${sc.fileName || sc.file}`, { file: sc.file }]);
+    out.push(['project', 'Project', {}]);
+    return out;
+  }
+  function scopeSelect(st) {
+    const choices = scopeChoices(st);
+    // The narrowest scope, unless the user picked another that is still there.
+    if (!S.agent.scope || !choices.some((c) => c[0] === S.agent.scope)) S.agent.scope = null;
+    const pick = S.agent.scope || choices[0][0];
+    return el('select', { class: 'ag-scope', title: 'What the question is about: the agent starts there', onchange: (e) => { S.agent.scope = e.target.value; } },
+      choices.map(([v, label]) => el('option', { value: v, selected: v === pick || undefined }, label)));
+  }
+  function composer(st) {
+    const running = !!(st && st.running);
+    const ready = !!(st && st.configured);
+    const ta = el('textarea', { class: 'ag-input', rows: 3, placeholder: 'Ask about this function, file or project', disabled: !ready || undefined });
+    ta.value = S.agent.draft;
+    ta.addEventListener('input', () => { S.agent.draft = ta.value; });
+    const send = () => {
+      const q = ta.value.trim();
+      if (!q || running || !ready) return;
+      S.agent.draft = '';
+      S.agent.sel = null;
+      const now = scopeChoices(S.agent.state);
+      const c = now.find((x) => x[0] === S.agent.scope) || now[0];
+      post({ type: 'agentAsk', question: q, scope: c[2] });
+    };
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); }
+    });
+    return el('div', { class: 'ag-composer' }, st && st.session && !st.session.continues && st.configured && !running ? el('p', { class: 'note ag-switch' }, `This session was asked of ${st.session.model}: a question now starts a new session with ${st.model}.`) : null,
+      ta,
+      el('div', { class: 'ag-controls' },
+        el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Model'),
+          btn(st && st.model ? st.model : 'Set up…', () => post({ type: 'agentSetup' }), 'ag-model', st && st.origin ? `${st.model} at ${st.origin}: change the model, the API or its key` : 'Set up the model API')),
+        el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Scope'), scopeSelect(st)),
+        el('span', { class: 'ag-grow' }),
+        el('span', { class: 'ag-ctl' }, el('span', { class: 'note ag-keys' }, '⌘/Ctrl+Enter'),
+          running
+            ? btn('Stop', () => post({ type: 'agentStop' }), 'ag-send', 'Stop the model and the clang run in progress')
+            : el('button', { class: 'primary ag-send', onclick: send, disabled: !ready || undefined, title: ready ? 'Ask' : 'Set up a model first' }, 'Send'))));
+  }
+
+  function sessionsList(st) {
+    const q = S.agent.search.trim().toLowerCase();
+    const all = st ? st.sessions : [];
+    const list = all.filter((x) => !q || x.title.toLowerCase().includes(q) || (x.file || '').toLowerCase().includes(q) || (x.fn || '').toLowerCase().includes(q));
+    const today = new Date().toDateString();
+    const busy = !!(st && st.running);
+    const item = (x) => el('div', { class: 'ag-session' + (x.current ? ' current' : '') + (busy ? ' busy' : ''), title: busy ? 'The agent is answering: stop it to open another session' : x.title, onclick: () => { if (busy || x.current) return; S.agent.sel = null; post({ type: 'agentOpen', id: x.id }); } },
+      el('div', { class: 'ag-session-title' }, x.title),
+      el('div', { class: 'note' }, [x.file || x.fn || 'project', `${x.steps} step${x.steps === 1 ? '' : 's'}`].join(' · ')));
+    const todays = list.filter((x) => new Date(x.updated).toDateString() === today);
+    const older = list.filter((x) => new Date(x.updated).toDateString() !== today);
+    return el('div', { class: 'ag-session-list' },
+      todays.length ? [el('h4', {}, 'Today'), todays.map(item)] : null,
+      older.length ? [el('h4', {}, 'Earlier'), older.map(item)] : null,
+      !list.length ? el('p', { class: 'note' }, q ? 'No session matches.' : 'No sessions yet. Each question you ask is kept here.') : null);
+  }
+  function sessionsColumn(st) {
+    const col = el('div', { class: 'ag-sessions' },
+      el('button', { class: 'ag-new', disabled: (st && st.running) || undefined, title: 'The next question starts a new session', onclick: () => { S.agent.sel = null; post({ type: 'agentNew' }); } }, '+ New session'),
+      el('input', { type: 'text', class: 'ag-search', placeholder: 'Search sessions', value: S.agent.search,
+        oninput: (e) => { S.agent.search = e.target.value; const l = col.querySelector('.ag-session-list'); if (l) l.replaceWith(sessionsList(S.agent.state)); } }),
+      sessionsList(st));
+    return col;
+  }
+
+  // ----- the step on the right -----
+  function graphPane(s, opts) {
+    const box = el('div', { class: 'ag-ev-graph' });
+    const view = graphView(s.dot, opts || {});
+    box.append(view.wrap);
+    return box;
+  }
+  function callGraphEvidence(s) {
+    const d = s.data;
+    const open = (id) => {
+      const m = /^ag-cg-(in|out)-(\d+)$/.exec(id);
+      if (id === 'ag-cg-fn') inspectFn(d.fn.file, d.fn.name);
+      else if (m) {
+        const c = (m[1] === 'in' ? d.callers : d.callees)[Number(m[2])];
+        if (c && c.how !== 'no body' && c.how !== 'ambiguous') inspectFn(c.file || d.fn.file, c.name);
+      }
+    };
+    const where = (c) => c.how === 'other-file' ? ['in ', fileLink(c.file)] : c.how === 'same-file' ? 'in this file' : c.how === 'ambiguous' ? `${(c.candidates || []).length} candidates: ${(c.candidates || []).join(', ')}` : 'no body in the project';
+    return [
+      graphPane(s, { onClick: (id, g, v) => highlight(v, id), onDblClick: open }),
+      el('div', { class: 'ag-ev-body' },
+        el('p', { class: 'note' }, 'Double-click a function with a body to open it in the Inspector.'),
+        el('h4', {}, `Callees (${d.callees.length})`),
+        d.callees.length ? el('table', {}, d.callees.map((c) => el('tr', {}, el('td', { class: 'mono' }, c.name), el('td', {}, where(c))))) : el('p', { class: 'note' }, 'None.'),
+        el('h4', {}, `Callers (${d.callers.length})`),
+        d.callers.length ? el('ul', { class: 'plain' }, d.callers.map((c) => el('li', {}, el('span', { class: 'mono' }, c.name), ' in ', fileLink(c.file)))) : el('p', { class: 'note' }, 'None in the project.'),
+        legend([[lgBox('ag-lg-fn', 'Yellow'), 'the function'], [lgBox('ag-lg-other', 'Blue'), 'a body in another file'], [lgLine('dashed', 'Dashed'), 'no body in the project (a library)'], [lgBox('ag-lg-amb', 'Orange'), 'several candidates']])),
+    ];
+  }
+  function crossCfgEvidence(s) {
+    const d = s.data;
+    return [
+      graphPane(s, { onClick: (id, g, v) => highlight(v, id) }),
+      el('div', { class: 'ag-ev-body' },
+        el('p', {}, el('span', { class: 'mono' }, d.caller.name), ' in ', fileLink(d.caller.file), ' calls ', el('span', { class: 'mono' }, d.callee.name), ' in ', fileLink(d.callee.file),
+          d.callBlocks.length ? ` from ${d.callBlocks.map((b) => 'B' + b).join(', ')}.` : '.'),
+        el('div', { class: 'actions' }, btn('Open ' + d.caller.name.replace(/\(.*$/, ''), () => inspectFn(d.caller.file, d.caller.name), '', 'In the Inspector'), btn('Open ' + d.callee.name.replace(/\(.*$/, ''), () => inspectFn(d.callee.file, d.callee.name), '', 'In the Inspector')),
+        legend([[lgLine('ag-blue', 'Blue'), 'the block with the call'], [lgLine('dashed ag-blue', 'Dashed'), 'call and return'], [lgBox('ag-lg-fn-box', 'Box'), 'one function']])),
+    ];
+  }
+  function runEvidence(s) {
+    const d = s.data;
+    const notes = (w) => w.path.length ? el('details', {}, el('summary', {}, `Path, ${w.path.length} notes`), el('ol', { class: 'ag-path' }, w.path.map((p) => el('li', {}, locLink(p.loc, d.file), ' ', p.message)))) : null;
+    return el('div', { class: 'ag-ev-body scroll' },
+      el('p', {}, el('span', { class: 'mono' }, d.fn), ' in ', fileLink(d.file), ` · CTU ${d.ctu ? 'on' : 'off'}`),
+      el('p', { class: 'note' }, 'Checkers: ', d.checkers.join(', ')),
+      el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The exploded graph, reports and every view of this function, with the file\'s own options')),
+      el('h4', {}, `Warnings (${d.warnings.length})`),
+      d.warnings.length ? d.warnings.map((w) => el('div', { class: 'ag-warning' }, el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)), w.checker ? el('div', { class: 'note' }, w.checker) : null, notes(w))) : el('p', { class: 'note' }, 'None.'),
+      el('h4', {}, 'How far it got'),
+      el('p', {}, d.nodes !== undefined ? `${d.nodes} exploded graph nodes` : 'No exploded graph', d.blocks ? ` · ${d.blocks.total - d.blocks.unreachable} of ${d.blocks.total} CFG blocks reached` : '', d.budgetHit ? ' · a budget ran out: some paths were not explored' : ' · every path within budget'),
+      d.notInlined.length ? [el('h4', {}, `Calls not inlined (${d.notInlined.length})`),
+        el('table', {}, d.notInlined.map((c) => el('tr', { class: c.info || c.library ? 'ag-quiet' : '' },
+          el('td', { class: 'mono' }, c.call, c.loc ? el('div', {}, locLink(c.loc, d.file)) : null),
+          el('td', {}, c.library && !c.bodyIn ? el('span', { class: 'note' }, 'No body in the project: a library function.') : [c.why || '', c.bodyIn ? el('div', {}, 'Its body is in ', fileLink(c.bodyIn), d.ctu ? '' : ': CTU would bring it in.') : null]))))] : null,
+      d.inlinedFrom.length ? [el('h4', {}, 'Inlined from other files (CTU)'), el('ul', { class: 'plain' }, d.inlinedFrom.map((f) => el('li', {}, el('span', { class: 'mono' }, f.callee), ' from ', fileLink(f.file), el('span', { class: 'note' }, ` · ${f.nodes} nodes`))))] : null,
+      d.taint.length ? [el('h4', {}, 'Taint, step by step'), el('ol', { class: 'ag-taint' }, d.taint.map((t) => el('li', {}, el('span', { class: 'ag-tk ' + t.kind }, t.kind), ' ', el('span', { class: 'mono' }, t.stmt), t.loc ? [' ', locLink(t.loc, d.file)] : null, t.values.length ? el('span', { class: 'note' }, ' → ' + t.values.join(', ')) : null)))] : null);
+  }
+  function definitionEvidence(s) {
+    const d = s.data;
+    const t = d.target;
+    return el('div', { class: 'ag-ev-body scroll' },
+      el('p', {}, el('span', { class: 'mono' }, d.name), d.from ? [' called from ', fileLink(d.from)] : null),
+      t.how === 'other-file' || t.how === 'same-file'
+        ? [el('p', {}, 'Defined in ', fileLink(t.file), t.linkage ? `, with ${t.linkage} linkage` : '', t.how === 'same-file' ? ' (the caller\'s own file or a header it includes).' : '.'),
+          el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(t.file, t.name || d.name)))]
+        : t.how === 'ambiguous'
+          ? [el('p', {}, t.why || 'More than one candidate.'), el('ul', { class: 'plain' }, (t.candidates || []).map((c) => el('li', {}, link(c.name, () => inspectFn(c.file, c.name)), ' in ', fileLink(c.file))))]
+          : el('p', {}, t.why || 'No body in the project.'));
+  }
+  function projectEvidence(s) {
+    const d = s.data;
+    const sm = d.summary;
+    return el('div', { class: 'ag-ev-body scroll' },
+      el('p', {}, `${sm.units} files · ${sm.functions} functions · ${sm.calls} calls`, sm.failed ? el('span', { class: 'warn' }, ` · clang could not index ${sm.failed}`) : null),
+      el('h4', {}, `Calls into another file (${d.crossFile.length})`),
+      d.crossFile.length ? el('table', {}, d.crossFile.map((c) => el('tr', {}, el('td', {}, fileLink(c.from)), el('td', { class: 'mono' }, `${c.caller} → ${c.callee}`), el('td', {}, fileLink(c.to))))) : el('p', { class: 'note' }, 'None.'),
+      el('h4', {}, `Calls with several candidates (${d.ambiguous.length})`),
+      d.ambiguous.length ? el('table', {}, d.ambiguous.map((c) => el('tr', {}, el('td', {}, fileLink(c.from)), el('td', { class: 'mono' }, `${c.caller} → ${c.callee}`), el('td', { class: 'note' }, c.why)))) : el('p', { class: 'note' }, 'None.'));
+  }
+  function fillEvidence(pane, st) {
+    pane.innerHTML = '';
+    const s = S.agent.sel !== null ? findStep(st, S.agent.sel) : defaultStep(st);
+    if (!s) {
+      pane.append(el('div', { class: 'ag-ev-empty note' }, 'Each step the agent takes shows here: the call graph it read, the analyzer run, the CFGs. Click a step to see it.'));
+      return;
+    }
+    const d = s.data;
+    pane.append(el('div', { class: 'ag-ev-head' }, el('span', { class: 'ag-chip' }, 'Step ' + s.n), el('b', {}, s.title), el('span', { class: 'mono ag-sub' }, s.subtitle)));
+    if (!s.ok || !d) {
+      pane.append(el('div', { class: 'ag-ev-body' }, el('div', { class: 'alert warning' }, s.summary || 'The step gave nothing to show.'), el('p', { class: 'note' }, 'The model was told why, and could try again.')));
+      return;
+    }
+    const body = { call_graph: callGraphEvidence, cross_cfg: crossCfgEvidence, run: runEvidence, definition: definitionEvidence, project: projectEvidence }[d.kind];
+    if (body) add(pane, body(s));
+  }
+
+  /** The sessions column: as the user last set it, else shown when the panel is wide enough for three columns. */
+  const showSessions = () => (typeof S.layout['agent:sessions'] === 'boolean' ? S.layout['agent:sessions'] : window.innerWidth >= 1000);
+  function agentTitle(st) {
+    const sc = st && st.scope;
+    return el('div', { class: 'title', title: 'What a question is about: the function at the cursor, or the one the Inspector opened last' },
+      sc && sc.fileName ? [sc.fileName, sc.fn ? [' :: ', el('span', { class: 'fn', title: 'Open in the Inspector', onclick: () => inspectFn(sc.file, sc.fn) }, sc.fn)] : null] : 'CSA Inspector');
+  }
+  /** The cursor moved to another function: the title and the Scope menu follow, and nothing else is redrawn. */
+  function refreshScope() {
+    const st = S.agent.state;
+    const t = app.querySelector('header .title');
+    if (t) t.replaceWith(agentTitle(st));
+    const sel = app.querySelector('.ag-scope');
+    if (sel) sel.replaceWith(scopeSelect(st));
+    const intro = app.querySelector('.ag-intro');
+    if (intro) intro.replaceWith(introCard(st));
+  }
+
+  function renderAgent() {
+    const st = S.agent.state;
+    // Keep the conversation where it was, or at its end when it was there.
+    const old = app.querySelector('.ag-thread');
+    const atEnd = !old || old.scrollTop + old.clientHeight >= old.scrollHeight - 30;
+    const top = old ? old.scrollTop : 0;
+    app.innerHTML = '';
+    const header = el('header', { class: 'with-mode' },
+      agentTitle(st),
+      modeToggle(),
+      btn(showSessions() ? 'Hide sessions' : 'Show sessions', () => { S.layout['agent:sessions'] = !showSessions(); saveLayout(); render(); }, '', 'The list of sessions on the left'));
+    const thread = el('div', { class: 'ag-thread' });
+    if (!st) thread.append(el('p', { class: 'note' }, 'Loading…'));
+    else {
+      if (!st.configured) thread.append(setupCard(st));
+      if (st.session) st.session.turns.forEach((t) => thread.append(turnView(t)));
+      if (st.running) thread.append(runningView(st.running));
+      if (st.configured && !st.running && !(st.session && st.session.turns.length)) thread.append(introCard(st));
+      if (st.error) thread.append(el('div', { class: 'alert warning' }, el('span', {}, st.error), st.configured ? null : [' ', link('Set up…', () => post({ type: 'agentSetup' }))]));
+    }
+    const chat = el('div', { class: 'ag-chat' }, thread, composer(st));
+    const evidence = el('div', { class: 'side ag-evidence' });
+    fillEvidence(evidence, st);
+    const body = el('main', { class: 'agent' + (showSessions() ? '' : ' no-sessions') },
+      sessionsColumn(st), chat, splitter('x', 'agent:side', evidence, 520), evidence);
+    const stale = STALE_HOST ? el('div', { class: 'alert warning' },
+      el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
+      link('Reload window', () => post({ type: 'reloadWindow' }))) : null;
+    add(app, stale, header, body);
+    thread.scrollTop = atEnd ? thread.scrollHeight : top;
+  }
+  // The panel got narrower or wider: the sessions column follows, unless the user showed or hid it.
+  let agentResize = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(agentResize);
+    agentResize = setTimeout(() => {
+      const main = S.mode === 'agent' && app.querySelector('main.agent');
+      if (!main || main.classList.contains('no-sessions') === !showSessions()) return;
+      main.classList.toggle('no-sessions', !showSessions());
+      const b = [...app.querySelectorAll('header button')].find((x) => /sessions$/.test(x.textContent));
+      if (b) b.textContent = showSessions() ? 'Hide sessions' : 'Show sessions';
+    }, 100);
+  });
+
+  /** A step came in while the agent works: its card, and the right side follows it unless a step was clicked. */
+  function agentStepArrived(step) {
+    const st = S.agent.state;
+    if (!st || !st.running) return;
+    st.running.steps.push(step);
+    if (S.mode !== 'agent') return;
+    const live = app.querySelector('.ag-turn.running .ag-live');
+    const thread = app.querySelector('.ag-thread');
+    if (!live || !thread) { render(); return; }
+    const atEnd = thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 30;
+    live.append(stepCard(step));
+    if (atEnd) thread.scrollTop = thread.scrollHeight;
+    if (S.agent.sel === null) {
+      markShown();
+      const pane = app.querySelector('.ag-evidence');
+      if (pane) fillEvidence(pane, st);
+    }
+  }
+
   // ---------- messages ----------
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
+    if (msg.type === 'mode') {
+      S.mode = msg.mode === 'agent' ? 'agent' : 'inspector';
+      render();
+      return;
+    } else if (msg.type === 'agent') {
+      const was = S.agent.state;
+      S.agent.state = msg.state;
+      if (!S.layoutLoaded) {
+        S.layout = Object.assign({}, msg.state.layout || {}, S.layout);
+        S.layoutLoaded = true;
+      }
+      // A question was answered: show what its answer cites, unless the user picked a step meanwhile.
+      if (was && was.running && !msg.state.running && S.agent.sel !== null && !findStep(msg.state, S.agent.sel)) S.agent.sel = null;
+      if (S.mode === 'agent') render();
+      return;
+    } else if (msg.type === 'agentScope') {
+      if (!S.agent.state) return;
+      S.agent.state.scope = msg.scope;
+      if (S.mode === 'agent') refreshScope();
+      return;
+    } else if (msg.type === 'agentStep') {
+      agentStepArrived(msg.step);
+      return;
+    } else if (msg.type === 'agentProgress') {
+      if (S.agent.state && S.agent.state.running) S.agent.state.running.status = msg.text;
+      const t = app.querySelector('.ag-status-text');
+      if (t) t.textContent = msg.text;
+      return;
+    }
     if (msg.type === 'loading') {
       S.busy = { text: msg.text, step: msg.step || '', since: msg.since || Date.now(), percent: msg.percent };
       paintBusy();
@@ -3079,6 +3548,8 @@
       S.solver = { open: S.solver.open && !!sameFn, running: null, result: null, error: null, sel: -1, toFocus: false };
       S.checkerDraft = null;
       S.model = msg.model;
+      // An inspection was asked for (a command, Open in the Inspector): show it. Its second half leaves the mode alone.
+      if (!completes) S.mode = 'inspector';
       // A completing model leaves the tab alone: the user may have moved on to another one.
       // A function opened from the call graph shows on the tab the user is on by now (a double-click: its CFG).
       const opened = !completes && S.opening && S.opening.name === msg.model.functionName ? S.opening : null;

@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
+import { callGraphDot, compactCfg, crossCfgDot, stepView } from '../src/agent/evidence';
 import { citedSteps, runAgent, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
 import { chat, chatUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
 import { addTurn, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
@@ -25,6 +26,16 @@ import { checkToolchain } from '../src/toolchain';
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
 const root = path.resolve(__dirname, '..', '..');
+
+/** Graphviz as the page has it (media/graphviz.js is a copy): dot to SVG. */
+let graphviz: Promise<{ dot(dot: string): string }> | undefined;
+function layout(dot: string): Promise<string> {
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const dynImport = new Function('s', 'return import(s)') as (s: string) => Promise<{ Graphviz: { load(): Promise<{ dot(dot: string): string }> } }>;
+  graphviz ??= dynImport(path.join(root, 'node_modules/@hpcc-js/wasm-graphviz/dist/index.js')).then((m) => m.Graphviz.load());
+  return graphviz.then((gv) => gv.dot(dot));
+}
+const svgIds = (svg: string) => [...svg.matchAll(/<g id="([^"]+)" class="(?:node|edge|cluster)"/g)].map((m) => m[1].replace(/&#45;/g, '-'));
 
 // ---------------------------------------------------------------------------
 // A stand-in for the model API
@@ -357,6 +368,19 @@ describe('agent sessions', () => {
       const older = newSession('older', 'm', 'u', new Date('2026-12-01T00:00:00Z'));
       saveSession(dir, older);
       assert.deepEqual(listSessions(dir).map((x) => x.id), [s.id, older.id]);
+      // What the sessions list shows: the steps so far, and what the first question was about.
+      assert.deepEqual(listSessions(dir)[0], { id: s.id, title: 'Why is there no warning in lookup_row?', updated: '2026-12-10T09:31:00.000Z', turns: 1, steps: 1, file: undefined, fn: 'lookup_row' });
+      s = addTurn(s, 'And row_of?', { file: path.join(dir, 'src', 'table.c'), fn: 'row_of' }, run, new Date('2026-12-10T09:40:00Z'));
+      saveSession(dir, s);
+      // A question about the project (no scope) names nothing: the first one that has a scope does.
+      let p = newSession('Which calls go into another file?', 'm', 'u', new Date('2026-12-09T00:00:00Z'));
+      p = addTurn(p, 'Which calls go into another file?', undefined, { ...run, steps: [] }, new Date('2026-12-09T00:00:00Z'));
+      p = addTurn(p, 'And from table.c?', { file: path.join(dir, 'src', 'table.c') }, run, new Date('2026-12-09T00:01:00Z'));
+      saveSession(dir, p);
+      assert.deepEqual(
+        listSessions(dir).map((x) => [x.steps, x.file, x.fn]),
+        [[2, undefined, 'lookup_row'], [1, 'table.c', undefined], [0, undefined, undefined]],
+      );
       assert.equal(readSession(dir, '../../etc/passwd'), undefined);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -395,6 +419,27 @@ describe('agent tools without clang', () => {
     );
     assert.deepEqual(callBlocks(cfg, 'row_of'), [1]);
     assert.deepEqual(callBlocks(cfg, 'row'), []);
+  });
+
+  it('draws a call graph step: callers on the left, callees on the right, styled by where their body is', async () => {
+    const callees = [
+      { name: 'getenv', how: 'no body' as const, why: 'no body in the project' },
+      { name: 'row_of', file: 'src/table.c', how: 'other-file' as const, linkage: 'external' },
+      { name: 'pick', how: 'ambiguous' as const, candidates: ['src/a.c', 'src/b.c'] },
+      ...Array.from({ length: 31 }, (_, i) => ({ name: `f${i}`, file: 'src/x.c', how: 'same-file' as const })),
+    ];
+    const d = { kind: 'call_graph' as const, fn: { name: 'lookup_row', file: 'src/taint_flow.c' }, callees, callers: [{ name: 'main', file: 'src/main.c', how: 'other-file' as const }] };
+    const dot = callGraphDot(d);
+    assert.match(dot, /ag-cg-out-0".*style="rounded,dashed"/);
+    assert.match(dot, /ag-cg-out-1".*fillcolor="#e3eefc"/);
+    assert.match(dot, /ag-cg-out-2".*fillcolor="#fff1d6"/);
+    assert.match(dot, /\+4 more callees/);
+    const ids = svgIds(await layout(dot));
+    assert.ok(['ag-cg-fn', 'ag-cg-in-0', 'ag-cg-out-0', 'ag-cg-out-29'].every((id) => ids.includes(id)), ids.join(' '));
+    assert.equal(ids.includes('ag-cg-out-30'), false);
+    // The page gets the dot with the step; steps it draws as tables get none.
+    assert.equal(stepView({ n: 1, tool: 'call_graph', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1, data: d }).dot, dot);
+    assert.equal(stepView({ n: 2, tool: 'project_index', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1 }).dot, undefined);
   });
 
   it('offers the five tools, each with a JSON schema', () => {
@@ -576,6 +621,33 @@ describe('agent tools on the demo', () => {
     assert.match(out.text, /Callee row_of in src\/table\.c \(another file\):\nint row_of\(int key\)/);
     // Every element, so that [B1.6] names one that is there.
     assert.match(out.text, /\n {2}6: \[B1\.5\] \(ImplicitCastExpr, FunctionToPointerDecay/);
+  });
+
+  it('the Agent tab draws lookup_row and row_of as source, joined at the call', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    const out = await use('cross_procedure_cfg', { caller: 'lookup_row', callee: 'row_of' });
+    const d = data(out.data, 'cross_cfg');
+    const rows = (cfg: typeof d.caller.cfg) => Object.fromEntries(compactCfg(cfg).filter((b) => b.rows.length).map((b) => [`B${b.id}`, b.rows]));
+    // The statements as they read in the source; the arms of the ?: in blocks of their own.
+    assert.deepEqual(rows(d.caller.cfg), {
+      B1: ['int i = s ? atoi(s) : 0;', 'return table[row_of(i)];'],
+      B2: ['atoi(s)'],
+      B3: ['0'],
+      B4: ['const char *s = getenv("DEMO_ROW");', 'T: s ? ... : ...'],
+    });
+    assert.deepEqual(rows(d.callee.cfg), { B1: ['return key * 2;'] });
+    const dot = crossCfgDot(d);
+    const call = d.callBlocks[0];
+    assert.match(dot, new RegExp(`aB${call} \\[id="ag-a-B${call}",label=<<TABLE BORDER="2" COLOR="#1e6fd9"`));
+    const svg = await layout(dot);
+    const ids = svgIds(svg);
+    for (const id of [`ag-a-B${call}`, 'ag-b-B1', `ag-call-${call}`, `ag-return-${call}`]) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
+    // One box per function.
+    assert.equal(svg.match(/class="cluster"/g)?.length, 2);
   });
 
   it('project_index: the calls that go into another file', async (t: TestContext) => {

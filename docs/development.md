@@ -41,7 +41,8 @@ drifts from what clang prints fails here, not in the panel.
 graph of `test/fixtures/index` and of the demo (`examples/demo/setup.sh` into a
 temporary folder). `test/agent.test.ts` runs the agent's loop against a stand-in
 server that plays the model (scripted tool calls, errors, timeouts), and its
-tools with the real clang on the demo; one test asks a real model when the
+tools with the real clang on the demo, including the graphs Agent mode draws
+for a step (laid out with Graphviz); one test asks a real model when the
 `CSA_AGENT_*` variables are set.
 
 | Variable | Default | |

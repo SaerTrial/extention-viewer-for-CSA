@@ -57,8 +57,8 @@ export function sessionTitle(question: string): string {
   return one.length > 80 ? one.slice(0, 77).replace(/\s+\S*$/, '') + '…' : one;
 }
 
-/** A base URL without a user name or password in it. */
-function plainUrl(baseUrl: string): string {
+/** A base URL without a user name or password in it, and without a trailing slash. */
+export function plainUrl(baseUrl: string): string {
   try {
     const u = new URL(baseUrl);
     u.username = '';
@@ -127,19 +127,59 @@ export function readSession(root: string, id: string): AgentSession | undefined 
   }
 }
 
+export interface SessionSummary {
+  id: string;
+  title: string;
+  updated: string;
+  turns: number;
+  steps: number;
+  /** The file the first question was about. */
+  file?: string;
+  fn?: string;
+}
+
+/** Summaries of session files by path, while the file is unchanged: the list is made again at each question. */
+const summaries = new Map<string, { mtimeMs: number; size: number; summary: SessionSummary | undefined }>();
+
+function summarize(s: AgentSession): SessionSummary {
+  const scope = s.turns.find((t) => t.scope?.file || t.scope?.fn)?.scope;
+  return {
+    id: s.id,
+    title: s.title,
+    updated: s.updated,
+    turns: s.turns.length,
+    steps: s.turns.reduce((k, t) => k + t.steps.length, 0),
+    file: scope?.file ? path.basename(scope.file) : undefined,
+    fn: scope?.fn,
+  };
+}
+
 /** The sessions of a workspace, newest first. */
-export function listSessions(root: string): { id: string; title: string; updated: string; turns: number }[] {
+export function listSessions(root: string): SessionSummary[] {
+  const dir = sessionsDir(root);
   let names: string[];
   try {
-    names = fs.readdirSync(sessionsDir(root)).filter((n) => n.endsWith('.json'));
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json'));
   } catch {
     return [];
   }
-  const out: { id: string; title: string; updated: string; turns: number }[] = [];
+  const out: SessionSummary[] = [];
   for (const n of names) {
-    const s = readSession(root, n.slice(0, -5));
-    if (s) {
-      out.push({ id: s.id, title: s.title, updated: s.updated, turns: s.turns.length });
+    const file = path.join(dir, n);
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    let known = summaries.get(file);
+    if (!known || known.mtimeMs !== st.mtimeMs || known.size !== st.size) {
+      const s = readSession(root, n.slice(0, -5));
+      known = { mtimeMs: st.mtimeMs, size: st.size, summary: s && summarize(s) };
+      summaries.set(file, known);
+    }
+    if (known.summary) {
+      out.push(known.summary);
     }
   }
   return out.sort((a, b) => b.updated.localeCompare(a.updated));

@@ -49,7 +49,8 @@ binary.
 | `src/agent/loop.ts` | `runAgent()`: the model asks for tools, they run, the model answers; steps numbered and cited, a step limit, stopping, follow-ups |
 | `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index) |
 | `src/agent/sessions.ts`, `src/agent/transcript.ts` | Sessions in `.vscode/csa-agent/sessions/`, without the key; a run as text |
-| `src/agentCommands.ts` | The agent's commands in VS Code: the key in `SecretStorage` per origin, *Ask the Agent…* with the steps in an output channel |
+| `src/agent/evidence.ts` | What Agent mode draws for a step: a CFG's blocks as source (`compactCfg`), the cross-procedure CFG and the call graph as dot |
+| `src/agentCommands.ts` | The agent in VS Code: the key in `SecretStorage` per origin, the state of Agent mode (`agentViewState`), a question with its steps sent to the page as they end (and to an output channel), the default scope (the function at the cursor or the one the Inspector opened, whichever was last) |
 | `src/cli/agent.ts` | The agent's command line, run by `tools/agent/csa-agent.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import; `FLAG_OPTIONS`, the `-cc1` flags listed as options (`-analyzer-max-loop`, `-analyzer-inline-max-stack-depth`): under the flag's name in `analyzerConfig` while in memory (`liftFlagOptions()` on load), in `cc1Args` on disk and in a setup file (`lowerFlagOptions()` on save), passed as the flag and its value (`analyzerConfigFlags()`) |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
@@ -660,7 +661,7 @@ opens the definition's file. With no index yet, it offers to build one.
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
-| `.vscode/csa-agent/sessions/*.json` | *Ask the Agent…*, `csa-agent.sh` | agent sessions: questions, steps, answers, and the conversation to continue it; never the key, see [agent.md](agent.md#sessions) |
+| `.vscode/csa-agent/sessions/*.json` | Agent mode, `csa-agent.sh` | agent sessions: questions, steps, answers, and the conversation to continue it; never the key, see [agent.md](agent.md#sessions) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
 | workspace storage `project-index/<hash of the compile_commands.json path>/units/*.json`, `db/compile_commands.json` | *Build Project Call Graph Index*, a double-click on a dashed call graph node | the [project call graph](#the-project-call-graph): a part per TU, and the adapted commands `clang-extdef-mapping` read |
@@ -689,6 +690,11 @@ Host → webview:
 | `solverRunning`, `solverResult` | *Compare* in the *Constraint solver* panel: clang is running with the other solver, then the `SolverComparison`, or `error`, or `cancelled` |
 | `notes` | every note, placed on the views on screen, after a change |
 | `focus` | select a node on a tab (opening a note) |
+| `mode` | `inspector` or `agent`: the mode to show (*Ask the Agent* opens Agent mode; a model shows the Inspector) |
+| `agent` | the whole `AgentViewState`: whether a model API is set, the scope, the sessions, the current session with its steps (each with its `dot`), the question being answered |
+| `agentStep` | a step of the question being answered, as it ends |
+| `agentProgress` | what the agent is doing now (*Step 3: run_checkers lookup_row…*) |
+| `agentScope` | the default scope moved (the cursor went to another function) |
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
@@ -703,6 +709,10 @@ for this file and re-run), `setFileOptions` (several values at once), `addNote` 
 text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes and the open sections of the Options tab, kept in the
 extension's global state and sent back in every model as `layout`).
+Agent mode: `agentState` (send the state), `agentAsk` (question and scope),
+`agentStop`, `agentNew`, `agentOpen` (a session id), `agentSetup` (the Model
+button), `agentReveal` (a file relative to the workspace, line, column),
+`agentInspect` (open a function in the Inspector).
 
 The page's HTML also carries `window.__csaHost`: the stamp (size and time of
 `out/src/extension.js` and `media/main.js`) from when this window loaded the

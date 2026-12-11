@@ -121,12 +121,15 @@ More in [Compare values](docs/features.md#compare-values).
 
 ## Ask the agent
 
-**CSA Inspector: Ask the Agent…** answers a question about the function at the
-cursor (*why is there no warning here?*, *where does this call go?*) with a model
-of your choice: any OpenAI-compatible API (OpenAI, DeepSeek, Kimi, a local
-server). It answers from the project call graph and the analyzer's own runs, one
-numbered step at a time, and cites the steps. Set it up with **Set Agent API
-Key…**: [docs/agent.md](docs/agent.md).
+The panel's **Agent** mode (or **CSA Inspector: Ask the Agent**) answers a
+question about the function at the cursor (*why is there no warning here?*,
+*where does this call go?*) with a model of your choice: any OpenAI-compatible
+API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
+graph and the analyzer's own runs, one numbered step at a time, draws each step
+(the call graph, the caller's and callee's CFGs joined at the call, the run's
+warnings) and cites the steps: [docs/agent.md](docs/agent.md).
+
+![Agent mode: a question, its steps and the answer, with the cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
 
 ## Documentation
 

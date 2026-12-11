@@ -13,12 +13,14 @@ do. The extension sends the model your question and what the tools return,
 which includes function names, file paths and CFGs of your code. Nothing else
 leaves the machine.
 
-This is the first part: the commands below, with the steps and the answer in an
-output channel. An *Agent* tab in the panel, which draws each step's call graph,
-run and CFGs, comes next.
+![Agent mode: the sessions on the left, a question with its four steps and the answer in the middle, step 2's cross-procedure CFG of lookup_row and row_of on the right](images/agent-mode.png)
+
+*Agent mode on the demo. The steps are what the tools found; the answer is an
+illustration from a scripted stand-in for the model, as each model words its own.*
 
 * [Setting it up](#setting-it-up)
 * [Asking](#asking)
+* [What each step shows](#what-each-step-shows)
 * [The tools](#the-tools)
 * [Sessions](#sessions)
 * [From the command line](#from-the-command-line)
@@ -27,25 +29,46 @@ run and CFGs, comes next.
 
 ## Setting it up
 
-1. **CSA Inspector: Set Agent API Key…** asks for the API's base URL and the
-   model when they are not set yet (`csaInspector.agent.baseUrl` and
-   `csaInspector.agent.model`), then for the key.
-2. The key goes to VS Code's secret storage (the system keychain), never to a
+1. Open Agent mode: **CSA Inspector: Ask the Agent** (also in the editor's
+   context menu), or the **Agent** switch next to the panel's title.
+2. **Set up…** asks for the API's base URL and the model
+   (`csaInspector.agent.baseUrl` and `csaInspector.agent.model`), then for the
+   key. Once they are set, the **Model** button under the question box changes
+   the model, the API or the key. **CSA Inspector: Set Agent API Key…** does the
+   same from the command palette.
+3. The key goes to VS Code's secret storage (the system keychain), never to a
    settings file. It is kept for the base URL's origin (`https://api.deepseek.com`)
    and sent only there: point the base URL at another provider and the agent
    asks for that provider's key. **Clear Agent API Key** removes it.
-3. A server on this machine (`localhost`, `127.0.0.1`) needs no key.
+4. A server on this machine (`localhost`, `127.0.0.1`) needs no key.
 
 Under Remote-SSH the agent runs on the SSH host, next to clang, and the requests
 to the model go out from there.
 
 ## Asking
 
-**CSA Inspector: Ask the Agent…** asks about the function at the cursor (with a
-C/C++ language server that names it) or the one the panel shows. The steps
-appear in the *CSA Inspector Agent* output channel as they finish, then the
-answer. On the demo it looks like this (the steps are what the tools give; the
-answer is an illustration, each model words its own):
+Agent mode has three columns:
+
+* **Sessions**, on the left: *+ New session*, a search, and the sessions of this
+  workspace, today's first. A click opens one: the next question continues it.
+  *Hide sessions* in the header gives the space back (a narrow panel starts
+  without them).
+* **The conversation**, in the middle. Type the question and press **Send**
+  (⌘/Ctrl+Enter). **Scope** says what it is about: the function, its file, or
+  the project. The function is the one at the cursor in the editor (with a
+  C/C++ language server that names it), or the one the Inspector opened last,
+  whichever came last; the header shows it. Each tool call becomes a numbered
+  card as soon as it ends, with what it found in one line. The answer follows,
+  with `[step 3]` as links, and the evidence it rests on: the steps it cites and
+  the warnings they found. **Stop** ends the model request and the clang run in
+  progress.
+* **The step**, on the right: the one clicked, else the newest while the agent
+  works, else the first one the answer cites. See
+  [What each step shows](#what-each-step-shows).
+
+The steps and the answer are also written as text to the *CSA Inspector Agent*
+output channel. On the demo (the steps are what the tools give; the answer is an
+illustration, each model words its own):
 
 ```
 ━━ Why is there no warning in lookup_row?
@@ -65,12 +88,26 @@ the access at 49:10 [step 3].
 ```
 
 The next question continues the session: the model keeps what it has seen, and
-the steps go on from the last number. **New Agent Session…** starts over. The
-notification has a *Cancel* button, which stops the model request or the clang
-run in progress.
+the steps go on from the last number. *+ New session* (or **New Agent
+Session**) starts over. A session asked of another model, or another API, is
+not continued: the next question starts a new one, and the question box says so.
 
 A question may take `csaInspector.agent.maxSteps` tool calls (8). At the limit
 the model gets no more tools and answers from what it has, and says so.
+
+## What each step shows
+
+| Step | On the right |
+| --- | --- |
+| Call graph | the function, its callers on the left and callees on the right: blue, a body in another file; dashed, no body in the project (a library function); orange, several candidates. Double-click one to open it in the Inspector. Below, the same as tables |
+| Cross-procedure CFG | the caller's and the callee's CFGs side by side, each block with its statements as they read in the source (`int i = s ? atoi(s) : 0;`, not clang's numbered elements), the block with the call in blue, and dashed lines for the call and the return |
+| Checker run | the warnings with their locations and path notes, how far the analyzer got, the calls it did not inline (with where their body is), what CTU brought in, the taint steps; *Open in the Inspector* shows the whole run, exploded graph included |
+| Find definition | the file and linkage of the definition, or the candidates |
+| Project index | the totals, the calls that go into another file, the calls with several candidates |
+
+A location opens the file at that line. A step that failed shows why; the model
+was told the same and can try another way.
+
 
 ## The tools
 
