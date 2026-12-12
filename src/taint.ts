@@ -51,6 +51,8 @@ export interface TaintStep {
   kind: TaintStepKind;
   /** Exploded graph nodes of the step: one per path (and loop iteration) that reaches the statement. */
   nodes: string[];
+  /** The step's program point: its index in the points of the first node. */
+  point?: number;
   /** node_id of the first: roughly the exploration order. */
   order: number;
   location?: SourceLoc;
@@ -638,9 +640,11 @@ export function taintFlows(
   const add = (key: string, n: EGraphNode, point: ProgramPoint | undefined, make: () => Pick<TaintStep, 'kind'> & Partial<TaintStep>): TaintStep => {
     let step = byKey.get(key);
     if (!step) {
+      const k = point ? n.points.indexOf(point) : -1;
       step = {
         id: steps.length,
         nodes: [],
+        ...(k >= 0 ? { point: k } : {}),
         order: orderOf(n),
         location: point?.location ?? [...n.points].reverse().find((x) => x.location)?.location ?? undefined,
         stmt: String(point?.pretty ?? ''),

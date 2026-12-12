@@ -557,7 +557,23 @@ button.danger:hover { background: #a00f00; }
 .ag-warning details { margin-top: 4px; }
 .ag-path { margin: 4px 0; padding-left: 22px; }
 .ag-taint { padding-left: 22px; }
-.ag-tk { font-size: .8em; padding: 0 5px; border-radius: 3px; background: #8882; }
+.ag-tk { font-size: .8em; padding: 0 5px; border-radius: 3px; background: #8882; white-space: nowrap; }
+.ag-tk.source, .ag-tk.sink { background: #fee4e2; color: #b42318; }
+.ag-tk.propagation { background: #fef0c7; color: #b54708; }
+.ag-tk.filter { background: #dcfae6; color: #067647; }
+.ag-tk.stop { background: #f2f4f7; color: #667085; }
+.ag-tg-steps li { padding: 2px 4px; border-radius: 3px; }
+.ag-tg-steps li.ag-pick { cursor: pointer; }
+.ag-tg-steps li.ag-pick:hover { background: var(--vscode-list-hoverBackground, #8881); }
+.ag-tg-steps li.selected { background: var(--vscode-list-inactiveSelectionBackground, #8883); }
+.ag-tg-msg { margin: 2px 0 0; }
+.ag-rules th { text-align: left; font-weight: 600; color: var(--muted); padding: 3px 8px 3px 0; border-bottom: 1px solid var(--border); }
+.ag-rules tr.ag-new td { background: var(--vscode-diffEditor-insertedTextBackground, #2ea04326); }
+.lg-line.ag-red { color: #d92d20; border-top-width: 3px; }
+.lg-box.ag-lg-source { background: #fee4e2; border: 1px solid #b42318; border-radius: 3px; }
+.lg-box.ag-lg-prop { background: #fef0c7; border: 1px solid #b54708; border-radius: 3px; }
+.lg-box.ag-lg-clean { background: #dcfae6; border: 1px solid #067647; border-radius: 3px; }
+.lg-box.ag-lg-stop { background: #f2f4f7; border: 1px solid #667085; border-radius: 3px; }
 .lg-line.ag-blue { color: #1e6fd9; }
 .lg-box.ag-lg-fn { background: #ffe08a; }
 .lg-box.ag-lg-other { background: #e3eefc; border: 1px solid #1e6fd9; }

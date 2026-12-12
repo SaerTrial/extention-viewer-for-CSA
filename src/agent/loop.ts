@@ -10,8 +10,9 @@ export const SYSTEM_PROMPT = `You answer questions about C, C++ and Objective-C 
 Rules:
 - Every fact about the code or the analysis comes from a tool result of this conversation. When the tools cannot tell, say so, and say which run would.
 - Each tool result starts with [step N]. Cite the steps your answer rests on, like [step 2] or [step 1, 3].
-- Start with the cheap tools: call_graph, find_definition and project_index read an index. run_checkers and cross_procedure_cfg run clang and take seconds.
+- Start with the cheap tools: call_graph, find_definition and project_index read an index. run_checkers, cross_procedure_cfg and taint_graph run clang and take seconds.
 - When the analyzer did not inline a call, do not guess what the callee does: say it was not inlined, and why.
+- Change the taint rules (add_taint_rule) only when the user asks you to. After a change, run the checkers again (run_checkers or taint_graph) and say what the rule changed.
 - Answer briefly: a few sentences or a short list. Name functions, files and lines as the tools do. Paths are relative to the workspace.`;
 
 /** What the user is looking at when they ask. */

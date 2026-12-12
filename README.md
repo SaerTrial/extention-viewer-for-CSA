@@ -136,8 +136,10 @@ question about the function at the cursor (*why is there no warning here?*,
 *where does this call go?*) with a model of your choice: any OpenAI-compatible
 API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
 graph and the analyzer's own runs, one numbered step at a time, draws each step
-(the call graph, the caller's and callee's CFGs joined at the call, the run's
-warnings) and cites the steps: [docs/agent.md](docs/agent.md).
+(the call graph, the caller's and callee's CFGs joined at the call, the taint
+from step to step, the run's warnings) and cites the steps. Asked to, it adds
+a source, propagation, sanitizer or sink to the taint checker's rules and runs
+it again: [docs/agent.md](docs/agent.md).
 
 ## Documentation
 

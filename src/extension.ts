@@ -742,6 +742,18 @@ async function saveTaintRules(rules: TaintRule[], apply: boolean | undefined) {
   await inspect(last.uri, last.fn, { rerun: true, tab: 'checkers' });
 }
 
+/** The agent changed a file's taint rules: the Checkers and Options tabs show them, when the panel shows that file. */
+async function taintRulesChangedByAgent(file: string) {
+  const model = await taintRulesModel(file);
+  if (model) {
+    output.appendLine(`[taint rules] ${model.rules.length} rule${model.rules.length === 1 ? '' : 's'} → ${model.path} (Agent mode)`);
+  }
+  if (model && InspectorPanel.current && last?.uri.fsPath === file) {
+    InspectorPanel.current.send({ type: 'taintRules', taintRules: model });
+    InspectorPanel.current.send({ type: 'options', options: await optionsModel(file) });
+  }
+}
+
 /** Points the file's taint checker at the rules file (or stops), without re-running. */
 async function useTaintRules(on: boolean, model?: TaintRulesModel) {
   if (!last) {
@@ -2611,6 +2623,7 @@ export function activate(context: vscode.ExtensionContext) {
         await ensureClang();
         await inspect(vscode.Uri.file(file), fn);
       },
+      taintRulesChanged: (file) => void taintRulesChangedByAgent(file),
     }),
   );
 }

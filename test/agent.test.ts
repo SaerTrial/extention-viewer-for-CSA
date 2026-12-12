@@ -10,17 +10,18 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
-import { callGraphDot, compactCfg, crossCfgDot, stepView } from '../src/agent/evidence';
+import { callGraphDot, compactCfg, crossCfgDot, stepView, taintGraphDot } from '../src/agent/evidence';
 import { citedSteps, runAgent, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
 import { chat, chatUrl, listModels, modelsUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
 import { addTurn, deleteSession, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
-import { AGENT_TOOLS, callBlocks, toolByName, type AgentTool, type AgentToolContext, type StepData } from '../src/agent/tools';
+import { AGENT_TOOLS, callBlocks, ruleInEffect, ruleText, toolByName, type AgentTool, type AgentToolContext, type StepData } from '../src/agent/tools';
 import { formatEnd, formatStep } from '../src/agent/transcript';
 import { agentRunOptions, workspaceContext } from '../src/agent/workspace';
 import { ClangRunner } from '../src/clangRunner';
 import { buildCtuIndex } from '../src/ctu';
 import { effectiveOptions, loadOptions } from '../src/options';
 import { parseCfgDump, parseCheckerHelp } from '../src/parsers';
+import { parseRulesYaml, writeRulesFile } from '../src/taintConfig';
 import { checkToolchain } from '../src/toolchain';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -475,8 +476,83 @@ describe('agent tools without clang', () => {
     assert.equal(stepView({ n: 2, tool: 'project_index', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1 }).dot, undefined);
   });
 
-  it('offers the five tools, each with a JSON schema', () => {
-    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'project_index']);
+  it('draws a taint graph step: a node per step, a box per file, and the taint from step to step', async () => {
+    const d: Extract<StepData, { kind: 'taint_graph' }> = {
+      kind: 'taint_graph',
+      file: 'src/taint_flow.c',
+      fn: 'lookup_row',
+      checkers: ['core', 'alpha.security.taint.TaintPropagation'],
+      ctu: true,
+      functions: [
+        { name: 'lookup_row', file: 'src/taint_flow.c', callBlocks: [], onPath: true },
+        { name: 'row_of', file: 'src/table.c', parent: 0, callBlocks: [1], call: 'row_of(clamp(i))', foreign: true, onPath: true },
+        { name: 'clamp', file: 'src/table.c', parent: 0, callBlocks: [1], call: 'clamp(i)', foreign: true, onPath: true },
+      ],
+      steps: [
+        { id: 0, kind: 'source', stmt: 'getenv("X")', loc: '47:19', values: ['return value'], fn: 0, block: 1, from: [] },
+        { id: 1, kind: 'propagation', stmt: 'atoi(s)', values: ['return value'], fn: 0, block: 1, from: [0] },
+        { id: 2, kind: 'propagation', stmt: 'atoi(k)', values: ['return value'], fn: 2, block: 1, from: [1] },
+        { id: 3, kind: 'sink', stmt: 'table[row_of(clamp(i))]', values: ['row_of(clamp(i))'], fn: 0, block: 1, from: [2], message: 'tainted index', checker: 'alpha.security.ArrayBoundV2' },
+        { id: 4, kind: 'stop', stmt: 'opaque(x)', values: ['return value'], fn: 0, block: 1, from: [3], note: 'not inlined: its body is in src/x.c, and CTU is off' },
+        { id: 5, kind: 'propagation', stmt: 'deep(y)', values: ['return value'], fn: -1, from: [0] },
+      ],
+      warnings: [],
+    };
+    const dot = taintGraphDot(d);
+    // A node per step, in the colours of its kind: what it is, where, the statement, and what it does to which value.
+    assert.match(dot, /\n {4}s0 \[id="ag-tg-s0",label=<<TABLE BORDER="1" COLOR="#b42318" BGCOLOR="#fee4e2"[^\n]*<B>1 · source<\/B><\/FONT>  <FONT COLOR="#667085" POINT-SIZE="9">47:19 · B1<\/FONT>/);
+    assert.match(dot, /s0 \[[^\n]*getenv\(&quot;X&quot;\)[^\n]*taints return value/);
+    assert.match(dot, /s1 \[id="ag-tg-s1",label=<<TABLE BORDER="1" COLOR="#b54708" BGCOLOR="#fef0c7"[^\n]*<B>2 · propagation<\/B>/);
+    assert.match(dot, /s3 \[[^\n]*<B>4 · sink<\/B>[^\n]*table&#91;row_of\(clamp\(i\)\)&#93;[^\n]*tainted: row_of\(clamp\(i\)\)[^\n]*tainted index/);
+    assert.match(dot, /s4 \[[^\n]*BGCOLOR="#f2f4f7"[^\n]*<B>5 · not carried<\/B>[^\n]*untainted: return value[^\n]*not inlined: its body is in src\/x\.c, and CTU is off/);
+    // A box per file: the analyzed function's file, and src/table.c (another file, blue) with a dashed box per function.
+    assert.match(dot, /subgraph cluster_file0 \{\n {4}label="lookup_row · src\/taint_flow\.c";[^\n]*fillcolor="#f4f6f9"/);
+    assert.match(dot, /subgraph cluster_file1 \{\n {4}label="src\/table\.c · another file";[^\n]*fillcolor="#eef4ff"/);
+    assert.match(dot, /subgraph cluster_fn1 \{\n {6}label="row_of · inlined by CTU"; labeljust=l; style="rounded,dashed"/);
+    assert.match(dot, /subgraph cluster_fn2 \{\n {6}label="clamp · inlined by CTU"/);
+    assert.match(dot, /\n {6}s2 \[id="ag-tg-s2"/);
+    // row_of has no step of its own, and the taint goes through it: a node for its call, between the steps around it.
+    assert.match(dot, /\n {6}f1 \[id="ag-tg-f1",label=<<TABLE[^\n]*<B>row_of\(clamp\(i\)\)<\/B>[^\n]*the taint goes through it/);
+    // A step in a function the graph does not draw is outside the boxes.
+    assert.match(dot, /\n {2}s5 \[id="ag-tg-s5"/);
+    // The taint: red from step to step, through row_of; grey and dashed into the call that does not carry it.
+    assert.deepEqual(dot.split('\n').filter((l) => l.includes(' -> ')).map((l) => l.trim()), [
+      's2 -> f1 [id="ag-taint-0"];',
+      'f1 -> s3 [id="ag-taint-1"];',
+      's0 -> s1 [id="ag-taint-2"];',
+      's1 -> s2 [id="ag-taint-3"];',
+      's3 -> s4 [id="ag-taint-4",color="#98a2b3",style=dashed];',
+      's0 -> s5 [id="ag-taint-5"];',
+    ]);
+    assert.match(dot, /edge \[[^\]]*color="#d92d20",penwidth=1\.6/);
+    // row_of's node is beside the step it takes the taint from, so the line goes across into its box.
+    assert.match(dot, /\n {2}\{ rank=same; s2; f1 \}\n\}$/);
+    const svg = await layout(dot);
+    const ids = svgIds(svg);
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-tg-s3', 'ag-tg-s4', 'ag-tg-s5', 'ag-tg-f1', 'ag-taint-0', 'ag-taint-5']) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
+    assert.equal(svg.match(/class="cluster"/g)?.length, 4);
+    assert.equal(stepView({ n: 1, tool: 'taint_graph', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1, data: d }).dot, dot);
+  });
+
+  it('writes a taint rule in a line, and knows which rule of a function clang goes by', () => {
+    assert.equal(ruleText({ kind: 'propagation', name: 'row_of', srcArgs: [0], dstArgs: [-1] }), 'propagation row_of: from [0] to [-1]');
+    assert.equal(ruleText({ kind: 'source', name: 'read_input', dstArgs: [-1] }), 'source read_input: taints [-1]');
+    assert.equal(ruleText({ kind: 'filter', name: 'clean', scope: 'util', args: [0] }), 'sanitizer util::clean: cleans [0]');
+    assert.equal(ruleText({ kind: 'sink', name: 'run', scope: 'proc::', args: [0, 1] }), 'sink proc::run: reports [0, 1]');
+    const prop = { kind: 'propagation' as const, name: 'row_of', srcArgs: [0], dstArgs: [-1] };
+    const sink = { kind: 'sink' as const, name: 'row_of', args: [0] };
+    const clean = { kind: 'filter' as const, name: 'row_of', args: [0] };
+    // One rule a call: sanitizers, then sinks, then propagations and sources, whatever the order of the file.
+    assert.equal(ruleInEffect([prop, sink], prop), sink);
+    assert.equal(ruleInEffect([prop, sink, clean], sink), clean);
+    assert.equal(ruleInEffect([prop, { kind: 'sink', name: 'other', args: [0] }], prop), prop);
+    assert.equal(ruleInEffect([{ ...prop, scope: 'a' }], prop), undefined);
+  });
+
+  it('offers the seven tools, each with a JSON schema', () => {
+    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'taint_graph', 'add_taint_rule', 'project_index']);
     for (const t of AGENT_TOOLS) {
       assert.equal((t.spec.function.parameters as { type: string }).type, 'object');
       assert.ok(t.spec.function.description.length > 40);
@@ -488,6 +564,50 @@ describe('agent tools without clang', () => {
 // The tools with clang, on the demo project
 // ---------------------------------------------------------------------------
 
+/**
+ * A copy of the demo project (examples/demo/setup.sh), its CTU index, and the
+ * tools' context as the extension makes it: options read again on every run.
+ * `more` adds files to the copy and to its compile_commands.json.
+ */
+async function demoWorkspace(tag: string, more: Record<string, string> = {}): Promise<{ dir: string; demo: string; runner?: ClangRunner; ctx: AgentToolContext; skip?: string; ctuSkip?: string }> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), tag));
+  const demo = path.join(dir, 'demo');
+  const clang = CLANG.includes('/') ? path.resolve(CLANG) : spawnSync('bash', ['-c', 'command -v "$0"', CLANG], { encoding: 'utf8' }).stdout.trim();
+  const setup = spawnSync('bash', [path.join(root, 'examples', 'demo', 'setup.sh'), '--clang', clang, demo], { encoding: 'utf8' });
+  if (setup.status !== 0) {
+    return { dir, demo, ctx: noCtx, skip: `demo setup failed: ${setup.stderr.slice(0, 300)}` };
+  }
+  const db = path.join(demo, 'compile_commands.json');
+  if (Object.keys(more).length) {
+    const entries = JSON.parse(fs.readFileSync(db, 'utf8')) as { directory: string; file: string; arguments: string[] }[];
+    for (const [rel, from] of Object.entries(more)) {
+      fs.copyFileSync(from, path.join(demo, rel));
+      entries.push({ directory: demo, file: rel, arguments: ['cc', '-std=c11', '-O0', '-g', '-c', rel, '-o', rel.replace(/\.c$/, '.o')] });
+    }
+    fs.writeFileSync(db, JSON.stringify(entries, null, 1));
+  }
+  const r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: db, workspaceRoots: [demo], timeoutMs: 60_000 });
+  const ctuDir = path.join(demo, '.csa-ctu');
+  const ctu = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: db, ctuDir, jobs: 8 });
+  const toolchain = checkToolchain(CLANG, EXTDEF);
+  let names: Promise<string[]> | undefined;
+  const ctx = workspaceContext({
+    root: demo,
+    runner: r,
+    compileCommands: db,
+    indexCacheDir: path.join(dir, 'index'),
+    extdefMapping: EXTDEF,
+    jobs: 8,
+    ctuDir,
+    fileOptions: (f) => effectiveOptions(loadOptions(demo), demo, f),
+    defaultCheckers: ['core'],
+    extraCheckers: ['debug.Stats'],
+    toolchain: () => toolchain,
+    checkerNames: () => (names ??= r.checkerHelp().then((h) => [h.stable, h.alpha, h.developer].flatMap((t) => parseCheckerHelp(t).map((c) => c.name)))),
+  });
+  return { dir, demo, runner: r, ctx, ctuSkip: ctu.toolMissing || !ctu.mappedSymbols ? (ctu.toolMissing ?? 'the CTU index is empty') : undefined };
+}
+
 describe('agent tools on the demo', () => {
   let dir: string;
   let demo: string;
@@ -497,39 +617,7 @@ describe('agent tools on the demo', () => {
   let ctuSkip: string | undefined;
 
   before(async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-agent-demo-'));
-    demo = path.join(dir, 'demo');
-    const clang = CLANG.includes('/') ? path.resolve(CLANG) : spawnSync('bash', ['-c', 'command -v "$0"', CLANG], { encoding: 'utf8' }).stdout.trim();
-    const setup = spawnSync('bash', [path.join(root, 'examples', 'demo', 'setup.sh'), '--clang', clang, demo], { encoding: 'utf8' });
-    if (setup.status !== 0) {
-      skip = `demo setup failed: ${setup.stderr.slice(0, 300)}`;
-      return;
-    }
-    const db = path.join(demo, 'compile_commands.json');
-    const r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: db, workspaceRoots: [demo], timeoutMs: 60_000 });
-    runner = r;
-    const ctuDir = path.join(demo, '.csa-ctu');
-    const ctu = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: db, ctuDir, jobs: 8 });
-    if (ctu.toolMissing || !ctu.mappedSymbols) {
-      ctuSkip = ctu.toolMissing ?? 'the CTU index is empty';
-    }
-    const toolchain = checkToolchain(CLANG, EXTDEF);
-    const opts = loadOptions(demo);
-    let names: Promise<string[]> | undefined;
-    ctx = workspaceContext({
-      root: demo,
-      runner: r,
-      compileCommands: db,
-      indexCacheDir: path.join(dir, 'index'),
-      extdefMapping: EXTDEF,
-      jobs: 8,
-      ctuDir,
-      fileOptions: (f) => effectiveOptions(opts, demo, f),
-      defaultCheckers: ['core'],
-      extraCheckers: ['debug.Stats'],
-      toolchain: () => toolchain,
-      checkerNames: () => (names ??= r.checkerHelp().then((h) => [h.stable, h.alpha, h.developer].flatMap((t) => parseCheckerHelp(t).map((c) => c.name)))),
-    });
+    ({ dir, demo, runner, ctx, skip, ctuSkip } = await demoWorkspace('csa-agent-demo-'));
   });
 
   after(() => {
@@ -771,5 +859,239 @@ describe('agent tools on the demo', () => {
     assert.ok(run.steps.some((st) => st.ok));
     assert.ok(run.answer.length > 0);
     assert.ok(run.citations.length >= 1, `the answer cites no step:\n${run.answer}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Taint: the rules the agent adds, and the taint graph, with clang, on a copy
+// of the demo of their own (the rules change the copy's options)
+// ---------------------------------------------------------------------------
+
+describe('agent taint tools on the demo', () => {
+  let dir: string;
+  let demo: string;
+  let runner: ClangRunner | undefined;
+  let ctx: AgentToolContext;
+  let skip: string | undefined;
+  let ctuSkip: string | undefined;
+  const options = () => path.join(demo, '.vscode', 'csa-inspector.json');
+  const rulesFile = () => path.join(demo, '.vscode', 'csa-taint-rules.yaml');
+  let pristine = '';
+
+  before(async () => {
+    ({ dir, demo, runner, ctx, skip, ctuSkip } = await demoWorkspace('csa-agent-taint-', { 'src/flows.c': path.join(root, 'test', 'fixtures', 'taint', 'flows.c') }));
+    if (!skip) {
+      pristine = fs.readFileSync(options(), 'utf8');
+    }
+  });
+
+  after(() => {
+    runner?.dispose();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Back to the demo's own options and no rules file. */
+  const reset = () => {
+    fs.writeFileSync(options(), pristine);
+    fs.rmSync(rulesFile(), { force: true });
+  };
+  const use = (name: string, args: Record<string, unknown>) => toolByName(name)!.run(args, ctx);
+  const data = <K extends StepData['kind']>(d: StepData | undefined, kind: K) => {
+    assert.equal(d?.kind, kind);
+    return d as Extract<StepData, { kind: K }>;
+  };
+  const where = (d: Extract<StepData, { kind: 'taint_graph' }>) => d.steps.map((s) => `${s.kind} ${s.stmt} @${s.fn >= 0 ? d.functions[s.fn].name.replace(/\(.*$/, '') : '-'}:B${s.block ?? '?'}`);
+
+  it('taint_graph: without CTU the taint stops at row_of, each step on the block of its statement', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const out = await use('taint_graph', { function: 'lookup_row', ctu: false });
+    assert.equal(out.ok, true, out.text);
+    const d = data(out.data, 'taint_graph');
+    assert.equal(d.file, 'src/taint_flow.c');
+    assert.deepEqual(d.checkers, ['core', 'alpha.security.taint.TaintPropagation', 'alpha.security.ArrayBoundV2']);
+    assert.equal(d.functions.length, 1);
+    // atoi(s) is the arm of the ?: in B2, though its node ends on the edge into B1.
+    assert.deepEqual(where(d), ['source getenv("DEMO_ROW") @lookup_row:B4', 'propagation atoi(s) @lookup_row:B2', 'stop row_of(i) @lookup_row:B1']);
+    assert.deepEqual(d.steps.map((s) => s.from), [[], [0], [1]]);
+    assert.equal(d.warnings.length, 0);
+    assert.equal(out.summary, '3 taint steps; no sink; it stops at row_of(i).');
+    // Why row_of does not carry it: its body is in another file, and CTU is off.
+    assert.equal(d.steps[2].note, 'not inlined: its body is in src/table.c, and CTU is off');
+    assert.match(out.text, /\n3\. stops at row_of\(i\) at 49:16, in lookup_row B1, from 2 → untainted: return value \(not inlined: its body is in src\/table\.c, and CTU is off\)\n/);
+    // The page draws it: the three steps, in one box, and the taint between them.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    const ids = svgIds(await layout(dot));
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-taint-0', 'ag-taint-1']) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
+    assert.match(dot, /s1 -> s2 \[id="ag-taint-1",color="#98a2b3",style=dashed\]/);
+    assert.equal(dot.includes('cluster_file1'), false);
+  });
+
+  it('taint_graph: with CTU, row_of comes in from table.c and the taint reaches the sink', async (t: TestContext) => {
+    if (skip || ctuSkip) {
+      return t.skip(skip ?? ctuSkip);
+    }
+    reset();
+    const out = await use('taint_graph', { function: 'lookup_row', ctu: true });
+    assert.equal(out.ok, true, out.text);
+    const d = data(out.data, 'taint_graph');
+    assert.equal(d.ctu, true);
+    assert.deepEqual(
+      d.functions.map((f) => [f.name, f.file, f.foreign ?? false, f.onPath, f.callBlocks]),
+      [
+        ['lookup_row', 'src/taint_flow.c', false, true, []],
+        ['row_of', 'src/table.c', true, true, [1]],
+      ],
+    );
+    assert.deepEqual(where(d), ['source getenv("DEMO_ROW") @lookup_row:B4', 'propagation atoi(s) @lookup_row:B2', 'sink table[row_of(i)] @lookup_row:B1']);
+    assert.equal(d.steps[2].checker, 'alpha.security.ArrayBoundV2');
+    assert.equal(out.summary, '3 taint steps, through row_of (from src/table.c); it reaches table[row_of(i)] at 49:10.');
+    assert.equal(d.warnings.length, 1);
+    assert.match(out.text, /\nFunctions: lookup_row \(src\/taint_flow\.c\); row_of \(src\/table\.c; inlined from another file by CTU at row_of\(i\) in lookup_row B1; the taint goes through it\)\.\n/);
+    // The page draws row_of in a box of its own, src/table.c's, and the taint goes from atoi(s) through it to the sink.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    assert.match(dot, /subgraph cluster_file1 \{\n {4}label="row_of · inlined by CTU · src\/table\.c";[^\n]*fillcolor="#eef4ff"/);
+    assert.match(dot, /s1 -> f1 \[id="ag-taint-0"\];\n {2}f1 -> s2 \[id="ag-taint-1"\];\n {2}s0 -> s1 \[id="ag-taint-2"\];\n {2}\{ rank=same; s1; f1 \}\n\}$/);
+    const ids = svgIds(await layout(dot));
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-tg-f1', 'ag-taint-0', 'ag-taint-1', 'ag-taint-2']) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
+  });
+
+  it('taint_graph: a propagation inside an inlined helper is on the block of the helper', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const out = await use('taint_graph', { function: 't_sites', file: 'src/flows.c' });
+    assert.equal(out.ok, true, out.text);
+    const d = data(out.data, 'taint_graph');
+    // to_int is inlined at both calls: a frame each, one CFG.
+    assert.deepEqual(d.functions.map((f) => [f.name, f.call ?? '', f.onPath]), [['t_sites', '', true], ['to_int', 'to_int(a)', true], ['to_int', 'to_int(b)', true]]);
+    const props = d.steps.filter((s) => s.kind === 'propagation');
+    assert.deepEqual(props.map((s) => [s.stmt, s.fn, s.block]), [['atoi(s)', 1, 1], ['atoi(s)', 2, 1]]);
+    assert.match(out.text, /propagation atoi\(s\) at 93:43, in to_int B1, from 1 → return value/);
+    // One file, three functions: a dashed box each, the two calls of to_int told apart by the call.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    assert.match(dot, /subgraph cluster_file0 \{\n {4}label="src\/flows\.c";/);
+    assert.deepEqual([...dot.matchAll(/subgraph cluster_fn\d+ \{\n\s+label="([^"]*)"/g)].map((m) => m[1]), ['t_sites', 'to_int · inlined at to_int(a)', 'to_int · inlined at to_int(b)']);
+    // opaque is declared in flows.c and defined nowhere: the taint stops there.
+    assert.deepEqual(d.steps.filter((s) => s.kind === 'stop').map((s) => [s.stmt, s.note]), [['opaque(x)', 'not inlined: no body in the project'], ['opaque(y)', 'not inlined: no body in the project']]);
+  });
+
+  it('add_taint_rule: adds a propagation, points the file at the rules, and the next run carries the taint to the sink', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const out = await use('add_taint_rule', { kind: 'propagation', function: 'row_of', from: [0], to: [-1], file: 'src/taint_flow.c' });
+    assert.equal(out.ok, true, out.text);
+    const d = data(out.data, 'taint_rule');
+    assert.deepEqual([d.change, d.applied, d.rulesFile, d.option], ['added', 'now', '.vscode/csa-taint-rules.yaml', 'alpha.security.taint.TaintPropagation:Config']);
+    assert.equal(out.summary, 'Added to .vscode/csa-taint-rules.yaml (1 rule). src/taint_flow.c uses the rules from its next run.');
+    assert.match(out.text, /^Added to \.vscode\/csa-taint-rules\.yaml: propagation row_of: from \[0\] to \[-1\]\.\n/);
+    // The YAML clang reads, and the file's options pointing at it.
+    assert.deepEqual(parseRulesYaml(fs.readFileSync(rulesFile(), 'utf8')), [{ kind: 'propagation', name: 'row_of', srcArgs: [0], dstArgs: [-1] }]);
+    const opts = loadOptions(demo);
+    assert.equal(opts.files?.['src/taint_flow.c']?.analyzerConfig?.['alpha.security.taint.TaintPropagation:Config'], rulesFile());
+    assert.deepEqual(opts.files?.['src/taint_flow.c']?.checkers, ['core', 'alpha.security.taint.TaintPropagation', 'alpha.security.ArrayBoundV2']);
+    // Without CTU, row_of now carries the taint, and the index is reported.
+    const g = await use('taint_graph', { function: 'lookup_row', ctu: false });
+    const gd = data(g.data, 'taint_graph');
+    assert.deepEqual(where(gd), ['source getenv("DEMO_ROW") @lookup_row:B4', 'propagation atoi(s) @lookup_row:B2', 'propagation row_of(i) @lookup_row:B1', 'sink table[row_of(i)] @lookup_row:B1']);
+    assert.deepEqual(gd.rules, { file: '.vscode/csa-taint-rules.yaml', rules: 1, error: undefined });
+    assert.match(g.text, /\nTaint rules: \.vscode\/csa-taint-rules\.yaml \(1 rule\)\.\n/);
+    const run = await use('run_checkers', { function: 'lookup_row', ctu: false });
+    assert.deepEqual(data(run.data, 'run').warnings.map((w) => [w.checker, w.loc]), [['alpha.security.ArrayBoundV2', 'src/taint_flow.c:49:10']]);
+  });
+
+  it('add_taint_rule: keeps a rule it has, replaces one of the same kind, and says which rule of a function clang goes by', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const prop = { kind: 'propagation', function: 'row_of', from: [0], to: [-1], file: 'src/taint_flow.c' };
+    await use('add_taint_rule', prop);
+    const again = await use('add_taint_rule', prop);
+    assert.deepEqual([data(again.data, 'taint_rule').change, data(again.data, 'taint_rule').applied], ['unchanged', 'already']);
+    assert.match(again.text, /^\.vscode\/csa-taint-rules\.yaml already has this rule: propagation row_of: from \[0\] to \[-1\]\.\n/);
+    // Argument numbers as a model may write them.
+    const other = await use('add_taint_rule', { ...prop, from: '0', to: ['ret'] });
+    assert.equal(data(other.data, 'taint_rule').change, 'unchanged', other.text);
+    const replaced = await use('add_taint_rule', { ...prop, to: [0] });
+    assert.equal(data(replaced.data, 'taint_rule').change, 'replaced');
+    assert.match(replaced.text, /^Replaced in \.vscode\/csa-taint-rules\.yaml: propagation row_of: from \[0\] to \[0\] \(it was: propagation row_of: from \[0\] to \[-1\]\)\./);
+    await use('add_taint_rule', prop);
+    // A sink for the same function: clang takes one rule a call, and the sink comes first.
+    const sink = await use('add_taint_rule', { kind: 'sink', function: 'row_of', to: [0], file: 'src/taint_flow.c' });
+    const sd = data(sink.data, 'taint_rule');
+    assert.deepEqual([sd.change, sd.others, sd.inEffect, sd.rules.length], ['added', ['propagation'], 'sink', 2]);
+    assert.match(sink.text, /row_of has a propagation rule too\. The checker takes one rule per function \(sanitizers first, then sinks, then propagations and sources\): it goes by the sink rule, this one\./);
+    const run = await use('run_checkers', { function: 'lookup_row', ctu: false });
+    const rd = data(run.data, 'run');
+    assert.deepEqual(rd.warnings.map((w) => [w.checker, w.message]), [['alpha.security.taint.TaintPropagation', 'Untrusted data is passed to a user-defined sink']]);
+    // The propagation is not taken: what row_of returns is not tainted.
+    assert.ok(rd.taint.some((s) => s.kind === 'stop' && s.stmt === 'row_of(i)'), JSON.stringify(rd.taint));
+    // A qualified C++ name goes into Scope.
+    const scoped = await use('add_taint_rule', { kind: 'sanitizer', function: 'util::clean', to: [0], file: 'src/taint_flow.c' });
+    assert.deepEqual(data(scoped.data, 'taint_rule').rule, { kind: 'filter', name: 'clean', scope: 'util', args: [0] });
+  });
+
+  it('add_taint_rule: refuses a rule clang would not take, a file that is not there, and a rules file it cannot read', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const bad = await use('add_taint_rule', { kind: 'sanitizer', function: 'row_of', to: [-1], file: 'src/taint_flow.c' });
+    assert.equal(bad.ok, false);
+    assert.match(bad.text, /^Error: the rule is not valid: a sanitizer clears arguments as the call starts/);
+    assert.equal(fs.existsSync(rulesFile()), false);
+    assert.match((await use('add_taint_rule', { kind: 'taint', function: 'f', to: [0], file: 'src/taint_flow.c' })).text, /kind is one of source, propagation, sanitizer and sink/);
+    assert.match((await use('add_taint_rule', { kind: 'sink', function: 'f', to: [0] })).text, /needs "file"/);
+    assert.match((await use('add_taint_rule', { kind: 'sink', function: 'f', to: [0], file: 'src/nosuch.c' })).text, /there is no file src\/nosuch\.c in the workspace/);
+    assert.match((await use('add_taint_rule', { kind: 'sink', function: 'f', to: ['first'], file: 'src/taint_flow.c' })).text, /argument numbers are integers/);
+    // A rules file it cannot read is never written over.
+    writeRulesFile(rulesFile(), [{ kind: 'sink', name: 'mine', args: [0] }]);
+    fs.appendFileSync(rulesFile(), 'not a rule\n');
+    const before = fs.readFileSync(rulesFile(), 'utf8');
+    const refused = await use('add_taint_rule', { kind: 'sink', function: 'row_of', to: [0], file: 'src/taint_flow.c' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.text, /^Error: \.vscode\/csa-taint-rules\.yaml could not be read \(.+\): fix it in the Checkers tab, or by hand, first$/);
+    assert.equal(fs.readFileSync(rulesFile(), 'utf8'), before);
+    assert.equal(fs.readFileSync(options(), 'utf8'), pristine);
+  });
+
+  it('the loop: asked to add a rule and re-run, the model adds it and runs again', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    reset();
+    const s = await stub((_r, n) =>
+      [
+        calls(['add_taint_rule', { kind: 'propagation', function: 'row_of', from: [0], to: [-1], file: 'src/taint_flow.c' }]),
+        calls(['taint_graph', { function: 'lookup_row', ctu: false }]),
+        answer('With the propagation rule for row_of [step 1], the taint reaches table[row_of(i)] and ArrayBoundV2 reports it [step 2].'),
+      ][n],
+    );
+    try {
+      const steps: string[] = [];
+      const run = await runAgent({ question: 'Add a propagation rule for row_of, from its argument to its result, and re-run lookup_row.', scope: { file: path.join(demo, 'src', 'taint_flow.c'), fn: 'lookup_row' }, provider: provider(s.url), ctx, onStep: (st) => steps.push(`${st.title}: ${st.subtitle}`) });
+      assert.equal(run.stopped, undefined, run.error);
+      assert.deepEqual(steps, ['Taint rule: propagation row_of', 'Taint graph: lookup_row · CTU off']);
+      assert.deepEqual(run.citations, [1, 2]);
+      const results = s.seen[2].body.messages.filter((m) => m.role === 'tool').map((m) => String(m.content));
+      assert.match(results[0], /^\[step 1\] Added to \.vscode\/csa-taint-rules\.yaml: propagation row_of: from \[0\] to \[-1\]\./);
+      assert.match(results[1], /\n4\. sink table\[row_of\(i\)\] at 49:10, in lookup_row B1, from 3 → row_of\(i\): alpha\.security\.ArrayBoundV2: /);
+      // The model is told to change the rules only when asked.
+      assert.match(String(s.seen[0].body.messages[0].content), /Change the taint rules \(add_taint_rule\) only when the user asks you to/);
+    } finally {
+      await s.close();
+    }
   });
 });

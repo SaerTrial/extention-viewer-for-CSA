@@ -46,6 +46,8 @@ export interface AgentHost {
   inspect(file: string, fn?: string): Promise<void>;
   /** The panel sizes the page saved. */
   layout(): Record<string, unknown> | undefined;
+  /** The agent changed the taint rules a file's runs read: the panel shows them again. */
+  taintRulesChanged?(file: string): void;
 }
 
 /** What the Agent mode of the panel shows. */
@@ -360,6 +362,7 @@ function contextFor(h: AgentHost, root: string, file?: string): AgentToolContext
     toolchain: () => h.toolchain(file),
     checkerNames: () => h.checkerNames(),
     onIndex: (index) => cc && h.keepIndex(h.indexCacheDir(cc), index),
+    onTaintRules: (f) => h.taintRulesChanged?.(f),
   });
 }
 
@@ -425,7 +428,8 @@ async function openAgent(h: AgentHost): Promise<void> {
 /** "Step 3: run_checkers lookup_row" while a tool runs. */
 function describeCall(n: number, tool: string, args: Record<string, unknown>): string {
   const what = ['function', 'name', 'caller'].map((k) => args[k]).find((v) => typeof v === 'string');
-  return `Step ${n}: ${tool}${what ? ' ' + String(what) : ''}${typeof args.callee === 'string' ? ' → ' + args.callee : ''}`;
+  const kind = tool === 'add_taint_rule' && typeof args.kind === 'string' ? ' ' + args.kind : '';
+  return `Step ${n}: ${tool}${kind}${what ? ' ' + String(what) : ''}${typeof args.callee === 'string' ? ' → ' + args.callee : ''}`;
 }
 
 /** A question from the panel: the agent answers it in the current session, or a new one. */
