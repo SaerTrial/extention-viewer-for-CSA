@@ -1317,18 +1317,22 @@ describe('re-runs with new options', () => {
 describe('CTU', () => {
   it('builds an index that clang can load', async (t) => {
     const ctuDir = path.join(work, 'ctu');
+    const mapping: number[] = [];
     const res = await buildCtuIndex({
       clangPath: CLANG,
       extdefMappingPath: EXTDEF,
       compileCommands: path.join(work, 'compile_commands.json'),
       ctuDir,
       jobs: 2,
+      onMapping: (done) => mapping.push(done),
     });
     if (res.toolMissing) {
       t.skip(`set CSA_EXTDEF: ${res.toolMissing}`);
       return;
     }
     assert.deepEqual(res.failures, []);
+    // The step after the ASTs says so, so the progress toast doesn't sit at N/N.
+    assert.deepEqual(mapping, [0]);
     const index = fs.readFileSync(res.indexPath, 'utf8');
     assert.match(index, /c:@F@maybe_null ast\/.*other\.c\.ast/);
     const r = await runner.run(path.join(fixtures, 'sample.c'), ['-analyzer-checker=core'], {

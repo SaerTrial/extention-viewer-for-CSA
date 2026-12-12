@@ -2293,8 +2293,10 @@
     paint();
 
     const actors = m.egraph ? m.egraph.actors : [];
-    if (!S.actorSel && actors.length) S.actorSel = actors[0].name;
+    // The checker picked before may not be in this graph (another function, other checkers): show the first one.
+    if (actors.length && !actors.some((a) => a.name === S.actorSel)) S.actorSel = actors[0].name;
     const actor = actors.find((a) => a.name === S.actorSel);
+    const coverage = checkerCoverage(m, all, actors);
     const reportsOf = (name) => (m.reports || []).filter((r) => r.checker === name);
 
     const timeline = el('div', { class: 'side wide' });
@@ -2317,6 +2319,7 @@
       );
     } else {
       add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph.' : (m.egraphUnavailable || 'No exploded graph for this function.')),
+        m.egraph ? coverage : null,
         m.pathCheckers.some((c) => /taint/i.test(c)) || (m.taintRules && m.taintRules.applied) ? taintRulesSection(m) : null);
     }
 
@@ -2327,12 +2330,28 @@
       actions,
       el('h3', {}, 'What each checker did'),
       el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages'),
+      m.egraph && actors.length ? coverage : null,
       actors.length ? el('table', {},
         el('tr', {}, el('th', {}, 'Checker'), el('th', {}, '●'), el('th', {}, '◆'), el('th', {}, 'Reports')),
         actors.map((a) => el('tr', { class: a.name === S.actorSel ? 'sel' : '', onclick: () => { S.actorSel = a.name; render(); } },
           el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
     );
     return splitView('checkers', left, timeline, false);
+  }
+
+  // How many of the checkers in the run show up in the graph, and why the others don't.
+  function checkerCoverage(m, all, actors) {
+    const asked = m.pathCheckers.filter((c) => c !== 'debug.Stats');
+    // A package turns on every checker under it.
+    const on = new Set(all.filter((c) => asked.some((a) => c.name === a || c.name.startsWith(a + '.'))).map((c) => c.name));
+    if (!on.size) return null;
+    const nodes = m.egraph.nodeCount || (m.egraph.nodes || []).length;
+    const seen = actors.filter((a) => on.has(a.name)).length;
+    return el('p', { class: 'note ck-coverage' },
+      `${seen} of the ${on.size} checkers in this run left a trace in its ${nodes} exploded node${nodes === 1 ? '' : 's'}. `,
+      'A checker shows here only when it tags a transition of its own or changes the state it keeps; ',
+      'one whose callbacks ran and found nothing to track or report leaves no node behind. ',
+      nodes < 100 ? 'A small function with no calls, pointers or resources gives most checkers nothing to do: try a bigger function to see more of them.' : null);
   }
 
   // A taint checker by its name, or any checker a taint step names: one that taints a value, one that reports on one.

@@ -617,6 +617,11 @@ terminal. The same goes to the *CSA Inspector* output channel.
   `checker_messages`, e.g. MallocChecker's `Allocated → Released`). Click an event
   to open that node in the exploded graph.
 
+  A checker that ran but found nothing to track or report adds no node, so it
+  has no timeline. The tab says how many of the checkers in the run left a
+  trace: on a small function (a few blocks, no calls or pointers) that is often
+  one or two even with every package ticked, and a bigger function shows more.
+
   With the taint checker selected, [**Taint propagation**](#taint-propagation)
   lists its steps from a source to a sink.
 * **Reports tab.** Every report with its bug path. *Next step* / *Prev step* move
