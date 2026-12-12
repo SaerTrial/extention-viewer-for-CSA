@@ -7,6 +7,16 @@ liveness, the dominator trees with control and data dependencies, and the
 exploded graph with the program state at each node, as interactive views beside
 the code.
 
+Its **Agent** mode answers questions about your code in your own words, such as
+*why is there no warning in lookup_row?*, with a model of your choice. The agent
+works from the project call graph and the analyzer's own runs, draws each step
+it takes, and cites the steps in its answer: see [Ask the agent](#ask-the-agent).
+
+![Agent mode: a question about lookup_row, the four steps the agent took and its answer, with step 2's cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
+
+*Agent mode on the demo. The steps are real clang results; the answer is from a
+scripted stand-in for the model.*
+
 Consult [Working over SSH](docs/features.md#working-over-ssh) if needed.
 
 ## Quickstart
@@ -128,8 +138,6 @@ API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
 graph and the analyzer's own runs, one numbered step at a time, draws each step
 (the call graph, the caller's and callee's CFGs joined at the call, the run's
 warnings) and cites the steps: [docs/agent.md](docs/agent.md).
-
-![Agent mode: a question, its steps and the answer, with the cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
 
 ## Documentation
 
