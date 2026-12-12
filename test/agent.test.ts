@@ -22,6 +22,7 @@ import { buildCtuIndex } from '../src/ctu';
 import { effectiveOptions, loadOptions } from '../src/options';
 import { parseCfgDump, parseCheckerHelp } from '../src/parsers';
 import { parseRulesYaml, writeRulesFile } from '../src/taintConfig';
+import { keepComparison, type ScopeCompareResult, type ScopeRow } from '../src/scopeCompare';
 import { checkToolchain } from '../src/toolchain';
 import { loadReports, reportsPath, saveReports, type ReportStore, type TuResult } from '../src/tuReports';
 
@@ -552,8 +553,8 @@ describe('agent tools without clang', () => {
     assert.equal(ruleInEffect([{ ...prop, scope: 'a' }], prop), undefined);
   });
 
-  it('offers the nine tools, each with a JSON schema', () => {
-    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'taint_graph', 'add_taint_rule', 'project_index', 'reports', 'analyze_tu']);
+  it('offers the ten tools, each with a JSON schema', () => {
+    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'taint_graph', 'add_taint_rule', 'project_index', 'reports', 'analyze_tu', 'comparisons']);
     for (const t of AGENT_TOOLS) {
       assert.equal((t.spec.function.parameters as { type: string }).type, 'object');
       assert.ok(t.spec.function.description.length > 40);
@@ -564,6 +565,46 @@ describe('agent tools without clang', () => {
 // ---------------------------------------------------------------------------
 // Reports of whole TUs: the saved runs the agent reads, and what it is told of them
 // ---------------------------------------------------------------------------
+
+describe('agent and the saved comparisons', () => {
+  let dir: string;
+  const row = (over: Partial<ScopeRow>): ScopeRow => ({
+    value: '', baseline: false, files: 2, failed: 0, reports: 0, added: [], removed: [], addedCount: 0, removedCount: 0, newlyCut: [], noLongerCut: [], timeMs: 1000, reused: 0, ...over,
+  });
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-agent-cmp-'));
+  });
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const use = (args: Record<string, unknown>) => toolByName('comparisons')!.run(args, { root: dir } as AgentToolContext);
+
+  it('says when nothing is saved, and reads the newest comparison or the one asked for', async () => {
+    const none = await use({});
+    assert.equal(none.ok, false);
+    assert.match(none.text, /no comparison is saved yet/);
+    const base: ScopeCompareResult = {
+      scope: 'project', option: 'ipa', files: ['a.c', 'b.c'], planned: 2, rows: [], diffs: [], baselineSaved: 2, runs: 2, wallMs: 3000, finishedAt: Date.UTC(2026, 11, 12, 15, 0),
+    };
+    keepComparison(dir, {
+      ...base,
+      rows: [
+        row({ value: 'dynamic-bifurcate', baseline: true, reports: 6, functions: 15, budgetHit: 12, totalBlocks: 100, unreachableBlocks: 60 }),
+        row({ value: 'none', reports: 1, removedCount: 5, functions: 41, budgetHit: 31, newlyCut: ['a.c: f'], removed: [{ tu: 'a.c', label: 'Garbage (a.c:538)', file: 'a.c', line: 538, column: 7, checker: 'core.uninitialized.Assign', function: 'g' }], totalBlocks: 100, unreachableBlocks: 45 }),
+      ],
+      diffs: [{ tu: 'a.c', baseline: { reports: 6, budgetHit: 12 }, values: [{ value: 'none', reports: 1, added: 0, removed: 5, budgetHit: 31, same: false }] }],
+    });
+    keepComparison(dir, { ...base, option: 'max-nodes', rows: [row({ value: '225000', baseline: true, reports: 3 }), row({ value: '20000', reports: 3 })] });
+    const newest = await use({});
+    assert.ok(newest.ok);
+    assert.match(newest.text, /^Comparison of max-nodes on 2 TUs of the project/);
+    assert.match(newest.text, /Other saved comparisons: ipa on the project/);
+    const ipa = await use({ option: 'ipa' });
+    assert.match(ipa.text, /none: 1 report\(s\) \(\+0 −5\), 31 cut short \(\+1 −0\), 55% of blocks reached/);
+    assert.match(ipa.text, /- a\.c:538:7 \[core\.uninitialized\.Assign\] Garbage \(analyzed from g\)/);
+    assert.match(ipa.text, /a\.c: baseline 6; none 1 \(\+0 −5\)/);
+    assert.equal(ipa.data?.kind, 'comparison');
+    assert.equal((await use({ option: 'unroll-loops' })).ok, false);
+  });
+});
 
 describe('agent and the saved whole-TU runs', () => {
   let dir: string;
