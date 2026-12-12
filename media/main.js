@@ -183,6 +183,8 @@
     /** whole=true fits the entire graph; otherwise fit the width and keep text readable. */
     view.fit = (whole) => {
       if (!view.svg) return;
+      // Fitted while hidden (the side pane had the whole tab): fit again once it shows.
+      view.blind = !wrap.clientWidth ? { whole } : null;
       const w = wrap.clientWidth || 600, h = wrap.clientHeight || 400;
       const sw = view.svg.width.baseVal.value || 1, sh = view.svg.height.baseVal.value || 1;
       view.scale = whole ? Math.min(1.5, Math.min(w / sw, h / sh) * 0.95) : Math.max(0.6, Math.min(1.2, (w / sw) * 0.95));
@@ -190,6 +192,7 @@
       view.y = whole ? Math.max(10, (h - sh * view.scale) / 2) : 10;
       apply();
     };
+    wrap.refit = () => { if (view.blind) view.fit(view.blind.whole); };
     view.focus = (g) => {
       if (!g || !view.svg || view.keepPlace === true) return;
       // Graphviz wraps everything in a translated <g>; use screen coords instead.
@@ -240,10 +243,18 @@
           const only = btn('⤢', () => {
             S.layout[key] = !S.layout[key];
             const split = wrap.closest('.split');
-            if (split) split.classList.toggle('graph-only', !!S.layout[key]);
+            if (split) {
+              split.classList.toggle('graph-only', !!S.layout[key]);
+              if (S.layout[key] && split.classList.contains('side-only')) {
+                // One pane at a time: leave "side only" so the graph shows.
+                S.layout[opts.layoutKey + ':sideOnly'] = false;
+                split.classList.remove('side-only');
+                if (split.refreshExpand) split.refreshExpand();
+              }
+            }
             only.classList.toggle('on', !!S.layout[key]);
             saveLayout();
-          }, S.layout[key] ? 'on' : '', 'Graph only: hide the side panel and lists (click again to show them)');
+          }, S.layout[key] ? 'on graph-only-btn' : 'graph-only-btn', 'Graph only: hide the side panel and lists (click again to show them)');
           tools.append(only);
         }
         wrap.append(tools);
@@ -412,9 +423,45 @@
     return h;
   }
   /** Content and a side panel with a drag handle between them; graph tabs can hide the side panel. */
+  const ICON_EXPAND = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const ICON_COLLAPSE = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 6.5h-4v-4M9.5 6.5 14 2M2.5 9.5h4v4M6.5 9.5 2 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  /**
+   * Content and a side panel with a drag handle between them; graph tabs can hide the side panel.
+   * A button at the side panel's top right gives it the whole tab (and back): its state is
+   * kept in S.layout["<tab>:sideOnly"], so it stays across re-renders and reloads.
+   */
   function splitView(tab, left, side, isGraph) {
-    const split = el('div', { class: 'split' + (isGraph && S.layout[tab + ':graphOnly'] ? ' graph-only' : '') },
-      left, splitter('x', tab + ':side', side, 340), side);
+    const sideKey = tab + ':sideOnly';
+    const graphKey = tab + ':graphOnly';
+    let cls = 'split';
+    if (S.layout[sideKey]) cls += ' side-only';
+    else if (isGraph && S.layout[graphKey]) cls += ' graph-only';
+    const expand = el('button', { class: 'side-expand' });
+    const split = el('div', { class: cls }, left, splitter('x', tab + ':side', side, 340), side, expand);
+    const show = () => {
+      const on = split.classList.contains('side-only');
+      expand.innerHTML = on ? ICON_COLLAPSE : ICON_EXPAND;
+      expand.title = on ? 'Restore the left pane' : 'Expand this pane to the full width';
+      expand.setAttribute('aria-label', expand.title);
+      expand.classList.toggle('on', on);
+    };
+    expand.addEventListener('click', () => {
+      const on = !split.classList.contains('side-only');
+      S.layout[sideKey] = on;
+      split.classList.toggle('side-only', on);
+      if (on && split.classList.contains('graph-only')) {
+        // One pane at a time: "graph only" and "side only" exclude each other.
+        S.layout[graphKey] = false;
+        split.classList.remove('graph-only');
+        const g = split.querySelector('.graph-only-btn');
+        if (g) g.classList.remove('on');
+      }
+      show();
+      if (!on) split.querySelectorAll('.graph-wrap').forEach((w) => w.refit && w.refit());
+      saveLayout();
+    });
+    split.refreshExpand = show;
+    show();
     return split;
   }
 
