@@ -2,22 +2,10 @@
 
 This project builds a VS Code extension to inspect the internal states of the
 Clang Static Analyzer and its checkers, for security analysts or checker devs to better understand what is going on.
-It analyzes a file of your project and shows the call graph, the CFG with
+It statically analyzes your project and shows the call graph, the CFG with
 liveness, the dominator trees with control and data dependencies, and the
 exploded graph with the program state at each node, as interactive views beside
 the code.
-
-Its **Agent** mode answers questions about your code in your own words, such as
-*why is there no warning in lookup_row?*, with a model of your choice. The agent
-works from the project call graph and the analyzer's own runs, draws each step
-it takes, and cites the steps in its answer: see [Ask the agent](#ask-the-agent).
-
-![Agent mode: a question about lookup_row, the four steps the agent took and its answer, with step 2's cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
-
-*Agent mode on the demo. The steps are real clang results; the answer is from a
-scripted stand-in for the model.*
-
-Consult [Working over SSH](docs/features.md#working-over-ssh) if needed.
 
 ## Quickstart
 
@@ -128,18 +116,6 @@ files, and for one C++ file CTU loads at most eight by default
 The **Exploded graph** tab names the call that was left out and the option that
 changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
 More in [Compare values](docs/features.md#compare-values).
-
-## Ask the agent
-
-The panel's **Agent** mode (or **CSA Inspector: Ask the Agent**) answers a
-question about the function at the cursor (*why is there no warning here?*,
-*where does this call go?*) with a model of your choice: any OpenAI-compatible
-API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
-graph and the analyzer's own runs, one numbered step at a time, draws each step
-(the call graph, the caller's and callee's CFGs joined at the call, the taint
-from step to step, the run's warnings) and cites the steps. Asked to, it adds
-a source, propagation, sanitizer or sink to the taint checker's rules and runs
-it again: [docs/agent.md](docs/agent.md).
 
 ## Documentation
 
