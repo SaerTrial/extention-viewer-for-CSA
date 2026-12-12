@@ -96,11 +96,9 @@ export interface RulesRow {
 /** A function of a taint graph: the analyzed one, or one the analyzer inlined on the way. */
 export interface TaintGraphFunction {
   name: string;
+  /** Where its body is. */
   file: string;
-  /** No CFG when clang gave none (`error` says why). */
-  cfg?: CfgFunction;
-  error?: string;
-  /** The function it was inlined into (an index in `functions`), and the blocks there with the call. */
+  /** The function it was inlined into (an index in `functions`), and the blocks there with the call, when that is the analyzed function. */
   parent?: number;
   callBlocks: number[];
   /** The call that went into it, as clang prints it. */
@@ -111,7 +109,7 @@ export interface TaintGraphFunction {
   onPath: boolean;
 }
 
-/** A taint step placed on a CFG block. */
+/** A taint step, in its function and on its CFG block. */
 export interface TaintGraphStep {
   /** The step's number in the taint model: `from` refers to it. */
   id: number;
@@ -127,6 +125,8 @@ export interface TaintGraphStep {
   /** sink: the warning. */
   message?: string;
   checker?: string;
+  /** stop: why the call does not carry the taint (not inlined: where its body is). */
+  note?: string;
 }
 
 export interface CallRow {
@@ -449,6 +449,19 @@ function taintValues(s: TaintStep): string[] {
 
 const isTaintChecker = (c: string) => /(^|\.)taint(\.|$)/.test(c);
 
+/** Where the bodies of the calls the analyzer did not inline are, by the project index: another file, or nowhere (a library). */
+async function locateBodies(ctx: AgentToolContext, file: string, rows: NotInlinedRow[], signal?: AbortSignal): Promise<void> {
+  const { index } = rows.length ? await ctx.index(signal) : { index: undefined };
+  for (const g of index ? rows : []) {
+    const t = g.callee ? index!.resolveCall(file, g.callee) : undefined;
+    if (t?.kind === 'external') {
+      g.library = true;
+    } else if (t?.kind === 'defined') {
+      g.bodyIn = relPath(ctx.root, t.def.file);
+    }
+  }
+}
+
 /** What a step did to the values it names: tainted them; for a stop, a call not inlined that no rule covers, left them untainted. */
 const taintArrow = (kind: string, values: string[]) => (!values.length ? '' : kind === 'stop' ? ` → untainted: ${values.join(', ')}` : ` → ${values.join(', ')}`);
 
@@ -568,16 +581,7 @@ const runCheckers: AgentTool = {
     }
     const ctu = ctuArg ?? (a.egraphOptions.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true');
     const d = runData(ctx, a, where.fn, checkers, ctu);
-    // Where the bodies of the calls it did not inline are: another file, or nowhere (a library).
-    const { index } = d.notInlined.length ? await ctx.index(signal) : { index: undefined };
-    for (const g of index ? d.notInlined : []) {
-      const t = g.callee ? index!.resolveCall(where.file, g.callee) : undefined;
-      if (t?.kind === 'external') {
-        g.library = true;
-      } else if (t?.kind === 'defined') {
-        g.bodyIn = relPath(ctx.root, t.def.file);
-      }
-    }
+    await locateBodies(ctx, where.file, d.notInlined, signal);
     const w = d.warnings;
     const gaps = d.notInlined.filter((g) => !g.info && !g.library);
     const summary =
@@ -912,7 +916,7 @@ const taintGraph: AgentTool = {
     function: {
       name: 'taint_graph',
       description:
-        "The taint propagation graph of one function: clang's CFG of it and of the functions the analyzer inlined on the way, with each taint step on its block: where the taint starts (source), the calls that carry it on (propagation), where it is cleaned (sanitizer), where it reaches a report (sink), and the calls that do not carry it (not inlined). Runs the analyzer with the taint checker on and the file's taint rules.",
+        "The taint propagation graph of one function: each taint step, in the function it happened in (the analyzed one, or one the analyzer inlined, from another file with CTU) and on its CFG block: where the taint starts (source), the calls that carry it on (propagation), where it is cleaned (sanitizer), where it reaches a report (sink), and the calls that do not carry it (not inlined), with what each step takes the taint from. Runs the analyzer with the taint checker on and the file's taint rules.",
       parameters: {
         type: 'object',
         properties: {
@@ -955,6 +959,8 @@ const taintGraph: AgentTool = {
     const calls = eg.calls;
     const steps = eg.taint?.steps ?? [];
     const run = runData(ctx, a, where.fn, checkers, ctu);
+    // The calls the taint stops at: where their bodies are.
+    await locateBodies(ctx, where.file, run.notInlined.filter((c) => steps.some((t) => t.kind === 'stop' && t.stmt === c.call)), signal);
     const same = relPath(ctx.root, a.file);
     // Where each step is: the frame, and the block of that frame's function, at the step's own program point.
     const places = new Map(steps.map((t) => [t.id, placeOf(calls, t.nodes[0], t.point)]));
@@ -992,60 +998,26 @@ const taintGraph: AgentTool = {
       const callee = f.callee ?? /^([A-Za-z_][\w:~]*)\s*\(/.exec(f.call?.text ?? '')?.[1] ?? '?';
       const t = index?.resolveCall(sources[parent].file, plain(callee));
       let src = { file: sources[parent].file, fn: callee };
-      let shownFile = relPath(ctx.root, src.file);
       if (t?.kind === 'defined') {
-        src = { file: t.def.units.find((u) => path.resolve(u) === path.resolve(t.def.file)) ?? t.def.units[0], fn: t.def.analyzerName };
-        shownFile = relPath(ctx.root, t.def.file);
+        src = { file: t.def.file, fn: t.def.analyzerName };
       } else if (f.body?.file) {
-        const body = path.resolve(a.cwd, f.body.file);
-        // A body in a header is analyzed as part of the file that includes it.
-        src = { file: /\.(c|cc|cpp|cxx|c\+\+|m|mm)$/i.test(body) ? body : sources[parent].file, fn: callee };
-        shownFile = relPath(ctx.root, body);
+        src = { file: path.resolve(a.cwd, f.body.file), fn: callee };
       }
       sources.push(src);
-      functions.push({ name: src.fn, file: shownFile, parent, callBlocks: [], call: f.call?.text, foreign: f.foreign, onPath: through.has(id) || steps.some((x) => frameOf(x) === id) });
+      // Where the call is, when it is in the analyzed function: its block when the path entered the call.
+      const at = f.parent === 0 ? [...new Set(f.enters.map((n) => calls.nodeBlock[n]).filter((b): b is number => b !== undefined))] : [];
+      functions.push({ name: src.fn, file: relPath(ctx.root, src.file), parent, callBlocks: at, call: f.call?.text, foreign: f.foreign, onPath: through.has(id) || steps.some((x) => frameOf(x) === id) });
     }
-    // One CFG a function, however many times it was inlined.
-    const once = new Map<string, Promise<{ cfg?: CfgFunction; error?: string }>>();
-    const cfgOf = (x: { file: string; fn: string }) => {
-      const key = `${x.file}\0${x.fn}`;
-      if (!once.has(key)) {
-        once.set(key, ctx.cfg(x.file, x.fn, signal));
-      }
-      return once.get(key)!;
-    };
-    const cfgs = await Promise.all(sources.map(cfgOf));
-    functions.forEach((f, i) => {
-      if (cfgs[i].cfg) {
-        f.cfg = cfgs[i].cfg;
-      } else {
-        f.error = cfgs[i].error ?? 'clang printed no CFG';
-      }
-    });
-    frames.forEach((id, i) => {
-      const f = functions[i];
-      if (!i || f.parent === undefined) {
-        return;
-      }
-      // Where the call is: the block of the function it was inlined into when the path entered it.
-      const from = frames[f.parent] === 0 ? [...new Set(calls.frames[id].enters.map((n) => calls.nodeBlock[n]).filter((b): b is number => b !== undefined))] : [];
-      const parentCfg = functions[f.parent].cfg;
-      f.callBlocks = from.length ? from : parentCfg ? callBlocks(parentCfg, plain(f.name)) : [];
-    });
     const fnIndex = new Map(frames.map((id, i) => [id, i]));
+    // Why a call does not carry the taint: it was not inlined, and where its body is.
+    const notCarried = (t: TaintStep): string | undefined => {
+      const c = run.notInlined.find((n) => n.call === t.stmt);
+      return !c ? undefined : c.bodyIn ? `not inlined: its body is in ${c.bodyIn}${ctu ? '' : ', and CTU is off'}` : c.library ? 'not inlined: no body in the project' : c.why ? `not inlined: ${c.why}` : undefined;
+    };
     const rows: TaintGraphStep[] = steps.map((t) => {
-      const fr = frameOf(t);
-      const fi = fnIndex.get(fr) ?? -1;
-      const cfg = fi >= 0 ? functions[fi].cfg : undefined;
-      let block = places.get(t.id)?.block;
-      if (block === undefined && cfg && t.at === 'entry') {
-        block = cfg.blocks.find((b) => b.isEntry)?.id;
-      } else if (block === undefined && cfg && t.at === 'exit') {
-        block = cfg.blocks.find((b) => b.isExit)?.id;
-      }
-      if (block !== undefined && !cfg?.blocks.some((b) => b.id === block)) {
-        block = undefined;
-      }
+      const fi = fnIndex.get(frameOf(t)) ?? -1;
+      const block = places.get(t.id)?.block;
+      const note = t.kind === 'stop' ? notCarried(t) : undefined;
       return {
         id: t.id,
         kind: t.kind,
@@ -1057,6 +1029,7 @@ const taintGraph: AgentTool = {
         from: t.from,
         ...(t.message ? { message: t.message } : {}),
         ...(t.checker ? { checker: t.checker } : {}),
+        ...(note ? { note } : {}),
       };
     });
 
@@ -1064,21 +1037,20 @@ const taintGraph: AgentTool = {
     const fnName = (i: number) => (functions[i] ? plain(functions[i].name) : 'a function not drawn');
     const described = functions.map((f, i) =>
       !i
-        ? `${plain(f.name)} (${f.file}${f.cfg ? `, ${f.cfg.blocks.length} blocks` : ''})`
+        ? `${plain(f.name)} (${f.file})`
         : `${plain(f.name)} (${f.file}; inlined${f.foreign ? ' from another file by CTU' : ''}${f.call ? ` at ${f.call}` : ''}` +
           `${f.callBlocks.length ? ` in ${fnName(f.parent!)} ${f.callBlocks.map((b) => 'B' + b).join(', ')}` : ''}${f.onPath ? '; the taint goes through it' : ''})`,
     );
     const lines = [
       `Taint in ${plain(where.fn)} (${same}); checkers: ${checkers.join(', ')}; CTU ${ctu ? 'on' : 'off'}.`,
       ...(run.taintRules ? [rulesLine(run.taintRules)] : []),
-      `Functions drawn: ${described.join('; ')}.`,
-      ...functions.filter((f) => f.error).map((f) => `No CFG for ${plain(f.name)}: ${f.error}.`),
-      rows.length ? 'Taint steps, each on its CFG block:' : 'No taint steps: nothing on the paths explored became tainted. A source rule (add_taint_rule) starts taint at a call.',
+      `Functions: ${described.join('; ')}.`,
+      rows.length ? 'Taint steps, each in its function and on its CFG block:' : 'No taint steps: nothing on the paths explored became tainted. A source rule (add_taint_rule) starts taint at a call.',
       ...rows.map(
         (r, i) =>
           `${i + 1}. ${STEP_WORD[r.kind]} ${r.stmt}${r.loc ? ` at ${r.loc}` : ''}${r.fn >= 0 ? `, in ${fnName(r.fn)}${r.block !== undefined ? ` B${r.block}` : ''}` : ''}` +
           `${r.from.length ? `, from ${r.from.map((x) => num.get(x) ?? '?').join(', ')}` : ''}${taintArrow(r.kind, r.values)}` +
-          `${r.message ? `: ${r.checker ? r.checker + ': ' : ''}${r.message}` : ''}`,
+          `${r.message ? `: ${r.checker ? r.checker + ': ' : ''}${r.message}` : ''}${r.note ? ` (${r.note})` : ''}`,
       ),
       `Warnings: ${run.warnings.length}`,
       ...run.warnings.map((w, i) => `${i + 1}. ${w.checker ?? 'warning'} at ${w.loc}: ${w.message}`),

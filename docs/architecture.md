@@ -359,7 +359,7 @@ its own CFG numbers it). A dump node is a chain of points with one state, so a
 statement, the edge after it and the next block can share a node: `pointPlaces`
 gives the frame and block of each point of such a node, and `placeOf()` the
 place of one point. The agent's taint graph puts a taint step (`TaintStep.point`)
-on its block that way. `blockCoverage()` counts the entry and the exit as reached, the way
+in its function and on its block that way. `blockCoverage()` counts the entry and the exit as reached, the way
 `debug.Stats` does, so both give the same number. For a block that was not
 entered it walks back through unentered predecessors to the reached ones: paths
 that gave up there explain it, else the branch toward it was never taken (or the

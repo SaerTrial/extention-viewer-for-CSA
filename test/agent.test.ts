@@ -476,32 +476,7 @@ describe('agent tools without clang', () => {
     assert.equal(stepView({ n: 2, tool: 'project_index', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1 }).dot, undefined);
   });
 
-  it('draws a taint graph step: each step a row of its block, the call and the return, and the taint from step to step', async () => {
-    const cfg = (text: string) => parseCfgDump(text)[0];
-    const caller = cfg(
-      [
-        'int lookup_row(void)',
-        ' [B2 (ENTRY)]',
-        '   Succs (1): B1',
-        '',
-        ' [B1]',
-        '   1: getenv',
-        '   2: [B1.1] (ImplicitCastExpr, FunctionToPointerDecay, char *(*)(const char *))',
-        '   3: "X"',
-        '   4: [B1.2]([B1.3])',
-        '   5: row_of',
-        '   6: [B1.5] (ImplicitCastExpr, FunctionToPointerDecay, int (*)(int))',
-        '   7: atoi([B1.4])',
-        '   8: [B1.6]([B1.7])',
-        '   9: return table[[B1.8]];',
-        '   Preds (1): B2',
-        '   Succs (1): B0',
-        '',
-        ' [B0 (EXIT)]',
-        '   Preds (1): B1',
-      ].join('\n'),
-    );
-    const callee = cfg(['int row_of(int key)', ' [B2 (ENTRY)]', '   Succs (1): B1', '', ' [B1]', '   1: key', '   2: return [B1.1] * 2;', '   Preds (1): B2', '   Succs (1): B0', '', ' [B0 (EXIT)]', '   Preds (1): B1'].join('\n'));
+  it('draws a taint graph step: a node per step, a box per file, and the taint from step to step', async () => {
     const d: Extract<StepData, { kind: 'taint_graph' }> = {
       kind: 'taint_graph',
       file: 'src/taint_flow.c',
@@ -509,40 +484,55 @@ describe('agent tools without clang', () => {
       checkers: ['core', 'alpha.security.taint.TaintPropagation'],
       ctu: true,
       functions: [
-        { name: 'lookup_row', file: 'src/taint_flow.c', cfg: caller, callBlocks: [], onPath: true },
-        { name: 'row_of', file: 'src/table.c', cfg: callee, parent: 0, callBlocks: [1], call: 'row_of(atoi(s))', foreign: true, onPath: true },
-        { name: 'scale', file: 'src/x.c', error: 'clang printed no CFG', parent: 0, callBlocks: [1], onPath: false },
+        { name: 'lookup_row', file: 'src/taint_flow.c', callBlocks: [], onPath: true },
+        { name: 'row_of', file: 'src/table.c', parent: 0, callBlocks: [1], call: 'row_of(clamp(i))', foreign: true, onPath: true },
+        { name: 'clamp', file: 'src/table.c', parent: 0, callBlocks: [1], call: 'clamp(i)', foreign: true, onPath: true },
       ],
       steps: [
         { id: 0, kind: 'source', stmt: 'getenv("X")', loc: '47:19', values: ['return value'], fn: 0, block: 1, from: [] },
-        { id: 1, kind: 'propagation', stmt: 'key * 2', values: ['return value'], fn: 1, block: 1, from: [0] },
-        { id: 2, kind: 'sink', stmt: 'table[row_of(atoi(s))]', values: ['row_of(atoi(s))'], fn: 0, block: 1, from: [1], message: 'tainted index', checker: 'alpha.security.ArrayBoundV2' },
-        { id: 3, kind: 'stop', stmt: 'opaque(x)', values: ['return value'], fn: -1, from: [2] },
+        { id: 1, kind: 'propagation', stmt: 'atoi(s)', values: ['return value'], fn: 0, block: 1, from: [0] },
+        { id: 2, kind: 'propagation', stmt: 'atoi(k)', values: ['return value'], fn: 2, block: 1, from: [1] },
+        { id: 3, kind: 'sink', stmt: 'table[row_of(clamp(i))]', values: ['row_of(clamp(i))'], fn: 0, block: 1, from: [2], message: 'tainted index', checker: 'alpha.security.ArrayBoundV2' },
+        { id: 4, kind: 'stop', stmt: 'opaque(x)', values: ['return value'], fn: 0, block: 1, from: [3], note: 'not inlined: its body is in src/x.c, and CTU is off' },
+        { id: 5, kind: 'propagation', stmt: 'deep(y)', values: ['return value'], fn: -1, from: [0] },
       ],
       warnings: [],
     };
     const dot = taintGraphDot(d);
-    // The blocks with a step: a red border, a row per step in the colours of its kind.
-    assert.match(dot, /f0B1 \[id="ag-f0-B1",label=<<TABLE BORDER="2" COLOR="#d92d20"/);
-    assert.match(dot, /BGCOLOR="#fee4e2"><FONT COLOR="#b42318"><B>1 · source<\/B> getenv\(&quot;X&quot;\) → return value/);
-    assert.match(dot, /BGCOLOR="#fef0c7"><FONT COLOR="#b54708"><B>2 · propagation<\/B> key \* 2/);
-    assert.match(dot, /<B>3 · sink<\/B> table&#91;row_of\(atoi\(s\)\)&#93; → row_of\(atoi\(s\)\)/);
-    // A step on no block of the graph (fn -1) is in the list, not in the graph.
-    assert.equal(dot.includes('opaque(x)'), false);
-    assert.match(dot, /label="row_of · src\/table\.c · inlined by CTU at row_of\(atoi\(s\)\)"/);
-    assert.match(dot, /f0B1 -> f1B2 \[id="ag-call-1-1",style=dashed,color="#d92d20"/);
-    assert.match(dot, /f1B0 -> f0B1 \[id="ag-return-1-1",style=dashed,color="#d92d20"/);
-    // The taint goes into row_of and back; a function without a CFG is a box that says why.
-    assert.match(dot, /f0B1 -> f1B1 \[id="ag-taint-0",color="#d92d20",fontcolor="#d92d20",penwidth=2,constraint=false,label="return value"\]/);
-    assert.match(dot, /f1B1 -> f0B1 \[id="ag-taint-1"/);
-    assert.match(dot, /f2none \[id="ag-f2-none".*No CFG: clang printed no CFG/);
-    assert.match(dot, /f0B1 -> f2none \[id="ag-call-2-1",style=dashed,color="#1e6fd9"/);
+    // A node per step, in the colours of its kind: what it is, where, the statement, and what it does to which value.
+    assert.match(dot, /\n {4}s0 \[id="ag-tg-s0",label=<<TABLE BORDER="1" COLOR="#b42318" BGCOLOR="#fee4e2"[^\n]*<B>1 · source<\/B><\/FONT>  <FONT COLOR="#667085" POINT-SIZE="9">47:19 · B1<\/FONT>/);
+    assert.match(dot, /s0 \[[^\n]*getenv\(&quot;X&quot;\)[^\n]*taints return value/);
+    assert.match(dot, /s1 \[id="ag-tg-s1",label=<<TABLE BORDER="1" COLOR="#b54708" BGCOLOR="#fef0c7"[^\n]*<B>2 · propagation<\/B>/);
+    assert.match(dot, /s3 \[[^\n]*<B>4 · sink<\/B>[^\n]*table&#91;row_of\(clamp\(i\)\)&#93;[^\n]*tainted: row_of\(clamp\(i\)\)[^\n]*tainted index/);
+    assert.match(dot, /s4 \[[^\n]*BGCOLOR="#f2f4f7"[^\n]*<B>5 · not carried<\/B>[^\n]*untainted: return value[^\n]*not inlined: its body is in src\/x\.c, and CTU is off/);
+    // A box per file: the analyzed function's file, and src/table.c (another file, blue) with a dashed box per function.
+    assert.match(dot, /subgraph cluster_file0 \{\n {4}label="lookup_row · src\/taint_flow\.c";[^\n]*fillcolor="#f4f6f9"/);
+    assert.match(dot, /subgraph cluster_file1 \{\n {4}label="src\/table\.c · another file";[^\n]*fillcolor="#eef4ff"/);
+    assert.match(dot, /subgraph cluster_fn1 \{\n {6}label="row_of · inlined by CTU"; labeljust=l; style="rounded,dashed"/);
+    assert.match(dot, /subgraph cluster_fn2 \{\n {6}label="clamp · inlined by CTU"/);
+    assert.match(dot, /\n {6}s2 \[id="ag-tg-s2"/);
+    // row_of has no step of its own, and the taint goes through it: a node for its call, between the steps around it.
+    assert.match(dot, /\n {6}f1 \[id="ag-tg-f1",label=<<TABLE[^\n]*<B>row_of\(clamp\(i\)\)<\/B>[^\n]*the taint goes through it/);
+    // A step in a function the graph does not draw is outside the boxes.
+    assert.match(dot, /\n {2}s5 \[id="ag-tg-s5"/);
+    // The taint: red from step to step, through row_of; grey and dashed into the call that does not carry it.
+    assert.deepEqual(dot.split('\n').filter((l) => l.includes(' -> ')).map((l) => l.trim()), [
+      's2 -> f1 [id="ag-taint-0"];',
+      'f1 -> s3 [id="ag-taint-1"];',
+      's0 -> s1 [id="ag-taint-2"];',
+      's1 -> s2 [id="ag-taint-3"];',
+      's3 -> s4 [id="ag-taint-4",color="#98a2b3",style=dashed];',
+      's0 -> s5 [id="ag-taint-5"];',
+    ]);
+    assert.match(dot, /edge \[[^\]]*color="#d92d20",penwidth=1\.6/);
+    // row_of's node is beside the step it takes the taint from, so the line goes across into its box.
+    assert.match(dot, /\n {2}\{ rank=same; s2; f1 \}\n\}$/);
     const svg = await layout(dot);
     const ids = svgIds(svg);
-    for (const id of ['ag-f0-B1', 'ag-f1-B1', 'ag-f2-none', 'ag-call-1-1', 'ag-return-1-1', 'ag-taint-0', 'ag-taint-1']) {
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-tg-s3', 'ag-tg-s4', 'ag-tg-s5', 'ag-tg-f1', 'ag-taint-0', 'ag-taint-5']) {
       assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
     }
-    assert.equal(svg.match(/class="cluster"/g)?.length, 3);
+    assert.equal(svg.match(/class="cluster"/g)?.length, 4);
     assert.equal(stepView({ n: 1, tool: 'taint_graph', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1, data: d }).dot, dot);
   });
 
@@ -930,12 +920,17 @@ describe('agent taint tools on the demo', () => {
     assert.deepEqual(d.steps.map((s) => s.from), [[], [0], [1]]);
     assert.equal(d.warnings.length, 0);
     assert.equal(out.summary, '3 taint steps; no sink; it stops at row_of(i).');
-    assert.match(out.text, /\n3\. stops at row_of\(i\) at 49:16, in lookup_row B1, from 2 → untainted: return value\n/);
-    // The page draws it: the three blocks and the taint between them.
-    const ids = svgIds(await layout(stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!));
-    for (const id of ['ag-f0-B4', 'ag-f0-B2', 'ag-f0-B1', 'ag-taint-0', 'ag-taint-1']) {
+    // Why row_of does not carry it: its body is in another file, and CTU is off.
+    assert.equal(d.steps[2].note, 'not inlined: its body is in src/table.c, and CTU is off');
+    assert.match(out.text, /\n3\. stops at row_of\(i\) at 49:16, in lookup_row B1, from 2 → untainted: return value \(not inlined: its body is in src\/table\.c, and CTU is off\)\n/);
+    // The page draws it: the three steps, in one box, and the taint between them.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    const ids = svgIds(await layout(dot));
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-taint-0', 'ag-taint-1']) {
       assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
     }
+    assert.match(dot, /s1 -> s2 \[id="ag-taint-1",color="#98a2b3",style=dashed\]/);
+    assert.equal(dot.includes('cluster_file1'), false);
   });
 
   it('taint_graph: with CTU, row_of comes in from table.c and the taint reaches the sink', async (t: TestContext) => {
@@ -954,12 +949,19 @@ describe('agent taint tools on the demo', () => {
         ['row_of', 'src/table.c', true, true, [1]],
       ],
     );
-    assert.equal(d.functions[1].cfg?.blocks.length, 3);
     assert.deepEqual(where(d), ['source getenv("DEMO_ROW") @lookup_row:B4', 'propagation atoi(s) @lookup_row:B2', 'sink table[row_of(i)] @lookup_row:B1']);
     assert.equal(d.steps[2].checker, 'alpha.security.ArrayBoundV2');
     assert.equal(out.summary, '3 taint steps, through row_of (from src/table.c); it reaches table[row_of(i)] at 49:10.');
     assert.equal(d.warnings.length, 1);
-    assert.match(out.text, /Functions drawn: lookup_row \(src\/taint_flow\.c, 6 blocks\); row_of \(src\/table\.c; inlined from another file by CTU at row_of\(i\) in lookup_row B1; the taint goes through it\)\./);
+    assert.match(out.text, /\nFunctions: lookup_row \(src\/taint_flow\.c\); row_of \(src\/table\.c; inlined from another file by CTU at row_of\(i\) in lookup_row B1; the taint goes through it\)\.\n/);
+    // The page draws row_of in a box of its own, src/table.c's, and the taint goes from atoi(s) through it to the sink.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    assert.match(dot, /subgraph cluster_file1 \{\n {4}label="row_of · inlined by CTU · src\/table\.c";[^\n]*fillcolor="#eef4ff"/);
+    assert.match(dot, /s1 -> f1 \[id="ag-taint-0"\];\n {2}f1 -> s2 \[id="ag-taint-1"\];\n {2}s0 -> s1 \[id="ag-taint-2"\];\n {2}\{ rank=same; s1; f1 \}\n\}$/);
+    const ids = svgIds(await layout(dot));
+    for (const id of ['ag-tg-s0', 'ag-tg-s1', 'ag-tg-s2', 'ag-tg-f1', 'ag-taint-0', 'ag-taint-1', 'ag-taint-2']) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
   });
 
   it('taint_graph: a propagation inside an inlined helper is on the block of the helper', async (t: TestContext) => {
@@ -972,10 +974,15 @@ describe('agent taint tools on the demo', () => {
     const d = data(out.data, 'taint_graph');
     // to_int is inlined at both calls: a frame each, one CFG.
     assert.deepEqual(d.functions.map((f) => [f.name, f.call ?? '', f.onPath]), [['t_sites', '', true], ['to_int', 'to_int(a)', true], ['to_int', 'to_int(b)', true]]);
-    assert.equal(d.functions[1].cfg, d.functions[2].cfg);
     const props = d.steps.filter((s) => s.kind === 'propagation');
     assert.deepEqual(props.map((s) => [s.stmt, s.fn, s.block]), [['atoi(s)', 1, 1], ['atoi(s)', 2, 1]]);
     assert.match(out.text, /propagation atoi\(s\) at 93:43, in to_int B1, from 1 → return value/);
+    // One file, three functions: a dashed box each, the two calls of to_int told apart by the call.
+    const dot = stepView({ n: 1, tool: 'taint_graph', args: {}, title: out.title, subtitle: out.subtitle, summary: out.summary, ok: true, ms: 1, data: d }).dot!;
+    assert.match(dot, /subgraph cluster_file0 \{\n {4}label="src\/flows\.c";/);
+    assert.deepEqual([...dot.matchAll(/subgraph cluster_fn\d+ \{\n\s+label="([^"]*)"/g)].map((m) => m[1]), ['t_sites', 'to_int · inlined at to_int(a)', 'to_int · inlined at to_int(b)']);
+    // opaque is declared in flows.c and defined nowhere: the taint stops there.
+    assert.deepEqual(d.steps.filter((s) => s.kind === 'stop').map((s) => [s.stmt, s.note]), [['opaque(x)', 'not inlined: no body in the project'], ['opaque(y)', 'not inlined: no body in the project']]);
   });
 
   it('add_taint_rule: adds a propagation, points the file at the rules, and the next run carries the taint to the sink', async (t: TestContext) => {

@@ -3773,43 +3773,43 @@
     const d = s.data;
     const num = new Map(d.steps.map((t, i) => [t.id, i + 1]));
     const fnName = (i) => (d.functions[i] ? d.functions[i].name.replace(/\(.*$/, '') : '');
-    const blockOf = (t) => (t.fn >= 0 && t.block !== undefined && d.functions[t.fn] && d.functions[t.fn].cfg ? `ag-f${t.fn}-B${t.block}` : null);
     let view = null;
     const list = el('ol', { class: 'ag-taint ag-tg-steps' });
-    // A step marks its block, and a block its steps; the edges keep their colours: red is the taint.
+    // A step in the list marks its node in the graph, and a node its step; the edges keep their colours: red is the taint.
     const pick = (id, center) => {
-      list.querySelectorAll('li').forEach((li) => li.classList.toggle('selected', li.getAttribute('data-block') === id));
+      list.querySelectorAll('li').forEach((li) => li.classList.toggle('selected', li.getAttribute('data-node') === id));
       if (!view) return;
       view.nodes().forEach((g) => g.classList.toggle('selected', g.id === id));
       if (id && center) view.focus(view.node(id));
     };
-    d.steps.forEach((t) => {
-      const id = blockOf(t);
-      const li = el('li', { 'data-block': id || '', class: id ? 'ag-pick' : '', title: id ? 'Show its block in the graph' : 'Not on a block of the graph' },
+    d.steps.forEach((t, i) => {
+      const id = 'ag-tg-s' + i;
+      const li = el('li', { 'data-node': id, class: 'ag-pick', title: 'Show it in the graph' },
         taintChip(t.kind), ' ', el('span', { class: 'mono' }, t.stmt),
         t.fn >= 0 ? el('span', { class: 'note' }, ` in ${fnName(t.fn)}${t.block !== undefined ? ' B' + t.block : ''}`) : null,
         t.loc ? [' ', locLink(t.loc, d.file)] : null,
         t.from.length ? el('span', { class: 'note' }, ` · from ${t.from.map((x) => num.get(x) || '?').join(', ')}`) : null,
         t.values.length ? el('span', { class: 'note' }, (t.kind === 'stop' ? ' → untainted: ' : ' → ') + t.values.join(', ')) : null,
-        t.message ? el('div', { class: 'ag-tg-msg' }, t.checker ? el('span', { class: 'note' }, t.checker + ': ') : null, t.message) : null);
-      if (id) li.addEventListener('click', () => pick(id, true));
+        t.message ? el('div', { class: 'ag-tg-msg' }, t.checker ? el('span', { class: 'note' }, t.checker + ': ') : null, t.message) : null,
+        t.note ? el('div', { class: 'ag-tg-msg note' }, t.note) : null);
+      li.addEventListener('click', () => pick(id, true));
       list.append(li);
     });
     const fns = d.functions.map((f, i) => el('li', {}, el('span', { class: 'mono' }, f.name.replace(/\(.*$/, '')), ' in ', fileLink(f.file),
-      i ? el('span', { class: 'note' }, ` · inlined${f.foreign ? ' from another file (CTU)' : ''}${f.call ? ' at ' + f.call : ''}${f.onPath ? ' · the taint goes through it' : ''}`) : null,
-      f.error ? el('span', { class: 'warn' }, ` · no CFG: ${f.error}`) : null));
+      i ? el('span', { class: 'note' }, ` · inlined${f.foreign ? ' from another file (CTU)' : ''}${f.call ? ' at ' + f.call : ''}${f.onPath ? ' · the taint goes through it' : ''}`) : null));
     return [
       graphPane(s, { onClick: (id, g, v) => { view = v; pick(id); }, onBlank: (v) => { view = v; pick(null); }, onReady: (v) => { view = v; } }),
       el('div', { class: 'ag-ev-body' },
         el('p', {}, el('span', { class: 'mono' }, d.fn.replace(/\(.*$/, '')), ' in ', fileLink(d.file), ` · CTU ${d.ctu ? 'on' : 'off'}`,
           d.rules ? [' · rules ', fileLink(d.rules.file), d.rules.error ? el('span', { class: 'warn' }, ' (not read)') : ` (${d.rules.rules})`] : ' · no taint rules file'),
-        el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The exploded graph, reports and every view of this function, with the file\'s own options')),
+        el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The CFG, the exploded graph, reports and every view of this function, with the file\'s own options')),
         el('h4', {}, d.steps.length ? `Taint steps (${d.steps.length})` : 'No taint steps'),
         d.steps.length ? list : el('p', { class: 'note' }, 'Nothing on the paths explored became tainted. A source rule starts taint at a call.'),
         d.warnings.length ? [el('h4', {}, `Warnings (${d.warnings.length})`), d.warnings.map((w) => el('div', { class: 'ag-warning' }, locLink(w.loc), ' ', el('b', {}, w.message), w.checker ? el('div', { class: 'note' }, w.checker) : null))] : null,
         d.budgetHit ? el('p', { class: 'note' }, 'A budget ran out: some paths were not explored, and their taint is not here.') : null,
         el('h4', {}, `Functions (${d.functions.length})`), el('ul', { class: 'plain' }, fns),
-        legend([[lgBox('ag-lg-taint', 'Red box'), 'a block with a taint step'], [lgLine('ag-red', 'Red'), 'the taint goes on'], [lgLine('dashed ag-blue', 'Dashed'), 'call and return (red: the taint goes through)'], [lgBox('ag-lg-fn-box', 'Box'), 'one function']])),
+        legend([[lgBox('ag-lg-source', 'Red'), 'source and sink'], [lgBox('ag-lg-prop', 'Orange'), 'propagation'], [lgBox('ag-lg-clean', 'Green'), 'sanitizer'], [lgBox('ag-lg-stop', 'Grey'), 'a call that does not carry the taint'],
+          [lgLine('ag-red', 'Red line'), 'the taint, from step to step'], [lgBox('ag-lg-fn-box', 'Box'), 'a file (blue: another one); dashed, a function in it']])),
     ];
   }
   /** The rule as one line, the words the tool uses: "from [0] to [-1]". */
