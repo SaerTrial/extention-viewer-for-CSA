@@ -18,6 +18,8 @@ CSA Inspector has two halves that talk through VS Code's webview message API:
  └───────────────────────────────┘           │   options.ts  .vscode/csa-inspector.json       │
                                              │   notes.ts    .vscode/csa-inspector-notes.json │
                                              │   analysis.ts  analyze(): runs → facts         │
+                                             │   tuReports.ts  whole-TU reports, presets      │
+                                             │   reportsView.ts  the CSA Reports view         │
                                              │   projectIndex.ts  the project call graph      │
                                              │   ctu.ts ──▶ clang -emit-ast, extdef-mapping   │
                                              │   compileDb.ts  transform.ts  flagRules.ts     │
@@ -36,8 +38,10 @@ binary.
 
 | File | Responsibility |
 | --- | --- |
-| `src/extension.ts` | Activation, commands, `inspect()` (an analysis turned into the panel's model by `panelModel()`), webview message handling, Problems view, caches |
+| `src/extension.ts` | Activation, commands, `inspect()` (an analysis turned into the panel's model by `panelModel()`), webview message handling, Problems view, caches; *Analyze Project* (`analyzeProjectCmd()`) and the commands of the CSA Reports view |
 | `src/analysis.ts` | `analyze()`: the clang runs of one inspection and every fact derived from them, without the panel and without `vscode`. `inspect()` shows its result; anything else that needs the same facts (the agent's tools) calls it too |
+| `src/tuReports.ts` | Reports of a whole TU: `parsePlist()` and `plistReports()` read the plist the TU run writes (each report's function and the [function its analysis starts in](#reports-of-a-whole-tu)), `tuReports()` joins them to the text warnings; `checkerPresets()`, the Checkers tab's one-click sets; the reports file (`loadReports()`, `saveReports()`, `runKey()`, `upToDate()`) and `eachParallel()` for a project run |
+| `src/reportsView.ts` | The CSA Reports view in the Explorer: a `TreeDataProvider` over `.vscode/csa-inspector-reports.json`, by file or by checker, filtered by checker |
 | `src/projectIndex.ts` | The project call graph: clang's call graph of every TU in `compile_commands.json`, joined, with a part per TU cached on disk; `resolveCall()` says which definition a call refers to, see [The project call graph](#the-project-call-graph) |
 | `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
@@ -107,13 +111,17 @@ and `panelModel()` turns an `Analysis` into the `InspectorModel`.
    | CFG, live variables, live expressions, dominators, post-dominators, control dependencies | `-analyzer-checker=debug.DumpX -analyze-function=<fn>`, driver flag `--analyzer-no-default-checks` |
    | Call graph | `-analyzer-checker=debug.DumpCallGraph` (whole TU) |
    | Function list | `-analyzer-display-progress`, driver flag `--analyzer-no-default-checks`: with no checker on, clang names every function it would analyze and explores nothing. The list is the syntax-mode entries, the functions the dumps have a CFG for (not a lambda's call operator) |
-   | Exploded graph | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-dump-egraph=<tmp>.dot -fdiagnostics-print-source-range-info -analyzer-opt-analyze-headers [-trim-egraph] -analyze-function=<fn>` (with `-analyze-function`, analyze-headers only lets the one function be in a header; the ranges say what each report highlights, for the [taint sinks](#taint-steps)) |
-   | Whole file (TU view, CTU on) | `-analyzer-display-progress` with clang's default checkers: its errors say what CTU could not import |
+   | Path-sensitive run of the function | `-analyzer-checker=<path checkers>,debug.Stats -fdiagnostics-print-source-range-info -analyzer-opt-analyze-headers -analyze-function=<fn>`, and with the exploded graph on (`csaInspector.generateExplodedGraph`, or *Generate for this function*) `-analyzer-dump-egraph=<tmp>.dot [-trim-egraph]` (with `-analyze-function`, analyze-headers only lets the one function be in a header; the ranges say what each report highlights, for the [taint sinks](#taint-steps)) |
+   | Whole TU (TU view) | `-analyzer-checker=<path checkers>,debug.Stats -analyzer-display-progress -fdiagnostics-print-source-range-info -analyzer-output=plist-multi-file -o <tmp>.plist`: every function with the file's checkers, for the TU's [reports](#reports-of-a-whole-tu); with CTU on its errors also say what CTU could not import |
 
    The toolchain check runs alongside and is cached per clang path and mtime.
-   Without a function (the TU view) only the call graph and the function list
-   run, and with CTU on the whole-file run. All but the exploded graph and the
-   whole-file run take milliseconds.
+   Without a function (the TU view) the call graph, the function list and the
+   whole-TU run. All but the path-sensitive run and the whole-TU run take
+   milliseconds. The exploded graph is off by default: the function's run then
+   explores and reports, but writes no dump (`AnalysisRequest.egraph` false,
+   `Analysis.egraphOff`), which on a large function is the difference between
+   seconds and a dump of gigabytes cut short by `max-nodes`. The agent's tools
+   always ask for the graph.
 
    One inspection runs at a time (`Inspection` in `extension.ts`). Every clang
    process gets its `AbortSignal`: `cancel` from the panel, *Cancel* in the
@@ -131,7 +139,7 @@ and `panelModel()` turns an `Analysis` into the `InspectorModel`.
 5. **Model.** `dot.ts` writes dot source, the workspace's notes are placed on
    the new views (`resolveNotes()`), everything goes into one `InspectorModel`
    (`panel.ts`), and `InspectorPanel.setModel()` posts it.
-   The exploded graph run (of a file: the whole-file run) is the slow one, so
+   The path-sensitive run (of a file: the whole-TU run) is the slow one, so
    for a function or file that is not on screen yet `analyze()` calls
    `onPartial` once the other runs are in, with an `Analysis` without the
    exploded graph, reports and statistics (`pending`), and the panel gets a
@@ -150,6 +158,43 @@ and `panelModel()` turns an `Analysis` into the `InspectorModel`.
 
 Every command line and its output is kept in the model's `raw` list (Raw tab) and
 printed to the *CSA Inspector* output channel.
+
+### Reports of a whole TU
+
+clang's text output names a report's file, line and checker, not its function,
+and with `-analyzer-output=text` it prints each report's notes in order, but
+only after the whole TU, so the `ANALYZE` lines of `-analyzer-display-progress`
+don't tell either. The TU run therefore asks for `plist-multi-file` (the last
+`-analyzer-output` wins over the `text` that `run()` adds). The plist consumer
+also prints each warning as text, without its notes, and writes the plist that
+`analyzeTu()` reads and deletes. For each diagnostic `plistReports()` takes:
+
+* `issue_context`: the function the bug is in (the declaration of the error
+  node's location context: for a bug inside an inlined callee, the callee; in
+  C++ the unqualified name, `ratio` for `geo::Rect::ratio()`);
+* the function the analysis started in (`entry`): with every event at depth 0
+  the same function; otherwise the caller named by the first depth-1 event
+  `Entered call from 'f'`. That is the function to open: a function clang
+  inlined is not analyzed again on its own (`-analyzer-inlining-mode`), so
+  `-analyze-function=<callee>` would not find the path;
+* the events of `path`, as notes, and `description`, `check_name`, `category`.
+
+`tuReports()` joins the ranges of the text warnings (`-fdiagnostics-print-source-range-info`)
+to them by line, column and checker, and falls back to the text warnings
+without functions when there is no plist. *Inspect* sends `drill` with the
+entry; `matchAnalyzerName()` finds it among the TU's functions (overloads: a
+pick) and `focusReport` selects the same report in the function's Reports tab.
+
+The TU view saves its result under the file in
+`.vscode/csa-inspector-reports.json` (`recordTu()`), and *Analyze Project*
+(`analyzeProjectCmd()`) runs `analyzeTu()` on every TU of
+`compile_commands.json` (or the new and changed ones, or a folder's),
+`csaInspector.projectJobs` at a time (`eachParallel()`), each with its file's
+options and checkers, saving every few seconds; it reads the file again before
+each save, so a TU the panel analyzed meanwhile stays. A TU is up to date
+(`upToDate()`) when its source mtime and `runKey()` (a hash of the clang, the
+checkers and the file's options) are those of its last run without an error.
+The CSA Reports view (`reportsView.ts`) reads the file.
 
 ### Compare values
 
@@ -667,11 +712,12 @@ opens the definition's file. With no index yet, it offers to build one.
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
+| `.vscode/csa-inspector-reports.json` | the TU view, *Analyze Project* | per workspace-relative file: the reports of its last whole-TU run (each with its function, entry and path), the checkers, source mtime, run key, time and error; the CSA Reports view shows it, see [Reports of a whole TU](#reports-of-a-whole-tu) |
 | `.vscode/csa-agent/sessions/*.json` | Agent mode, `csa-agent.sh` | agent sessions: questions, steps, answers, and the conversation to continue it; never the key, see [agent.md](agent.md#sessions) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
 | workspace storage `project-index/<hash of the compile_commands.json path>/units/*.json`, `db/compile_commands.json` | *Build Project Call Graph Index*, a double-click on a dashed call graph node | the [project call graph](#the-project-call-graph): a part per TU, and the adapted commands `clang-extdef-mapping` read |
-| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed; the one of the graph on screen is kept until the next) and throwaway plists, removed on deactivate |
+| OS temp dir `csa-inspector-*/` | `ClangRunner` | the exploded graph dot file of a run (deleted once parsed; the one of the graph on screen is kept until the next), the plist of a whole-TU run (deleted once read) and throwaway plists, removed on deactivate |
 | VS Code global state `csaInspector.layout` | webview (`saveLayout`) | panel sizes per tab, and which sections of the Options tab are open |
 | VS Code secret storage `csaInspector.agent.apiKey:<origin>` | *Set Agent API Key…* | the agent's API key for one origin |
 
@@ -683,7 +729,7 @@ Host → webview:
 | --- | --- |
 | `loading` | the run in progress: `text` (what is opening), `step`, `since` (ms) and, while a large dump is read, `percent` |
 | `cancelled` | the run was cancelled or failed: nothing more follows |
-| `model` | the whole `InspectorModel`; with `pending`, the slow run (exploded graph, or the whole file with CTU) is still going and a model with `completes` follows |
+| `model` | the whole `InspectorModel`; with `pending`, the slow run (the function's path-sensitive run, or the whole TU) is still going and a model with `completes` follows. `egraphOff`: the function was analyzed without its exploded graph; `focusReport`: the report to select (opened from a TU's report) |
 | `options` | a fresh `OptionsModel` after a save |
 | `setupImported` | an imported option setup, fitted to this clang and project, for the Options form (scope, set, what was left out or kept) |
 | `tab` | switch to a tab |
@@ -707,10 +753,12 @@ Host → webview:
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
-tab; a callee with no body in this TU opens in the file the project call graph says has it), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
+tab and with `focusReport`; a callee with no body in this TU opens in the file the project call graph says has it), `openTu` (the
+whole TU of the file on screen), `egraphOnce` (re-run the function on screen with its exploded graph, kept for its re-runs),
+`setEgraphDefault` (turn `csaInspector.generateExplodedGraph` on or off), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
-`setTrim`, `setPathCheckers`, `copyExprInspectionSnippet`,
+`setTrim`, `setPathCheckers` (`scope: 'defaults'`: the project defaults, and the file's own list goes), `copyExprInspectionSnippet`,
 `compareOption` (option and values to compare), `z3check` (the report node to ask clang's Z3 about),
 `compareSolvers` (explore the function on screen with the other solver), `cancelSolvers`, `setSolver` (the solver to save for this file
 and re-run with; `compare`: compare again after it), `setFileOption` (save one value

@@ -631,3 +631,7 @@ select.ag-field { color: var(--vscode-dropdown-foreground, var(--vscode-input-fo
 .taint-fix { margin-top: 2px; font-family: var(--vscode-font-family); }
 .taint-rule-table tr.taint-rule-add select { opacity: .85; }
 .taint-rule-table tr.taint-rule-add td { border-bottom: none; }
+
+/* Checkers tab: one-click presets. The one the list matches is marked. */
+.toolbar.presets { margin: 4px 0 8px; align-items: center; gap: 4px; }
+.toolbar.presets button.on { box-shadow: inset 0 0 0 1px var(--vscode-focusBorder, #1e6fd9); color: var(--vscode-textLink-foreground); font-weight: 600; }

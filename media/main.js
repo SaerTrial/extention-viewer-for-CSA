@@ -543,17 +543,25 @@
   const NEEDS_PATHS = ['egraph', 'reports', 'checkers'];
   function pendingPane(m) {
     const p = m.pending;
+    if (!m.functionName) {
+      return el('div', { class: 'pane' }, p.cancelled
+        ? [el('p', {}, 'The analysis of the TU was cancelled, so there are no reports. The call graph is complete.'), el('div', { class: 'toolbar' }, rerunButton())]
+        : [el('p', {}, 'clang is analyzing every function of the TU with the checkers ', el('span', { class: 'pending-since note' }, busySeconds(p)), '. The reports show here when it is done; the call graph is ready.'),
+          el('p', { class: 'note' }, 'Checkers: ', el('span', { class: 'mono' }, (m.pathCheckers || []).join(', ')), '. A large TU can take minutes. Change the checkers in the Checkers tab.'),
+          el('div', { class: 'toolbar' }, btn('Cancel', () => post({ type: 'cancel' }), '', 'Stop clang. The call graph stays.'))]);
+    }
     return el('div', { class: 'pane' }, p.cancelled
       ? [el('p', {}, 'The exploded-graph run was cancelled, so this tab is empty. The CFG, Liveness and Dominators tabs are complete.'),
         el('div', { class: 'toolbar' }, rerunButton())]
-      : [el('p', {}, 'clang is still exploring paths ', el('span', { class: 'pending-since note' }, busySeconds(p)), '. This tab fills in when it is done. The CFG, Liveness and Dominators tabs are ready.'),
+      : [el('p', {}, 'clang is still exploring paths ', el('span', { class: 'pending-since note' }, busySeconds(p)), '. This tab fills in when it is done. The CFG, Liveness and Dominators tabs are ready.',
+          m.egraphOff ? ' The exploded graph is not generated (off by default), so this is the analysis with the checkers only.' : ''),
         el('div', { class: 'toolbar' }, btn('Cancel', () => post({ type: 'cancel' }), '', 'Stop clang. The tabs that are ready stay.'))]);
   }
 
   function tabsNav(m) {
+    // The reports are what a user looks for first; the exploded graph's node count says little (and is often cut by the budget).
     const counts = {
       reports: (m.reports || []).length,
-      egraph: m.egraph ? m.egraph.nodeCount : 0,
       callgraph: m.functions.length,
       checkers: m.egraph ? m.egraph.actors.length : 0,
       debug: m.catalog ? m.catalog.debug.filter((d) => d.inThisClang).length : 0,
@@ -562,8 +570,9 @@
     return el('nav', { class: 'tabs' },
       TABS.map(([id, label]) =>
         el('button', { class: S.tab === id ? 'active' : '', onclick: () => { S.tab = id; render(); } },
-          label, m.pending && !m.pending.cancelled && m.functionName && NEEDS_PATHS.includes(id) ? el('span', { class: 'count running', title: 'clang is still exploring paths' }, '…')
+          label, m.pending && !m.pending.cancelled && (m.functionName ? NEEDS_PATHS.includes(id) : id === 'reports') ? el('span', { class: 'count running', title: m.functionName ? 'clang is still exploring paths' : 'clang is analyzing every function of the TU' }, '…')
             : counts[id] ? el('span', { class: 'count' }, `(${counts[id]})`) : null,
+          id === 'egraph' && m.functionName && m.egraphOff ? el('span', { class: 'count', title: 'Exploded graph generation is off (csaInspector.generateExplodedGraph): the tab generates one on request' }, '(off)') : null,
           id === 'options' ? el('span', { id: 'tab-options-dot', class: 'dot', title: 'Unsaved changes', style: optionsDirty() ? '' : 'display:none' }, '●') : null),
       ),
     );
@@ -605,12 +614,18 @@
       }, `${st.totalBlocks} blocks · ${st.unreachableBlocks} not reached · ${st.budgetHit ? why.join(', ') : 'within budget'}`));
     }
     if (m.pending && m.functionName) {
-      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'The exploded graph, the reports and debug.Stats come from the path-sensitive run' },
-        m.pending.cancelled ? 'exploded graph: cancelled' : 'exploded graph: running…'));
+      const what = m.egraphOff ? 'reports' : 'exploded graph';
+      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: (m.egraphOff ? 'The reports' : 'The exploded graph, the reports') + ' and debug.Stats come from the path-sensitive run' },
+        m.pending.cancelled ? what + ': cancelled' : what + ': running…'));
     } else if (m.pending) {
-      // A file with CTU on: clang analyzes all of it, to say what the importer could not bring in.
-      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'With CTU on, clang analyzes the whole file to say what it could not import from other files' },
-        m.pending.cancelled ? 'CTU imports: not checked' : 'CTU imports: checking…'));
+      // A TU: clang analyzes every function with the checkers, for the reports.
+      header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'clang analyzes every function of the TU with the checkers of the Checkers tab' },
+        m.pending.cancelled ? 'TU analysis: cancelled' : 'analyzing the TU…'));
+    }
+    if (!m.functionName && !m.pending) {
+      const n = (m.reports || []).length;
+      header.append(el('span', { class: 'badge clickable ' + (n ? 'warn' : 'good'), title: 'Reports of every function of this TU, with the checkers of the Checkers tab. Click for the list.', onclick: () => { S.tab = 'reports'; render(); } },
+        `${n} report${n === 1 ? '' : 's'} in ${m.functions.length} function${m.functions.length === 1 ? '' : 's'}`));
     }
     const dropped = droppedReports(m);
     if (dropped.length) {
@@ -629,20 +644,22 @@
         onclick: () => { S.tab = 'options'; render(); },
       }, 'clang: ' + toolchainCount(tc)));
     }
-    header.append(
+    add(header,
       btn('Pick function…', () => post({ type: 'pickFunction' })),
-      btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json'),
+      m.functionName ? btn('Whole TU', () => post({ type: 'openTu' }), '', 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports') : null,
+      btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json: its reports first'),
       rerunButton(),
     );
     const nav = tabsNav(m);
     const main = el('main', {});
-    const needsFn = ['cfg', 'liveness', 'dominators', 'egraph', 'reports', 'checkers'];
+    // A TU has its reports and its checkers; the views of one function need the function.
+    const needsFn = ['cfg', 'liveness', 'dominators', 'egraph'];
     if (!m.functionName && needsFn.includes(S.tab)) {
       main.append(el('div', { class: 'pane' },
         el('p', { class: 'note' }, 'No function selected. Double-click a function in the call graph, or pick one:'),
         functionList(m),
       ));
-    } else if (m.pending && NEEDS_PATHS.includes(S.tab)) {
+    } else if (m.pending && NEEDS_PATHS.includes(S.tab) && (m.functionName || S.tab === 'reports')) {
       main.append(pendingPane(m));
     } else {
       const fn = { callgraph: tabCallGraph, cfg: tabCfg, liveness: tabLiveness, dominators: tabDominators, egraph: tabEGraph, reports: tabReports, checkers: tabCheckers, debug: tabDebug, notes: tabNotes, options: tabOptions, raw: tabRaw }[S.tab] || tabCallGraph;
@@ -1215,6 +1232,17 @@
   // ---------- Exploded graph ----------
   function tabEGraph(m) {
     const eg = m.egraph;
+    if (!eg && m.egraphOff) {
+      const n = (m.reports || []).length;
+      return el('div', { class: 'pane' },
+        el('h3', {}, 'Exploded graph generation is off'),
+        el('p', {}, 'The function was analyzed with its checkers, but clang wrote no exploded graph: on a large function the dump is slow and huge, or cut short by the node budget (max-nodes). ',
+          n ? [link(`${n} report${n === 1 ? '' : 's'}`, () => { S.tab = 'reports'; render(); }), ' and '] : 'The reports and ', 'debug.Stats are in; the CFG, Liveness and Dominators tabs need no graph.'),
+        el('div', { class: 'toolbar' },
+          btn('Generate for this function', () => post({ type: 'egraphOnce' }), 'primary', 'Re-run this function with -analyzer-dump-egraph. Its re-runs keep the graph until another function is opened.'),
+          btn('Always generate', () => post({ type: 'setEgraphDefault', value: true }), '', 'Turn csaInspector.generateExplodedGraph on: every function opened gets its exploded graph')),
+        el('p', { class: 'note' }, 'Without the graph, the checker timelines (Checkers tab), taint steps, block coverage, calls not inlined and the Z3 tools are not available.'));
+    }
     if (!eg) return el('div', { class: 'pane' }, el('p', { class: 'warn' }, m.egraphUnavailable || 'No exploded graph was written (the function may not have been analyzed path-sensitively). See the Raw tab.'));
     const byId = new Map(eg.nodes.map((n) => [n.id, n]));
     const preds = new Map();
@@ -1902,6 +1930,8 @@
           focusOptions.map((o) => el('option', { value: o.name, selected: o.name === S.focusActor || undefined }, focusText(o))))),
       el('label', { title: 'Re-run with -trim-egraph: keep only the paths that lead to bug reports' },
         el('input', { type: 'checkbox', checked: eg.trimmed || undefined, onchange: (e) => post({ type: 'setTrim', value: e.target.checked }) }), ' only paths to reports'),
+      m.egraphDefault ? el('label', { title: 'csaInspector.generateExplodedGraph is on: every function opened gets its exploded graph. Untick to generate one only when asked.' },
+        el('input', { type: 'checkbox', checked: true, onchange: () => post({ type: 'setEgraphDefault', value: false }) }), ' generate for every function') : null,
       reportNodes.length ? reportPicker : null,
       nGaps ? el('span', { class: 'badge warn clickable', title: 'Calls the analyzer never inlined in this graph: their results are unknown values. Click for the list, with the reason and the option that changes it.',
         onclick: () => { S.egList = 'calls'; S.egCallFilter = 'gaps'; S.egFilter = ''; render(); } }, `${nGaps} call${nGaps === 1 ? '' : 's'} not inlined`) : null,
@@ -2054,7 +2084,11 @@
     const side = el('div', { class: 'side' });
     const list = el('div', { class: 'pane' });
     const st = m.stats || [];
+    const tu = !m.functionName;
     S.report.idx = Math.min(S.report.idx, Math.max(0, reports.length - 1));
+    // The function a TU report is opened in: where its analysis starts (a callee inlined into it is not analyzed alone).
+    const openFn = (r) => post({ type: 'drill', name: r.entry || r.function, functions: m.functions, tab: 'reports', focusReport: { line: r.line, column: r.column, checker: r.checker } });
+    const fnOf = (r) => r.entry && r.function && r.entry !== r.function ? `${r.function} ← ${r.entry}` : r.entry || r.function || '';
 
     const showReport = () => {
       side.innerHTML = '';
@@ -2063,7 +2097,7 @@
         add(side, el('p', { class: 'note' }, 'No reports for this function. Enable checkers in the Checkers tab, or add clang_analyzer_* calls (Debug checkers tab → debug.ExprInspection).'));
         return;
       }
-      const node = findReportNode(m, r);
+      const node = tu ? null : findReportNode(m, r);
       const step = (i) => {
         S.report.step = i;
         const n = r.path[i];
@@ -2073,11 +2107,14 @@
       add(side,
         el('h3', {}, r.message),
         el('div', { class: 'note mono' }, r.checker || r.severity, ' · ', link(locText(r), () => reveal(r))),
+        tu && (r.entry || r.function) ? el('p', { class: 'note' }, 'In ', el('b', { class: 'mono' }, r.function || r.entry),
+          r.entry && r.entry !== r.function ? [', inlined into ', el('b', { class: 'mono' }, r.entry), ', where the analysis of this path starts'] : null, '.') : null,
         el('div', { class: 'actions' },
+          tu && (r.entry || r.function) ? btn('Inspect ' + (r.entry || r.function), () => openFn(r), 'primary', 'Open the function in the Inspector: its CFG, liveness, dominators and this report (exploded graph on request)') : null,
           btn('◀ Prev step', () => step(Math.max(0, S.report.step - 1)), '', 'Previous step of the bug path (moves the editor)'),
-          btn('Next step ▶', () => step(Math.min(r.path.length - 1, S.report.step + 1)), 'primary', 'Next step of the bug path (moves the editor)'),
-          node ? btn('Show in exploded graph', () => gotoReportNode(m, node.id, r.checker), '', 'Select the node that emitted this report and highlight a path to it from the root') :
-            el('span', { class: 'note', title: 'No node with has_report on this line (graph trimmed, too large, or report not path-sensitive)' }, 'no report node found'),
+          btn('Next step ▶', () => step(Math.min(r.path.length - 1, S.report.step + 1)), tu ? '' : 'primary', 'Next step of the bug path (moves the editor)'),
+          tu ? null : node ? btn('Show in exploded graph', () => gotoReportNode(m, node.id, r.checker), '', 'Select the node that emitted this report and highlight a path to it from the root') :
+            el('span', { class: 'note', title: m.egraphOff ? 'The exploded graph is not generated (Exploded graph tab: Generate for this function)' : 'No node with has_report on this line (graph trimmed, too large, or report not path-sensitive)' }, m.egraphOff ? 'no exploded graph' : 'no report node found'),
         ),
         el('h4', {}, r.path.length ? `Bug path (${r.path.length} steps)` : 'No path notes'),
         el('ol', { class: 'steps mono' }, r.path.map((n, i) =>
@@ -2089,17 +2126,22 @@
     const byChecker = new Map();
     for (const r of reports) byChecker.set(r.checker || r.severity, (byChecker.get(r.checker || r.severity) || 0) + 1);
     add(list,
-      el('p', { class: 'note' }, 'Reports from the path-sensitive run, each with the path the analyzer took to it. They are also in the Problems view, with the path as related information.'),
+      tu
+        ? el('p', { class: 'note' }, 'Reports of every function of this TU, from one run with the checkers of the ', link('Checkers tab', () => { S.tab = 'checkers'; render(); }),
+            ' (no exploded graph). Pick a report, then ', el('b', {}, 'Inspect'), ' its function for the CFG, liveness and the rest. They are also in the Problems view and in the CSA Reports view of the Explorer.')
+        : el('p', { class: 'note' }, 'Reports from the path-sensitive run, each with the path the analyzer took to it. They are also in the Problems view, with the path as related information.'),
       byChecker.size ? el('div', { class: 'toolbar' }, [...byChecker].map(([k, v]) => el('span', { class: 'badge' }, `${k}: ${v}`))) : null,
       reports.length
         ? el('table', { class: 'reports' },
-            el('tr', {}, el('th', {}, 'Location'), el('th', {}, 'Message'), el('th', {}, 'Checker'), el('th', {}, 'Steps')),
-            reports.map((r, i) => el('tr', { class: i === S.report.idx ? 'sel' : '', onclick: () => { S.report = { idx: i, step: -1 }; render(); } },
+            el('tr', {}, el('th', {}, 'Location'), tu ? el('th', {}, 'Function') : null, el('th', {}, 'Message'), el('th', {}, 'Checker'), el('th', {}, 'Steps'), tu ? el('th', {}, '') : null),
+            reports.map((r, i) => el('tr', { class: i === S.report.idx ? 'sel' : '', onclick: () => { S.report = { idx: i, step: -1 }; render(); }, ondblclick: tu && (r.entry || r.function) ? () => openFn(r) : undefined },
               el('td', { class: 'mono' }, locText(r)),
+              tu ? el('td', { class: 'mono', title: r.entry && r.entry !== r.function ? `The bug is in ${r.function}; the analysis that found it starts in ${r.entry}` : '' }, fnOf(r)) : null,
               el('td', { class: 'mono' }, r.message),
               el('td', { class: 'mono note' }, r.checker || ''),
-              el('td', { class: 'mono note' }, String(r.path.length)))))
-        : el('p', {}, 'No reports.'),
+              el('td', { class: 'mono note' }, String(r.path.length)),
+              tu ? el('td', {}, r.entry || r.function ? btn('Inspect', (e) => { e.stopPropagation(); openFn(r); }, 'small', 'Open ' + (r.entry || r.function) + ' in the Inspector') : null) : null)))
+        : el('p', {}, tu ? ['No reports in this TU with these checkers. Try a preset in the ', link('Checkers tab', () => { S.tab = 'checkers'; render(); }), '.'] : 'No reports.'),
       droppedReports(m).length ? [el('h3', {}, `Found but not emitted (${droppedReports(m).length})`),
         el('p', { class: 'note' }, 'A node of the exploded graph carries the report, but clang printed no warning for it.'),
         el('table', { class: 'reports' },
@@ -2108,10 +2150,12 @@
             el('td', { class: 'mono' }, d.loc ? link(locText(d.loc), (e) => { e.stopPropagation(); reveal(d.loc); }) : '—'),
             el('td', { class: 'mono note' }, d.checker || ''),
             el('td', { class: 'eg-why' }, d.text, fixButtons(d.fixes, 'reports')))))] : null,
-      st.length ? [el('h3', {}, 'Analysis statistics (debug.Stats)'),
+      // Of a TU only the functions the analyzer gave up on: the rest were explored within budget.
+      (tu ? st.filter((x) => x.budgetHit) : st).length ? [el('h3', {}, tu ? `Functions cut short by the budget (${st.filter((x) => x.budgetHit).length} of the ${st.length} analyzed on their own, debug.Stats)` : 'Analysis statistics (debug.Stats)'),
+        tu ? el('p', { class: 'note' }, 'The analyzer stopped exploring some paths of these functions, so a bug there can go unreported. Options such as max-nodes or -analyzer-max-loop change that (Options tab).') : null,
         el('table', {}, el('tr', {}, el('th', {}, 'Function'), el('th', {}, 'CFG blocks'), el('th', {}, 'Not reached'), el('th', {}, 'Budget'), el('th', {}, 'Gave up at')),
-          st.map((x) => el('tr', {},
-            el('td', { class: 'mono' }, x.function), el('td', {}, String(x.totalBlocks)), el('td', {}, String(x.unreachableBlocks)),
+          (tu ? st.filter((x) => x.budgetHit) : st).map((x) => el('tr', {},
+            el('td', { class: 'mono' }, tu ? link(x.function, () => post({ type: 'drill', name: x.function, functions: m.functions, tab: 'cfg' })) : x.function), el('td', {}, String(x.totalBlocks)), el('td', {}, String(x.unreachableBlocks)),
             el('td', { class: x.budgetHit ? 'warn' : '' }, [!x.emptyWorkList ? 'max-nodes ran out' : null, x.exhausted ? 'block visit limit' : null].filter(Boolean).join(', ') || 'ok'),
             el('td', { class: 'mono' }, x.sinkPoints.length ? x.sinkPoints.map((p) => [link(locText(p), () => reveal(p)), ' ']) : '—'))))] : null,
       (m.printStates || []).length ? [el('h3', {}, `clang_analyzer_printState() output (${m.printStates.length})`),
@@ -2277,18 +2321,34 @@
     // the list under the field is not rebuilt, so it keeps its scroll position.
     const chips = el('div', { class: 'chips' });
     const actions = el('div', { class: 'toolbar', style: 'margin-top:6px' });
+    const presetBar = el('div', { class: 'toolbar presets' });
     const picker = checkerPicker(all, draft, new Set([...neverRun].map(checkerPackage)), () => paint());
+    const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+    // A preset replaces the checkers one click: the debug ones already there stay (debug.Stats, debug.ExprInspection).
+    const applyPreset = (p) => {
+      const keep = draft.filter((c) => c.startsWith('debug.'));
+      draft.splice(0, draft.length, ...p.checkers, ...keep.filter((c) => !p.checkers.includes(c)));
+      picker.sync();
+      paint();
+    };
     function paint() {
       const changed = JSON.stringify(draft) !== JSON.stringify(m.pathCheckers);
+      const presets = (m.catalog && m.catalog.presets) || [];
+      presetBar.innerHTML = '';
+      add(presetBar, presets.length ? el('span', { class: 'note' }, 'Presets:') : null,
+        presets.map((p) => btn(p.label, () => applyPreset(p), sameSet(draft.filter((c) => !c.startsWith('debug.')), p.checkers) ? 'small on' : 'small', p.description + '\n\n' + p.checkers.join(', '))));
       chips.innerHTML = '';
       add(chips, draft.map((c) =>
         el('span', { class: 'chip mono' }, c, c === 'debug.Stats'
           ? el('span', { class: 'note', title: 'Added automatically; turn off with csaInspector.collectStats' }, ' auto')
           : el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(draft.indexOf(c), 1); picker.sync(); paint(); } }, '×'))));
       actions.innerHTML = '';
+      const list = draft.filter((c) => c !== 'debug.Stats');
       add(actions,
-        btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: draft.filter((c) => c !== 'debug.Stats'), tab: 'checkers' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
-        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Use csaInspector.pathSensitiveCheckers again'));
+        btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: list, tab: m.functionName ? 'checkers' : 'reports' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
+        btn('Save for the project & re-run', () => { post({ type: 'setPathCheckers', checkers: list, scope: 'defaults', tab: m.functionName ? 'checkers' : 'reports' }); S.checkerDraft = null; }, '',
+          'Every file without a list of its own uses these checkers (the project defaults in .vscode/csa-inspector.json): a project run, the TU view, each function. This file\'s own list goes.'),
+        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Drop this file\'s list: the project defaults, else csaInspector.pathSensitiveCheckers'));
     }
     paint();
 
@@ -2316,18 +2376,25 @@
         actor.events.length > 400 ? el('p', { class: 'note' }, `${actor.events.length - 400} more events not shown.`) : null,
       );
     } else {
-      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph.' : (m.egraphUnavailable || 'No exploded graph for this function.')),
+      add(timeline, el('p', { class: 'note' }, !m.functionName ? 'A TU has no exploded graph: the timeline of each checker is on a function, with its exploded graph.'
+          : m.egraph ? 'No checker left a trace in this exploded graph.'
+            : m.egraphOff ? ['The exploded graph is not generated, so there is no timeline. ', link('Generate it for this function', () => post({ type: 'egraphOnce' })), '.']
+              : (m.egraphUnavailable || 'No exploded graph for this function.')),
         m.pathCheckers.some((c) => /taint/i.test(c)) || (m.taintRules && m.taintRules.applied) ? taintRulesSection(m) : null);
     }
 
     const left = el('div', { class: 'pane narrow' },
-      el('h3', {}, 'Checkers in the path-sensitive run'),
+      el('h3', {}, m.functionName ? 'Checkers in the path-sensitive run' : 'Checkers of the TU run'),
+      el('p', { class: 'note' }, 'clang\'s default checkers (core, unix, deadcode, …) always run too. ',
+        m.defaultCheckers ? ['Project defaults: ', el('span', { class: 'mono' }, m.defaultCheckers.join(', ')), '.'] : null),
+      presetBar,
       chips,
       picker.node,
       actions,
-      el('h3', {}, 'What each checker did'),
-      el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages'),
-      actors.length ? el('table', {},
+      m.functionName ? null : el('p', { class: 'note' }, 'What each checker did, step by step, needs a function and its exploded graph: open one from the Reports tab.'),
+      m.functionName ? el('h3', {}, 'What each checker did') : null,
+      m.functionName ? el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages') : null,
+      !m.functionName ? null : actors.length ? el('table', {},
         el('tr', {}, el('th', {}, 'Checker'), el('th', {}, '●'), el('th', {}, '◆'), el('th', {}, 'Reports')),
         actors.map((a) => el('tr', { class: a.name === S.actorSel ? 'sel' : '', onclick: () => { S.actorSel = a.name; render(); } },
           el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
@@ -4044,6 +4111,13 @@
       if (opened && opened.tab) S.tab = opened.tab;
       if (!completes) S.opening = null;
       if (msg.model.focus && !completes) applyNoteFocus(msg.model.focus.tab, msg.model.focus.key);
+      // Opened from a report of the TU: that report is the one selected, once the reports are in.
+      const fr = msg.model.focusReport;
+      if (fr && !msg.model.pending) {
+        const reps = msg.model.reports || [];
+        const i = [reps.findIndex((r) => r.line === fr.line && r.checker === fr.checker && (!fr.column || r.column === fr.column)), reps.findIndex((r) => r.line === fr.line && r.checker === fr.checker), reps.findIndex((r) => r.line === fr.line)].find((x) => x >= 0);
+        if (i !== undefined) S.report = { idx: i, step: -1 };
+      }
       if (!S.layoutLoaded) {
         S.layout = Object.assign({}, msg.model.layout || {}, S.layout);
         S.layoutLoaded = true;

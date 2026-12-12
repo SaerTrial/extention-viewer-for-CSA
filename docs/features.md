@@ -1,6 +1,7 @@
 # Features
 
 * [Opening a translation unit](#opening-a-translation-unit)
+* [Reports first: a whole TU, or the project](#reports-first-a-whole-tu-or-the-project)
 * [Views](#views)
 * [Understanding what a checker does](#understanding-what-a-checker-does)
 * [Re-running and comparing](#re-running-and-comparing)
@@ -28,8 +29,10 @@ Options tab says so.
 
 | Command | |
 | --- | --- |
-| **CSA Inspector: Open Translation Unit from compile_commands.json…** | pick a TU and open its call graph |
-| **CSA Inspector: Show Call Graph of File** | the call graph of the current file |
+| **CSA Inspector: Open Translation Unit from compile_commands.json…** | pick a TU and open its [reports](#reports-first-a-whole-tu-or-the-project) |
+| **CSA Inspector: Analyze This File (whole TU: reports)** (editor context menu) | every function of the current file with its checkers: the [reports](#reports-first-a-whole-tu-or-the-project), then a function |
+| **CSA Inspector: Analyze Project (every TU in compile_commands.json)** | every TU, or the new and changed ones, or a folder's, into the [CSA Reports view](#the-project-the-csa-reports-view) |
+| **CSA Inspector: Show Call Graph of File** | the call graph of the current file (and its reports) |
 | **CSA Inspector: Inspect Function at Cursor** (`Cmd+Alt+I` / `Ctrl+Alt+I`, editor context menu) | all views of the function around the cursor |
 | **CSA Inspector: Inspect Function…** | pick from the functions the analyzer would analyze |
 | **CSA Inspector: Use an Existing compile_commands.json…** | pick one: a transformed one, CMake's, CI's, another machine's |
@@ -39,6 +42,60 @@ The panel opens as a tab in the editor group of the code. Drag its tab to
 another editor group and it stays there: another function, a re-run or a new
 option never moves it, and a new panel opens in the group the last one was in,
 also after the window was reloaded.
+
+## Reports first: a whole TU, or the project
+
+In a large project (FFmpeg, the kernel) a TU has hundreds of functions, and
+opening them one by one to find the one with a report takes long. So the
+Inspector starts from what the checkers report, for a file or for the whole
+project, and a function comes after.
+
+### A whole TU
+
+**Analyze This File (whole TU: reports)**, or *Whole TU* in the panel's header,
+runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
+every function, no exploded graph), and the panel opens on the **Reports** tab:
+each report with its location, its function, its checker and its bug path. The
+header counts them (*3 reports in 15 functions*), and the Problems view gets
+them too. *Open Translation Unit from compile_commands.json…* opens a TU this
+way.
+
+![Reports of gzread.c with the Security preset: an overflow in gz_read, inlined into gzgetc_, a division by zero in gzfread and an out of bound access in gzungetc; the side pane has the bug path and Inspect gzgetc_](images/tu-reports.png)
+
+*Inspect* (or a double-click on the row) opens the function in the Inspector
+with that report selected: its CFG, liveness and dominators, and the exploded
+graph [on request](#exploded-graph). It opens the function the analysis
+*starts* in. A bug inside a function clang inlined is reported in the callee,
+but the callee is not analyzed again on its own, so its own analysis would not
+find the path: *gz_read ← gzgetc_* says the bug is in `gz_read`, reached from
+`gzgetc_`, and *Inspect* opens `gzgetc_`.
+
+Under the reports, *Functions cut short by the budget* lists the functions
+`debug.Stats` says the analyzer gave up on (`max-nodes`, the block visit limit):
+a bug there can go unreported, and the Options tab changes the limits. The
+call graph of the TU shows at once; the reports follow when clang is done, which
+for a large TU takes a while (FFmpeg's `libavfilter/avfiltergraph.c`: 13 s with
+clang's defaults).
+
+### The project: the CSA Reports view
+
+**Analyze Project** runs the same on every TU of `compile_commands.json`, as
+many at a time as the machine has CPUs (`csaInspector.projectJobs`), each with
+its own file's options and checkers. It asks which TUs: every file, the files
+that are new or changed since their last run (source, checkers or options), or
+the files under the active editor's folder. A notification counts the TUs done
+and the reports found, with *Cancel*. The 32 `libavfilter/af_a*.c` and
+`avfiltergraph.c` of FFmpeg take 20 s on 4 CPUs.
+
+The reports go to the **CSA Reports** view in the Explorer: one row per TU (its
+count, or why clang failed on it), then its reports. Click a report to go to its
+line; its ▶ (*Inspect Function*) opens the function its analysis starts in, and
+a TU's *Open TU in the Inspector* opens its reports in the panel. The view's
+toolbar runs *Analyze Project*, groups the reports by file or by checker, and
+filters them by checker. Each TU the panel analyzes as a whole lands there too.
+
+The results are kept in `.vscode/csa-inspector-reports.json`, so they are there
+after a reload, and *New or changed files* skips what is up to date.
 
 ### Making compile_commands.json
 
@@ -128,9 +185,10 @@ until then, and zoom and selection stay as they are when the rest arrives. A
 re-run of the function on screen keeps its views until the new ones are
 complete.
 
-A file's call graph shows at once too. With CTU on, clang then analyzes the
-whole file to say what it could not import; the header reads *CTU imports:
-checking…* meanwhile.
+A file's call graph shows at once too. Then clang analyzes every function of the
+file with its checkers for the [reports](#a-whole-tu); the header reads
+*analyzing the TU…* and the Reports tab *…* meanwhile. With CTU on, the same run
+says what CTU could not import.
 
 A bar at the bottom of the panel names the step that is running and how long
 it has taken, with *Cancel*. A run of more than 1.5 s also shows as a notification at
@@ -281,7 +339,21 @@ filter, and draws the slice of the one you pick.
 
 ### Exploded graph
 
-`-analyzer-dump-egraph` from the path-sensitive run. Click a node to see its
+`-analyzer-dump-egraph` from the path-sensitive run. It is **off by default**:
+on a large function the dump is slow and huge, or the node budget cuts it
+short, and the CFG, liveness and the reports don't need it. The function is
+still analyzed with its checkers, so the Reports tab and `debug.Stats` are
+there, and the tab reads *Exploded graph (off)*. In the tab, *Generate for this
+function* re-runs it with the graph (and its re-runs keep it), and *Always
+generate* turns `csaInspector.generateExplodedGraph` on; the tab's *generate for
+every function* box turns it off again. The checker timelines, taint steps,
+block coverage, calls not inlined and the Z3 tools come from the graph.
+
+![The Exploded graph tab of fill_buffer with the graph off: the reports and debug.Stats are in, Generate for this function and Always generate](images/egraph-off.png)
+
+The tab title has no node count; the Reports tab counts the reports.
+
+Click a node to see its Click a node to see its
 program points and the full program state (store, environment, constraints,
 dynamic types, checker data) as a collapsible tree. A row in the node list
 selects its node and centers it; double-clicking a node in the graph also jumps
@@ -603,12 +675,29 @@ terminal. The same goes to the *CSA Inspector* output channel.
 
 ## Understanding what a checker does
 
-* **Checkers tab.** Choose the checkers that run with the exploded graph for this
-  file. Click the field (or *Browse*) for the list of every stable, alpha and
+* **Checkers tab.** Choose the checkers of the path-sensitive runs for this file
+  (a function's, and the [whole TU's](#a-whole-tu)). clang's default checkers
+  (core, unix, deadcode, …) run as well. A **preset** sets a common list in one
+  click:
+
+  | Preset | Checkers |
+  | --- | --- |
+  | *Clang defaults* | what `clang --analyze` runs by default: `core`, `apiModeling`, `unix`, `deadcode`, `cplusplus`, the two nullability checkers and the quiet `security.insecureAPI` ones |
+  | *Security* | the defaults, `security` without the checkers that flag every `strcpy`, `rand` or `memcpy`, taint (`optin.taint` where this clang has it; `alpha.security` has it in older ones), `alpha.security` (array bounds, return pointer range…), `alpha.unix.cstring`, `alpha.core.CastSize` and `alpha.core.PointerArithm` |
+  | *Everything (incl. alpha)* | every package of this clang but `debug`: slow, and alpha checkers report false positives |
+
+  A preset keeps the `debug.*` checkers already in the list, and only lists
+  what this clang has. The preset the list matches is marked.
+
+  ![Checkers tab of the TU taint_flow.c with the Security preset: the presets above the list, and the buttons to save for the file or the project](images/checker-presets.png)
+
+  Or click the field (or *Browse*) for the list of every stable, alpha and
   developer checker of your clang, grouped by package, each with clang's
   description. Tick the ones to run, or a package's own box for all of it
-  (`unix`), then *Save for this file & re-run*. Typing in the field filters the
-  list by name and description.
+  (`unix`). Typing in the field filters the list by name and description. Then
+  *Save for this file & re-run*, or *Save for the project & re-run*: the
+  project defaults in `.vscode/csa-inspector.json`, which every file without a
+  list of its own uses (a project run too), and this file's own list goes.
 
   ![Checkers tab with the list of checkers open on the unix package](images/checker-list.png)
 
@@ -620,8 +709,10 @@ terminal. The same goes to the *CSA Inspector* output channel.
   With the taint checker selected, [**Taint propagation**](#taint-propagation)
   lists its steps from a source to a sink.
 * **Reports tab.** Every report with its bug path. *Next step* / *Prev step* move
-  the editor along the path. *Show in exploded graph* selects the node that
-  emitted the report and highlights a path to it from the root. The Problems view
+  the editor along the path. *Show in exploded graph* (once the graph is
+  generated) selects the node that emitted the report and highlights a path to
+  it from the root. Of a [whole TU](#a-whole-tu), each report names its function
+  and has *Inspect*. The Problems view
   gets the same path as related information. Below the reports are the
   `debug.Stats` numbers and any `clang_analyzer_printState()` output as a state
   tree.
@@ -1151,13 +1242,15 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.clangPath` | *(found)* | clang to run, or its LLVM folder (on the remote host under Remote-SSH); empty: [found on the machine](#which-clang). The Toolchain section's *clang* field sets it |
 | `csaInspector.compileCommandsPath` | *(search)* | path to `compile_commands.json` |
 | `csaInspector.extraArgs` | `[]` | extra driver flags for every run |
-| `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers for the exploded-graph run |
+| `csaInspector.pathSensitiveCheckers` | `["core","debug.ExprInspection"]` | checkers of the path-sensitive runs (a function's, a whole TU's), on top of clang's defaults, when neither the file nor the project defaults list their own |
+| `csaInspector.generateExplodedGraph` | `false` | dump the exploded graph of every function opened; off, the Exploded graph tab generates one when asked |
 | `csaInspector.trimExplodedGraph` | `false` | pass `-trim-egraph` (also a toggle in the Exploded graph tab) |
-| `csaInspector.collectStats` | `true` | add `debug.Stats` to the exploded-graph run |
+| `csaInspector.collectStats` | `true` | add `debug.Stats` to the path-sensitive runs |
 | `csaInspector.maxExplodedGraphNodes` | `2000` | above this, show the node list only |
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
 | `csaInspector.timeoutSeconds` | `120` | per clang run |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |
+| `csaInspector.projectJobs` | `0` (CPUs) | parallel clang runs for *Analyze Project* |
 | `csaInspector.agent.*` | | the agent's model API, step limit and timeout: see [agent.md](agent.md#settings) |

@@ -961,6 +961,12 @@ export interface BugReport {
   ranges?: DiagnosticRange[];
   /** Path notes in order; with -analyzer-output=text the last one repeats the message at the bug location. */
   path: Diagnostic[];
+  /** Of a whole-TU run (its plist): the function the bug is in (unqualified in C++). */
+  function?: string;
+  /** Of a whole-TU run: the top-level function the analysis started in, to open the report in (the caller when the bug is in an inlined callee). */
+  entry?: string;
+  /** The plist's category (Logic error, Memory error, Security…). */
+  category?: string;
 }
 
 /** Group a flat diagnostics list: each warning/error owns the notes that follow it. */
