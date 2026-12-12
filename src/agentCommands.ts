@@ -7,8 +7,8 @@ import * as vscode from 'vscode';
 import type { ClangRunner, FileOptions } from './clangRunner';
 import { stepView, type AgentStepView } from './agent/evidence';
 import { DEFAULT_MAX_STEPS, runAgent, type AgentRun, type AgentScope } from './agent/loop';
-import type { ProviderConfig } from './agent/provider';
-import { addTurn, listSessions, newSession, plainUrl, readSession, saveSession, type AgentSession, type AgentTurn, type SessionSummary } from './agent/sessions';
+import { listModels, type ProviderConfig } from './agent/provider';
+import { addTurn, deleteSession, listSessions, newSession, plainUrl, readSession, saveSession, type AgentSession, type AgentTurn, type SessionSummary } from './agent/sessions';
 import type { AgentToolContext } from './agent/tools';
 import { formatEnd, formatStep } from './agent/transcript';
 import { workspaceContext } from './agent/workspace';
@@ -66,6 +66,20 @@ export interface AgentViewState {
   error?: string;
   /** The panel sizes the page saved, for a page that has had no inspection yet. */
   layout?: Record<string, unknown>;
+  /** What the settings of Agent mode show. Never the key: only whether one is kept for the base URL's origin. */
+  settings: AgentSettingsView;
+}
+
+export interface AgentSettingsView {
+  baseUrl: string;
+  model: string;
+  /** A key is kept for the origin of baseUrl. */
+  hasKey: boolean;
+  /** A server on this machine: it may take no key. */
+  local: boolean;
+  maxSteps: number;
+  maxTokens: number;
+  timeoutSeconds: number;
 }
 
 const SECTION = 'csaInspector.agent';
@@ -170,47 +184,6 @@ async function askKey(h: AgentHost, baseUrl: string): Promise<void> {
   vscode.window.showInformationMessage(`CSA Inspector: the API key for ${origin} is saved.`);
 }
 
-/**
- * The Model button of Agent mode: what is missing first; once all is set, a
- * menu to change the model, the API or its key.
- */
-async function setup(h: AgentHost): Promise<void> {
-  const c = config();
-  const baseUrl = c.get<string>('baseUrl', '').trim();
-  const model = c.get<string>('model', '').trim();
-  const name = secretName(baseUrl);
-  const hasKey = !!name && !!(await h.context.secrets.get(name));
-  if (!name || !model || (!hasKey && !isLocal(baseUrl))) {
-    await setApiKey(h);
-    return;
-  }
-  const origin = new URL(baseUrl).origin;
-  const items: (vscode.QuickPickItem & { run: () => Thenable<unknown> })[] = [
-    { label: 'Use another model', description: model, run: () => askSetting('model') },
-    {
-      label: 'Use another API',
-      description: plainUrl(baseUrl),
-      detail: 'Another OpenAI-compatible base URL, its model, and a key for it',
-      run: async () => {
-        const url = await askSetting('baseUrl');
-        if (!url) {
-          return;
-        }
-        await askSetting('model');
-        const n = secretName(url);
-        if (n && !(await h.context.secrets.get(n)) && !isLocal(url)) {
-          await askKey(h, url);
-        }
-      },
-    },
-    { label: hasKey ? 'Replace the API key' : 'Set an API key', description: origin, run: () => askKey(h, baseUrl) },
-    ...(hasKey ? [{ label: 'Remove the API key', description: origin, run: () => clearApiKey(h) }] : []),
-    { label: 'All agent settings…', run: () => vscode.commands.executeCommand('workbench.action.openSettings', SECTION) },
-  ];
-  const pick = await vscode.window.showQuickPick(items, { title: 'CSA Inspector agent', placeHolder: `${model} at ${origin}` });
-  await pick?.run();
-}
-
 async function clearApiKey(h: AgentHost): Promise<void> {
   const baseUrl = config().get<string>('baseUrl', '').trim();
   const name = secretName(baseUrl);
@@ -220,6 +193,94 @@ async function clearApiKey(h: AgentHost): Promise<void> {
   }
   await h.context.secrets.delete(name);
   vscode.window.showInformationMessage(`CSA Inspector: the API key for ${new URL(baseUrl).origin} is removed.`);
+}
+
+async function settingsView(h: AgentHost): Promise<AgentSettingsView> {
+  const c = config();
+  const baseUrl = c.get<string>('baseUrl', '').trim();
+  const name = secretName(baseUrl);
+  return {
+    baseUrl,
+    model: c.get<string>('model', '').trim(),
+    hasKey: !!name && !!(await h.context.secrets.get(name)),
+    local: isLocal(baseUrl),
+    maxSteps: c.get<number>('maxSteps', DEFAULT_MAX_STEPS),
+    maxTokens: c.get<number>('maxTokens', 0),
+    timeoutSeconds: c.get<number>('timeoutSeconds', 120),
+  };
+}
+
+/** A setting written where it is set now: the workspace's, when it has one, else the user's. */
+async function writeSetting(key: string, value: unknown): Promise<void> {
+  const c = config();
+  const where = c.inspect(key)?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+  if (c.get(key) !== value) {
+    await c.update(key, value, where);
+  }
+}
+
+const whole = (v: unknown, min: number, max: number): number | undefined => {
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  return typeof n === 'number' && Number.isInteger(n) && n >= min && n <= max ? n : undefined;
+};
+
+/** The settings form of Agent mode: what is wrong with it, or nothing once it is saved. */
+async function saveSettings(h: AgentHost, msg: Record<string, unknown>): Promise<string | undefined> {
+  const baseUrl = typeof msg.baseUrl === 'string' ? msg.baseUrl.trim() : '';
+  const model = typeof msg.model === 'string' ? msg.model.trim() : '';
+  const apiKey = typeof msg.apiKey === 'string' ? msg.apiKey.trim() : '';
+  const name = secretName(baseUrl);
+  if (!name) {
+    return 'The base URL must be an http:// or https:// URL, such as https://api.deepseek.com.';
+  }
+  if (!model) {
+    return 'Choose a model, or type its name as the API names it.';
+  }
+  const maxSteps = whole(msg.maxSteps, 1, 40);
+  const maxTokens = whole(msg.maxTokens, 0, 1_000_000);
+  const timeoutSeconds = whole(msg.timeoutSeconds, 10, 3600);
+  if (maxSteps === undefined) {
+    return 'Max steps is a whole number from 1 to 40.';
+  }
+  if (maxTokens === undefined) {
+    return 'Max tokens is a whole number, 0 to leave it to the API.';
+  }
+  if (timeoutSeconds === undefined) {
+    return 'The timeout is a whole number of seconds, from 10 to 3600.';
+  }
+  if (!apiKey && !isLocal(baseUrl) && !(await h.context.secrets.get(name))) {
+    return `Paste the API key for ${new URL(baseUrl).origin}.`;
+  }
+  await writeSetting('baseUrl', baseUrl);
+  await writeSetting('model', model);
+  await writeSetting('maxSteps', maxSteps);
+  await writeSetting('maxTokens', maxTokens);
+  await writeSetting('timeoutSeconds', timeoutSeconds);
+  if (apiKey) {
+    await h.context.secrets.store(name, apiKey);
+  }
+  return undefined;
+}
+
+/** The models the API at a base URL offers, with the key typed into the form or the one kept for its origin. */
+async function modelsFor(h: AgentHost, msg: Record<string, unknown>): Promise<{ models?: string[]; error?: string; hasKey: boolean; local: boolean }> {
+  const baseUrl = typeof msg.baseUrl === 'string' ? msg.baseUrl.trim() : '';
+  const name = secretName(baseUrl);
+  if (!name) {
+    return { error: 'Type an http:// or https:// base URL first.', hasKey: false, local: false };
+  }
+  const saved = await h.context.secrets.get(name);
+  const typed = typeof msg.apiKey === 'string' ? msg.apiKey.trim() : '';
+  const local = isLocal(baseUrl);
+  const apiKey = typed || saved;
+  if (!apiKey && !local) {
+    return { error: `Paste the API key for ${new URL(baseUrl).origin} to list its models.`, hasKey: false, local };
+  }
+  try {
+    return { models: await listModels({ baseUrl, apiKey, timeoutMs: 15_000 }), hasKey: !!saved, local };
+  } catch (e) {
+    return { error: (e as Error).message, hasKey: !!saved, local };
+  }
 }
 
 /** The model API from the settings and the secret storage, or what is missing. */
@@ -308,6 +369,7 @@ export async function agentViewState(h: AgentHost): Promise<AgentViewState> {
     running: live && { question: live.question, scope: live.scope, steps: live.steps, status: live.status, firstStep: live.firstStep },
     error: lastError,
     layout: h.layout(),
+    settings: await settingsView(h),
   };
 }
 
@@ -473,11 +535,42 @@ export async function onAgentMessage(msg: { type: string; [k: string]: unknown }
     case 'agentOpen':
       await openSession(h, String(msg.id ?? ''));
       break;
-    case 'agentSetup':
-      await setup(h);
-      lastError = undefined;
+    case 'agentSaveSettings': {
+      const error = await saveSettings(h, msg);
+      h.postToPanel(error ? { type: 'agentSettingsError', error } : { type: 'agentSettingsSaved' });
+      if (!error) {
+        lastError = undefined;
+      }
       await sendState(h);
       break;
+    }
+    case 'agentModels': {
+      const r = await modelsFor(h, msg);
+      h.postToPanel({ type: 'agentModels', request: msg.request, ...r });
+      break;
+    }
+    case 'agentRemoveKey': {
+      const name = secretName(config().get<string>('baseUrl', '').trim());
+      if (name) {
+        await h.context.secrets.delete(name);
+      }
+      await sendState(h);
+      break;
+    }
+    case 'agentDelete': {
+      const id = String(msg.id ?? '');
+      const r = root();
+      if (live && current?.session.id === id) {
+        lastError = 'The agent is answering in this session: stop it first.';
+      } else if (r && deleteSession(r, id)) {
+        lastError = undefined;
+        if (current?.session.id === id) {
+          current = undefined;
+        }
+      }
+      await sendState(h);
+      break;
+    }
     case 'agentReveal':
       await reveal(root(), String(msg.file ?? ''), Number(msg.line) || 1, Number(msg.column) || 1);
       break;

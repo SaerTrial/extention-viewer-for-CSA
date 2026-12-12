@@ -219,7 +219,7 @@
         "csaInspector.agent.baseUrl": {
           "type": "string",
           "default": "",
-          "description": "Base URL of the agent's model API: an OpenAI-compatible chat completions API such as https://api.openai.com/v1, https://api.deepseek.com or https://api.moonshot.ai/v1. The key is not a setting: the Model button of Agent mode, or CSA Inspector: Set Agent API Key, keeps it in VS Code's secret storage."
+          "description": "Base URL of the agent's model API: an OpenAI-compatible chat completions API such as https://api.openai.com/v1, https://api.deepseek.com or https://api.moonshot.ai/v1. The key is not a setting: the settings of Agent mode, or CSA Inspector: Set Agent API Key, keep it in VS Code's secret storage."
         },
         "csaInspector.agent.model": {
           "type": "string",

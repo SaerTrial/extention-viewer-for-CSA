@@ -127,6 +127,18 @@ export function readSession(root: string, id: string): AgentSession | undefined 
   }
 }
 
+/** Removes a session's file. False when there was none. */
+export function deleteSession(root: string, id: string): boolean {
+  const file = path.join(sessionsDir(root), `${path.basename(id)}.json`);
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    return false;
+  }
+  summaries.delete(file);
+  return true;
+}
+
 export interface SessionSummary {
   id: string;
   title: string;

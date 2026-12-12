@@ -31,15 +31,25 @@ illustration from a scripted stand-in for the model, as each model words its own
 
 1. Open Agent mode: **CSA Inspector: Ask the Agent** (also in the editor's
    context menu), or the **Agent** switch next to the panel's title.
-2. **Set up…** asks for the API's base URL and the model
-   (`csaInspector.agent.baseUrl` and `csaInspector.agent.model`), then for the
-   key. Once they are set, the **Model** button under the question box changes
-   the model, the API or the key. **CSA Inspector: Set Agent API Key…** does the
+2. **Set up…** (later, the **⚙ model** button in the header) opens the agent's
+   settings:
+   * **Provider** fills in the base URL of OpenAI, DeepSeek, Kimi or a local
+     server; any other OpenAI-compatible URL can be typed into **Base URL**.
+   * **API key**: paste it once. With a key kept, leave the field empty to keep
+     it, or *Remove it*.
+   * **Model**: the models the API lists (`GET /models`), or *Another model* to
+     type a name. *Refresh* asks the API again, with the key in the field if
+     one was typed.
+   * **Limits**: max steps, max tokens and the timeout of a request.
+
+   **Save** writes the base URL, the model and the limits to your settings
+   (`csaInspector.agent.*`). **CSA Inspector: Set Agent API Key…** asks for the
    same from the command palette.
 3. The key goes to VS Code's secret storage (the system keychain), never to a
    settings file. It is kept for the base URL's origin (`https://api.deepseek.com`)
    and sent only there: point the base URL at another provider and the agent
-   asks for that provider's key. **Clear Agent API Key** removes it.
+   asks for that provider's key. The page never gets a key back, only whether
+   one is kept. **Clear Agent API Key** removes it too.
 4. A server on this machine (`localhost`, `127.0.0.1`) needs no key.
 
 Under Remote-SSH the agent runs on the SSH host, next to clang, and the requests
@@ -51,6 +61,7 @@ Agent mode has three columns:
 
 * **Sessions**, on the left: *+ New session*, a search, and the sessions of this
   workspace, today's first. A click opens one: the next question continues it.
+  The **×** of a session deletes it and its file, after you confirm.
   *Hide sessions* in the header gives the space back (a narrow panel starts
   without them).
 * **The conversation**, in the middle. Type the question and press **Send**
@@ -188,4 +199,5 @@ refuse it), and `max_tokens` only when `csaInspector.agent.maxTokens` is set
 | `csaInspector.agent.timeoutSeconds` | `120` | per request to the model API |
 | `csaInspector.agent.maxTokens` | `0` (not sent) | `max_tokens` of each request |
 
-The key is not a setting: see [Setting it up](#setting-it-up).
+The agent's settings dialog writes them all (see [Setting it up](#setting-it-up)).
+The key is not a setting: it is in VS Code's secret storage.

@@ -691,10 +691,12 @@ Host → webview:
 | `notes` | every note, placed on the views on screen, after a change |
 | `focus` | select a node on a tab (opening a note) |
 | `mode` | `inspector` or `agent`: the mode to show (*Ask the Agent* opens Agent mode; a model shows the Inspector) |
-| `agent` | the whole `AgentViewState`: whether a model API is set, the scope, the sessions, the current session with its steps (each with its `dot`), the question being answered |
+| `agent` | the whole `AgentViewState`: whether a model API is set, the settings (with `hasKey`, never the key), the scope, the sessions, the current session with its steps (each with its `dot`), the question being answered |
 | `agentStep` | a step of the question being answered, as it ends |
 | `agentProgress` | what the agent is doing now (*Step 3: run_checkers lookup_row…*) |
 | `agentScope` | the default scope moved (the cursor went to another function) |
+| `agentModels` | the models an API lists, or why they could not be listed, and whether a key is kept for its origin (never the key) |
+| `agentSettingsSaved`, `agentSettingsError` | the settings dialog was saved, or what is wrong with it |
 
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
@@ -710,9 +712,12 @@ text deletes), `deleteNote`, `openNote`, `openNotesJson`,
 `saveLayout` (panel sizes and the open sections of the Options tab, kept in the
 extension's global state and sent back in every model as `layout`).
 Agent mode: `agentState` (send the state), `agentAsk` (question and scope),
-`agentStop`, `agentNew`, `agentOpen` (a session id), `agentSetup` (the Model
-button), `agentReveal` (a file relative to the workspace, line, column),
-`agentInspect` (open a function in the Inspector).
+`agentStop`, `agentNew`, `agentOpen` (a session id), `agentDelete` (a session
+id), `agentReveal` (a file relative to the workspace, line, column),
+`agentInspect` (open a function in the Inspector); the settings dialog:
+`agentModels` (base URL and the key typed, if any: list the API's models),
+`agentSaveSettings` (base URL, model, the key typed, the limits),
+`agentRemoveKey` (the key of the saved base URL's origin).
 
 The page's HTML also carries `window.__csaHost`: the stamp (size and time of
 `out/src/extension.js` and `media/main.js`) from when this window loaded the

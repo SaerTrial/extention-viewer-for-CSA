@@ -64,7 +64,7 @@
     // The panel shows the Inspector (the tabs) or the Agent.
     mode: 'inspector',
     // Agent mode: what the extension sent (agentCommands.ts), the step on the right, the question being typed.
-    agent: { state: null, sel: null, draft: '', scope: null, search: '' },
+    agent: { state: null, sel: null, draft: '', scope: null, search: '', confirmDelete: null },
   };
 
   const TABS = [
@@ -3062,6 +3062,7 @@
   function setMode(mode) {
     if (S.mode === mode) return;
     S.mode = mode;
+    if (mode !== 'agent') closeSettings();
     if (mode === 'agent') post({ type: 'agentState' });
     render();
   }
@@ -3203,7 +3204,7 @@
       t.answer ? el('div', { class: 'ag-answer' }, mdBlocks(t.answer), evidenceLinks(t)) : null,
       t.stopped === 'max-steps' ? el('p', { class: 'note' }, 'The step limit was reached: the answer rests on the steps so far.') : null,
       t.stopped === 'aborted' ? el('p', { class: 'note' }, 'Stopped.') : null,
-      t.stopped === 'error' ? el('div', { class: 'alert error' }, el('span', {}, 'No answer: ' + (t.error || 'the model API failed') + '. '), /\b40[13]\b/.test(t.error || '') ? link('Set the API key…', () => post({ type: 'agentSetup' })) : null) : null,
+      t.stopped === 'error' ? el('div', { class: 'alert error' }, el('span', {}, 'No answer: ' + (t.error || 'the model API failed') + '. '), /\b40[13]\b/.test(t.error || '') ? link('Check the API key…', openSettings) : null) : null,
       el('div', { class: 'ag-meta note' }, tail));
   }
   function runningView(r) {
@@ -3217,7 +3218,7 @@
       el('h3', {}, 'Connect a model'),
       el('p', {}, st.setup || 'The agent needs a model API.'),
       el('p', { class: 'note' }, 'Any OpenAI-compatible API works: OpenAI, DeepSeek, Kimi, or a server on this machine. The key stays in VS Code\'s secret storage and goes only to that API, with your question and what the tools find in your code.'),
-      btn('Set up…', () => post({ type: 'agentSetup' }), 'primary', 'Base URL, model and API key'));
+      btn('Set up…', openSettings, 'primary', 'Base URL, API key and model'));
   }
   function introCard(st) {
     const fn = st.scope && st.scope.fn;
@@ -3267,8 +3268,6 @@
     return el('div', { class: 'ag-composer' }, st && st.session && !st.session.continues && st.configured && !running ? el('p', { class: 'note ag-switch' }, `This session was asked of ${st.session.model}: a question now starts a new session with ${st.model}.`) : null,
       ta,
       el('div', { class: 'ag-controls' },
-        el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Model'),
-          btn(st && st.model ? st.model : 'Set up…', () => post({ type: 'agentSetup' }), 'ag-model', st && st.origin ? `${st.model} at ${st.origin}: change the model, the API or its key` : 'Set up the model API')),
         el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Scope'), scopeSelect(st)),
         el('span', { class: 'ag-grow' }),
         el('span', { class: 'ag-ctl' }, el('span', { class: 'note ag-keys' }, '⌘/Ctrl+Enter'),
@@ -3283,9 +3282,17 @@
     const list = all.filter((x) => !q || x.title.toLowerCase().includes(q) || (x.file || '').toLowerCase().includes(q) || (x.fn || '').toLowerCase().includes(q));
     const today = new Date().toDateString();
     const busy = !!(st && st.running);
-    const item = (x) => el('div', { class: 'ag-session' + (x.current ? ' current' : '') + (busy ? ' busy' : ''), title: busy ? 'The agent is answering: stop it to open another session' : x.title, onclick: () => { if (busy || x.current) return; S.agent.sel = null; post({ type: 'agentOpen', id: x.id }); } },
-      el('div', { class: 'ag-session-title' }, x.title),
-      el('div', { class: 'note' }, [x.file || x.fn || 'project', `${x.steps} step${x.steps === 1 ? '' : 's'}`].join(' · ')));
+    const meta = (x) => el('div', { class: 'note' }, [x.file || x.fn || 'project', `${x.steps} step${x.steps === 1 ? '' : 's'}`].join(' · '));
+    const item = (x) => S.agent.confirmDelete === x.id
+      ? el('div', { class: 'ag-session confirm' + (x.current ? ' current' : '') },
+        el('div', { class: 'ag-session-title' }, x.title), meta(x),
+        el('div', { class: 'ag-confirm' },
+          el('span', {}, 'Delete this session?'),
+          btn('Delete', () => { S.agent.confirmDelete = null; post({ type: 'agentDelete', id: x.id }); }, 'danger', 'Its file in .vscode/csa-agent/sessions goes too'),
+          btn('Cancel', () => { S.agent.confirmDelete = null; repaintSessions(); })))
+      : el('div', { class: 'ag-session' + (x.current ? ' current' : '') + (busy ? ' busy' : ''), title: busy ? 'The agent is answering: stop it to open another session' : x.title, onclick: () => { if (busy || x.current) return; S.agent.sel = null; post({ type: 'agentOpen', id: x.id }); } },
+        busy && x.current ? null : el('button', { class: 'ag-del', title: 'Delete this session', onclick: (e) => { e.stopPropagation(); S.agent.confirmDelete = x.id; repaintSessions(); } }, '×'),
+        el('div', { class: 'ag-session-title' }, x.title), meta(x));
     const todays = list.filter((x) => new Date(x.updated).toDateString() === today);
     const older = list.filter((x) => new Date(x.updated).toDateString() !== today);
     return el('div', { class: 'ag-session-list' },
@@ -3293,13 +3300,149 @@
       older.length ? [el('h4', {}, 'Earlier'), older.map(item)] : null,
       !list.length ? el('p', { class: 'note' }, q ? 'No session matches.' : 'No sessions yet. Each question you ask is kept here.') : null);
   }
+  function repaintSessions() {
+    const l = app.querySelector('.ag-session-list');
+    if (l) l.replaceWith(sessionsList(S.agent.state));
+  }
   function sessionsColumn(st) {
     const col = el('div', { class: 'ag-sessions' },
       el('button', { class: 'ag-new', disabled: (st && st.running) || undefined, title: 'The next question starts a new session', onclick: () => { S.agent.sel = null; post({ type: 'agentNew' }); } }, '+ New session'),
       el('input', { type: 'text', class: 'ag-search', placeholder: 'Search sessions', value: S.agent.search,
-        oninput: (e) => { S.agent.search = e.target.value; const l = col.querySelector('.ag-session-list'); if (l) l.replaceWith(sessionsList(S.agent.state)); } }),
+        oninput: (e) => { S.agent.search = e.target.value; repaintSessions(); } }),
       sessionsList(st));
     return col;
+  }
+
+  // ----- Agent settings: the model API, its key, the model, the limits -----
+  // A dialog over Agent mode, outside #app, so that a state that comes in meanwhile keeps what is typed.
+  // The key goes to the extension once, on Save (or to list the models of an API not saved yet); it never comes back.
+  const PRESETS = [['OpenAI', 'https://api.openai.com/v1'], ['DeepSeek', 'https://api.deepseek.com'], ['Kimi', 'https://api.moonshot.ai/v1'], ['Local server', 'http://localhost:8080/v1']];
+  let settingsBox = null;
+  let modelsRequest = 0;
+  const originOf = (url) => { try { const u = new URL(String(url).trim()); return /^https?:$/.test(u.protocol) ? u.origin : ''; } catch (e) { return ''; } };
+  const isLocalUrl = (url) => { try { return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(new URL(String(url).trim()).hostname); } catch (e) { return false; } };
+  function settingsKeys(e) {
+    if (e.key === 'Escape' && settingsBox) { e.preventDefault(); e.stopPropagation(); closeSettings(); }
+  }
+  function closeSettings() {
+    if (!settingsBox) return;
+    settingsBox.root.remove();
+    settingsBox = null;
+    document.removeEventListener('keydown', settingsKeys, true);
+  }
+  function openSettings() {
+    closeSettings();
+    const st = S.agent.state;
+    const cur = Object.assign({ baseUrl: '', model: '', hasKey: false, local: false, maxSteps: 8, maxTokens: 0, timeoutSeconds: 120 }, (st && st.settings) || {});
+    const field = (type, value, attrs) => { const i = el('input', Object.assign({ type, class: 'ag-field', spellcheck: 'false', autocomplete: 'off' }, attrs || {})); i.value = value === undefined || value === null ? '' : String(value); return i; };
+    const baseUrl = field('text', cur.baseUrl, { placeholder: 'https://api.deepseek.com', 'aria-label': 'Base URL' });
+    const apiKey = field('password', '', { 'aria-label': 'API key' });
+    const maxSteps = field('number', cur.maxSteps, { min: 1, max: 40, step: 1, class: 'ag-field ag-small' });
+    const maxTokens = field('number', cur.maxTokens, { min: 0, step: 1000, class: 'ag-field ag-small' });
+    const timeoutSeconds = field('number', cur.timeoutSeconds, { min: 10, max: 3600, step: 10, class: 'ag-field ag-small' });
+    const keyHint = el('div', { class: 'note ag-hint' });
+    const modelHint = el('div', { class: 'note ag-hint' });
+    const modelBox = el('div', { class: 'ag-model-box' });
+    const error = el('div', { class: 'alert error ag-set-error', hidden: true });
+    const save = el('button', { class: 'primary' }, 'Save');
+    // What is known of the key: for the origin of the saved base URL from the state, for another from the model list's answer.
+    let known = { origin: originOf(cur.baseUrl), hasKey: cur.hasKey };
+    let models = null;
+    let typing = false;
+    let modelCtl = null;
+    const modelValue = () => (modelCtl ? (modelCtl.tagName === 'SELECT' ? (modelCtl.selectedOptions[0] && modelCtl.selectedOptions[0].dataset.other ? '' : modelCtl.value) : modelCtl.value).trim() : cur.model);
+    const paintModel = (value) => {
+      modelBox.innerHTML = '';
+      if (models && models.length && !typing) {
+        const names = !value || models.includes(value) ? models : [value].concat(models);
+        modelCtl = el('select', { class: 'ag-field', 'aria-label': 'Model', onchange: () => { if (modelCtl.selectedOptions[0].dataset.other) { typing = true; paintModel(''); modelCtl.focus(); } } },
+          value ? null : el('option', { value: '', disabled: true, selected: true }, 'Choose a model'),
+          names.map((m) => el('option', { value: m, selected: m === value || undefined }, m)),
+          el('option', { value: '', 'data-other': '1' }, 'Another model: type its name…'));
+        modelBox.append(modelCtl);
+      } else {
+        modelCtl = field('text', value, { placeholder: 'The model, as the API names it', 'aria-label': 'Model' });
+        modelBox.append(modelCtl);
+        if (models && models.length) modelBox.append(link('Pick from the list', () => { typing = false; paintModel(modelValue()); }));
+      }
+    };
+    const paintKey = () => {
+      const origin = originOf(baseUrl.value);
+      const local = isLocalUrl(baseUrl.value);
+      const saved = !!origin && known.origin === origin && known.hasKey;
+      apiKey.placeholder = saved ? 'A key is kept: leave this empty to keep it' : local ? 'Not needed for a server on this machine' : 'Paste the key';
+      keyHint.innerHTML = '';
+      add(keyHint, !origin ? null
+        : saved ? ['A key for ', el('span', { class: 'mono' }, origin), ' is in VS Code\'s secret storage. ', origin === originOf(cur.baseUrl) ? link('Remove it', () => post({ type: 'agentRemoveKey' })) : null]
+          : ['Kept in VS Code\'s secret storage, and sent only to ', el('span', { class: 'mono' }, origin), '.']);
+    };
+    const loadModels = () => {
+      if (!originOf(baseUrl.value)) { modelHint.textContent = 'Type the base URL to list its models.'; return; }
+      const id = ++modelsRequest;
+      settingsBox.request = id;
+      modelHint.textContent = `Listing the models of ${originOf(baseUrl.value)}…`;
+      post({ type: 'agentModels', request: id, baseUrl: baseUrl.value.trim(), apiKey: apiKey.value.trim() || undefined });
+    };
+    baseUrl.addEventListener('input', paintKey);
+    baseUrl.addEventListener('change', () => { models = null; typing = false; paintModel(modelValue()); loadModels(); });
+    apiKey.addEventListener('change', () => { if (apiKey.value.trim()) loadModels(); });
+    const presets = el('div', { class: 'ag-presets' }, PRESETS.map(([name, url]) => el('button', {
+      class: originOf(cur.baseUrl) === originOf(url) ? 'on' : '', title: url,
+      onclick: (e) => { baseUrl.value = url; e.currentTarget.parentElement.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === e.currentTarget)); paintKey(); models = null; typing = false; paintModel(''); loadModels(); },
+    }, name)));
+    const submit = () => {
+      error.hidden = true;
+      save.disabled = true;
+      save.textContent = 'Saving…';
+      post({ type: 'agentSaveSettings', baseUrl: baseUrl.value.trim(), apiKey: apiKey.value.trim() || undefined, model: modelValue(), maxSteps: maxSteps.value, maxTokens: maxTokens.value, timeoutSeconds: timeoutSeconds.value });
+    };
+    save.addEventListener('click', submit);
+    const row = (label, ...kids) => [el('label', {}, label), el('div', { class: 'ag-set-cell' }, kids)];
+    const dialog = el('div', { class: 'ag-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Agent settings' },
+      el('div', { class: 'ag-dialog-head' }, el('h3', {}, 'Agent settings'), el('button', { class: 'ag-x', title: 'Close (Esc)', onclick: closeSettings }, '×')),
+      el('p', { class: 'note' }, 'Any OpenAI-compatible API with tool calls. Your questions, and what the tools find in your code (names, paths, CFGs), go to this API.'),
+      el('div', { class: 'ag-set-grid' },
+        row('Provider', presets),
+        row('Base URL', baseUrl),
+        row('API key', apiKey, keyHint),
+        row('Model', el('div', { class: 'ag-model-row' }, modelBox, btn('Refresh', loadModels, '', 'List the models of this API again')), modelHint)),
+      el('details', { class: 'ag-limits' }, el('summary', {}, 'Limits'),
+        el('div', { class: 'ag-set-grid' },
+          row('Max steps', maxSteps, el('span', { class: 'note' }, 'tool calls for one question before the model must answer')),
+          row('Max tokens', maxTokens, el('span', { class: 'note' }, 'per request; 0: the API decides')),
+          row('Timeout', timeoutSeconds, el('span', { class: 'note' }, 'seconds per request')))),
+      error,
+      el('div', { class: 'ag-dialog-foot' }, btn('Cancel', closeSettings), save));
+    const root = el('div', { class: 'ag-dialog-back' }, dialog);
+    settingsBox = {
+      root, request: 0,
+      onModels: (m) => {
+        if (m.request !== settingsBox.request) return;
+        known = { origin: originOf(baseUrl.value), hasKey: !!m.hasKey };
+        paintKey();
+        if (m.models) {
+          models = m.models;
+          modelHint.textContent = m.models.length ? `${m.models.length} model${m.models.length === 1 ? '' : 's'} at ${originOf(baseUrl.value)}.` : `${originOf(baseUrl.value)} lists no models: type the name.`;
+        } else {
+          models = null;
+          modelHint.textContent = m.error || 'The models could not be listed: type the name.';
+        }
+        paintModel(modelValue());
+      },
+      onError: (text) => { error.textContent = text; error.hidden = false; save.disabled = false; save.textContent = 'Save'; },
+      onState: (next) => {
+        if (!next || !next.settings) return;
+        cur.hasKey = next.settings.hasKey;
+        if (originOf(next.settings.baseUrl) === known.origin) known = { origin: known.origin, hasKey: next.settings.hasKey };
+        paintKey();
+      },
+    };
+    document.body.append(root);
+    document.addEventListener('keydown', settingsKeys, true);
+    paintKey();
+    paintModel(cur.model);
+    if (cur.baseUrl) loadModels();
+    (cur.baseUrl ? (cur.hasKey || cur.local ? modelCtl : apiKey) : baseUrl).focus();
   }
 
   // ----- the step on the right -----
@@ -3427,6 +3570,7 @@
     const header = el('header', { class: 'with-mode' },
       agentTitle(st),
       modeToggle(),
+      btn('⚙\uFE0E ' + (st && st.configured && st.model ? st.model : 'Set up a model'), openSettings, 'ag-settings-btn', st && st.configured ? `Agent settings: ${st.model} at ${st.origin}. Change the model, the API or its key` : 'Agent settings: the model API, its key and the model'),
       btn(showSessions() ? 'Hide sessions' : 'Show sessions', () => { S.layout['agent:sessions'] = !showSessions(); saveLayout(); render(); }, '', 'The list of sessions on the left'));
     const thread = el('div', { class: 'ag-thread' });
     if (!st) thread.append(el('p', { class: 'note' }, 'Loading…'));
@@ -3435,7 +3579,7 @@
       if (st.session) st.session.turns.forEach((t) => thread.append(turnView(t)));
       if (st.running) thread.append(runningView(st.running));
       if (st.configured && !st.running && !(st.session && st.session.turns.length)) thread.append(introCard(st));
-      if (st.error) thread.append(el('div', { class: 'alert warning' }, el('span', {}, st.error), st.configured ? null : [' ', link('Set up…', () => post({ type: 'agentSetup' }))]));
+      if (st.error) thread.append(el('div', { class: 'alert warning' }, el('span', {}, st.error), st.configured ? null : [' ', link('Set up…', openSettings)]));
     }
     const chat = el('div', { class: 'ag-chat' }, thread, composer(st));
     const evidence = el('div', { class: 'side ag-evidence' });
@@ -3485,6 +3629,7 @@
     const msg = ev.data;
     if (msg.type === 'mode') {
       S.mode = msg.mode === 'agent' ? 'agent' : 'inspector';
+      if (S.mode !== 'agent') closeSettings();
       render();
       return;
     } else if (msg.type === 'agent') {
@@ -3494,9 +3639,20 @@
         S.layout = Object.assign({}, msg.state.layout || {}, S.layout);
         S.layoutLoaded = true;
       }
+      if (settingsBox) settingsBox.onState(msg.state);
+      if (S.agent.confirmDelete && !msg.state.sessions.some((x) => x.id === S.agent.confirmDelete)) S.agent.confirmDelete = null;
       // A question was answered: show what its answer cites, unless the user picked a step meanwhile.
       if (was && was.running && !msg.state.running && S.agent.sel !== null && !findStep(msg.state, S.agent.sel)) S.agent.sel = null;
       if (S.mode === 'agent') render();
+      return;
+    } else if (msg.type === 'agentModels') {
+      if (settingsBox) settingsBox.onModels(msg);
+      return;
+    } else if (msg.type === 'agentSettingsSaved') {
+      closeSettings();
+      return;
+    } else if (msg.type === 'agentSettingsError') {
+      if (settingsBox) settingsBox.onError(msg.error);
       return;
     } else if (msg.type === 'agentScope') {
       if (!S.agent.state) return;
@@ -3549,7 +3705,7 @@
       S.checkerDraft = null;
       S.model = msg.model;
       // An inspection was asked for (a command, Open in the Inspector): show it. Its second half leaves the mode alone.
-      if (!completes) S.mode = 'inspector';
+      if (!completes) { S.mode = 'inspector'; closeSettings(); }
       // A completing model leaves the tab alone: the user may have moved on to another one.
       // A function opened from the call graph shows on the tab the user is on by now (a double-click: its CFG).
       const opened = !completes && S.opening && S.opening.name === msg.model.functionName ? S.opening : null;

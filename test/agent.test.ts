@@ -12,8 +12,8 @@ import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 import { callGraphDot, compactCfg, crossCfgDot, stepView } from '../src/agent/evidence';
 import { citedSteps, runAgent, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
-import { chat, chatUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
-import { addTurn, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
+import { chat, chatUrl, listModels, modelsUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
+import { addTurn, deleteSession, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
 import { AGENT_TOOLS, callBlocks, toolByName, type AgentTool, type AgentToolContext, type StepData } from '../src/agent/tools';
 import { formatEnd, formatStep } from '../src/agent/transcript';
 import { agentRunOptions, workspaceContext } from '../src/agent/workspace';
@@ -43,6 +43,7 @@ const svgIds = (svg: string) => [...svg.matchAll(/<g id="([^"]+)" class="(?:node
 
 interface Seen {
   headers: http.IncomingHttpHeaders;
+  method: string;
   url: string;
   body: { model: string; messages: ChatMessage[]; tools?: { function: { name: string } }[]; tool_choice?: string; max_tokens?: number; temperature?: number };
 }
@@ -60,7 +61,8 @@ async function stub(script: (req: Seen, n: number) => Reply): Promise<{ url: str
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
-      const s: Seen = { headers: req.headers, url: req.url ?? '', body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+      const text = Buffer.concat(chunks).toString('utf8');
+      const s: Seen = { headers: req.headers, method: req.method ?? '', url: req.url ?? '', body: text ? JSON.parse(text) : undefined! };
       seen.push(s);
       const r = script(s, seen.length - 1);
       const send = () => {
@@ -198,6 +200,32 @@ describe('model API client', () => {
       for (const e of await Promise.allSettled([chat(cfg, { messages: msg })])) {
         assert.ok(e.status === 'rejected' && !String((e.reason as Error).message).includes(KEY));
       }
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('lists the models of an API, with the key, and says why it could not', async () => {
+    assert.equal(modelsUrl('https://api.example.com/v1/'), 'https://api.example.com/v1/models');
+    assert.equal(modelsUrl('https://api.example.com/v1/chat/completions'), 'https://api.example.com/v1/models');
+    const s = await stub((_r, n) =>
+      n === 0
+        ? { json: { object: 'list', data: [{ id: 'kimi-k3-pro' }, { id: 'kimi-k3' }, { id: 'kimi-k3' }, { object: 'model' }] } }
+        : n === 1
+          ? { status: 401, json: { error: { message: 'Invalid Authentication' } } }
+          : n === 2
+            ? { status: 404, raw: 'Not Found' }
+            : { json: { choices: [] } },
+    );
+    try {
+      assert.deepEqual(await listModels({ baseUrl: s.url, apiKey: KEY }), ['kimi-k3', 'kimi-k3-pro']);
+      assert.equal(s.seen[0].method, 'GET');
+      assert.equal(s.seen[0].url, '/v1/models');
+      assert.equal(s.seen[0].headers.authorization, `Bearer ${KEY}`);
+      await assert.rejects(listModels({ baseUrl: s.url, apiKey: KEY }), (e: ProviderError) => e.status === 401 && /Invalid Authentication/.test(e.message) && /Check the API key/.test(e.message) && !e.message.includes(KEY));
+      await assert.rejects(listModels({ baseUrl: s.url }), (e: ProviderError) => e.status === 404 && /type the model name/.test(e.message));
+      await assert.rejects(listModels({ baseUrl: s.url }), (e: ProviderError) => e.kind === 'format' && /no list of models/.test(e.message));
+      assert.equal(s.seen[2].headers.authorization, undefined);
     } finally {
       await s.close();
     }
@@ -382,6 +410,11 @@ describe('agent sessions', () => {
         [[2, undefined, 'lookup_row'], [1, 'table.c', undefined], [0, undefined, undefined]],
       );
       assert.equal(readSession(dir, '../../etc/passwd'), undefined);
+      // Deleting: the file goes, once; a path is no session id.
+      assert.equal(deleteSession(dir, older.id), true);
+      assert.equal(deleteSession(dir, older.id), false);
+      assert.equal(deleteSession(dir, '../../etc/passwd'), false);
+      assert.deepEqual(listSessions(dir).map((x) => x.id), [s.id, p.id]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
