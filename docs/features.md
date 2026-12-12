@@ -116,6 +116,8 @@ takes the whole tab, so long function and checker names show in full, and a
 second click brings the left pane back. Sizes, and which pane has the tab, are
 kept per tab, across windows.
 
+![Checkers tab of lookup_row with the side pane expanded to the whole tab: each taint step and its reason on one line, and the button to bring the left pane back at the top right](images/side-expand-after.png)
+
 ### While clang runs
 
 All clang runs of a function start at once. The CFG, Liveness and Dominators
