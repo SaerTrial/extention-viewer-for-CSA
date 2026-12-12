@@ -1711,6 +1711,14 @@ async function dumpEffectiveConfig() {
   panel.send({ type: 'configDump', values: parseConfigDump(res.stdout + '\n' + res.stderr), exitCode: res.code, stderr: res.stderr.slice(0, 20000) });
 }
 
+/**
+ * A notification that closes on its own. showInformationMessage stays on screen
+ * until it is closed by hand; a progress notification goes when its task ends.
+ */
+function flashNotification(message: string, ms = 6000): void {
+  void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: message }, () => new Promise<void>((done) => setTimeout(done, ms)));
+}
+
 async function buildCtu(): Promise<void> {
   const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
   const cfg = readConfig(file);
@@ -1738,6 +1746,8 @@ async function buildCtu(): Promise<void> {
           progress.report({ increment: pct - lastPct, message: `${done}/${total} ${path.basename(f)}` });
           lastPct = pct;
         },
+        // The ASTs are done; without this the toast sits at "N/N" while the symbols are mapped.
+        onMapping: (done, total) => progress.report({ message: `mapping symbols: ${done}/${total} files` }),
       });
     },
   );
@@ -1765,11 +1775,13 @@ async function buildCtu(): Promise<void> {
   };
   saveOptions(root, opts);
   const msg = `CSA Inspector: CTU index has ${result.mappedSymbols} symbols from ${result.astCount} ASTs (${result.failures.length} failures). CTU is now on in the project defaults.`;
+  output.appendLine(`[ctu] ${msg}`);
   if (result.failures.length) {
+    // Failures need a look: this one stays until it is closed.
     output.show(true);
     vscode.window.showWarningMessage(msg);
   } else {
-    vscode.window.showInformationMessage(msg);
+    flashNotification(msg);
   }
   if (last && InspectorPanel.current) {
     // Re-run the open function with CTU, so the panel shows what the index changed.
@@ -1837,7 +1849,7 @@ async function buildProjectIndexCmd(force = false): Promise<ProjectIndex | undef
     },
   );
   if (result.aborted) {
-    vscode.window.showInformationMessage('CSA Inspector: indexing cancelled. The files done so far are kept for the next build.');
+    flashNotification('CSA Inspector: indexing cancelled. The files done so far are kept for the next build.');
     return undefined;
   }
   projectIndex = { cacheDir, index: result.index };
@@ -1860,7 +1872,7 @@ async function buildProjectIndexCmd(force = false): Promise<ProjectIndex | undef
   if (failed.length || result.extdefProblem) {
     vscode.window.showWarningMessage(msg);
   } else {
-    vscode.window.showInformationMessage(msg);
+    flashNotification(msg);
   }
   return result.index;
 }

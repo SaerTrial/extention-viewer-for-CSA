@@ -20,6 +20,8 @@ export interface CtuBuildOptions {
   jobs: number;
   onProgress?: (done: number, total: number, file: string) => void;
   isCancelled?: () => boolean;
+  /** After the ASTs: the step that maps their symbols (a run of clang-extdef-mapping per chunk of files). */
+  onMapping?: (done: number, total: number) => void;
 }
 
 export interface CtuBuildResult {
@@ -108,6 +110,10 @@ export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult>
   const mapLines: string[] = [];
   // Chunk to keep command lines short on big projects.
   for (let i = 0; i < files.length; i += 200) {
+    if (o.isCancelled?.()) {
+      break;
+    }
+    o.onMapping?.(i, files.length);
     const r = await exec(o.extdefMappingPath, ['-p', ccDir, ...files.slice(i, i + 200)], ccDir);
     if (r.code !== 0 && !r.stdout) {
       failures.push({ file: '(clang-extdef-mapping)', error: r.stderr.slice(0, 4000) });
