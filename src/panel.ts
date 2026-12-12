@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { TaintRule } from './taintConfig';
 import { panelGroup, rememberPanelGroup } from './panelPlace';
 import type { FileOptions } from './clangRunner';
 import type { DebugCheckerCoverage } from './debugCheckers';
@@ -165,6 +166,8 @@ export interface InspectorModel {
   /** Checkers in the exploded-graph run for this file. */
   pathCheckers: string[];
   catalog: CheckerCatalog;
+  /** The taint checker's rules for this file (its Config YAML). Not there without a workspace folder. */
+  taintRules?: TaintRulesModel;
   raw: { name: string; command: string; exitCode: number | null; output: string }[];
   /** Panel sizes saved from the webview (splitters, "graph only"). */
   layout?: Record<string, unknown>;
@@ -172,6 +175,25 @@ export interface InspectorModel {
   notes: NoteState[];
   /** A node to select when the model is shown (opening a note). */
   focus?: { tab: string; key: string };
+}
+
+export interface TaintRulesModel {
+  /** `<taint checker>:Config` in this clang. */
+  option: string;
+  /** The YAML file: the one the file's Config names, or the project's default. */
+  path: string;
+  /** `path` relative to the workspace folder, when it is under it. */
+  shownPath: string;
+  exists: boolean;
+  rules: TaintRule[];
+  /** Why the file could not be read. */
+  error?: string;
+  /** The file's taint checker reads this file in the next run. */
+  applied: boolean;
+  /** Where the Config is set: the file's own options, or the project's defaults. */
+  appliedBy?: 'file' | 'defaults';
+  /** The Config is set under another clang's checker name, which this clang ignores. */
+  staleOption?: string;
 }
 
 type Handler = (msg: { type: string; [k: string]: unknown }) => void;

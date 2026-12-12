@@ -48,7 +48,8 @@ import {
   parseSetup,
   saveOptions,
 } from './options';
-import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel } from './panel';
+import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel, TaintRulesModel } from './panel';
+import { TaintRule, defaultRulesPath, isTaintConfigOption, readRulesFile, ruleProblem, taintConfigOption, writeRulesFile } from './taintConfig';
 import {
   BugReport,
   CtuImportError,
@@ -684,6 +685,89 @@ async function optionsModel(file: string): Promise<OptionsModel> {
   };
 }
 
+/**
+ * The taint rules of a file: the YAML its taint checker's `Config` names, or
+ * else the project's `.vscode/csa-taint-rules.yaml`, which the panel writes.
+ */
+async function taintRulesModel(file: string): Promise<TaintRulesModel | undefined> {
+  const root = rootFor(file);
+  if (!root) {
+    return undefined;
+  }
+  const option = taintConfigOption((await getCheckerCatalog()).all.map((c) => c.name));
+  const opts = safeLoadOptions(root);
+  const own = opts.files?.[fileKey(root, file)]?.analyzerConfig ?? {};
+  const effective = fileOptionsFor(file).analyzerConfig;
+  // Any taint checker's Config: one written for another clang names the file just the same.
+  const set = Object.entries(effective).find(([k, v]) => isTaintConfigOption(k) && String(v ?? '').trim());
+  const p = set ? path.resolve(root, String(set[1]).trim()) : defaultRulesPath(root);
+  const read = readRulesFile(p);
+  return {
+    option,
+    path: read.path,
+    shownPath: path.relative(root, read.path).startsWith('..') ? read.path : path.relative(root, read.path),
+    exists: read.exists,
+    rules: read.rules,
+    error: read.error,
+    applied: !!set,
+    appliedBy: !set ? undefined : Object.keys(own).some((k) => isTaintConfigOption(k) && String(own[k] ?? '').trim()) ? 'file' : 'defaults',
+    staleOption: set && set[0] !== option ? set[0] : undefined,
+  };
+}
+
+/** Saves the panel's taint rules, and when `apply` points the file's taint checker at them; then re-runs. */
+async function saveTaintRules(rules: TaintRule[], apply: boolean | undefined) {
+  if (!last) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const model = await taintRulesModel(file);
+  if (!model) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to save taint rules.');
+    return;
+  }
+  const kept = rules.filter((r) => r.name.trim());
+  const bad = kept.map((r) => [r, ruleProblem(r)] as const).find(([, why]) => why);
+  if (bad) {
+    vscode.window.showErrorMessage(`CSA Inspector: taint rule ${bad[0].name || '(no name)'}: ${bad[1]}`);
+    return;
+  }
+  writeRulesFile(model.path, kept);
+  output.appendLine(`[taint rules] ${kept.length} rule${kept.length === 1 ? '' : 's'} → ${model.path}`);
+  if (apply === true || (apply === undefined && model.applied)) {
+    await useTaintRules(true, model);
+  } else if (apply === false) {
+    await useTaintRules(false, model);
+  }
+  await inspect(last.uri, last.fn, { rerun: true, tab: 'checkers' });
+}
+
+/** Points the file's taint checker at the rules file (or stops), without re-running. */
+async function useTaintRules(on: boolean, model?: TaintRulesModel) {
+  if (!last) {
+    return;
+  }
+  const file = last.uri.fsPath;
+  const root = rootFor(file);
+  const m = model ?? (await taintRulesModel(file));
+  if (!root || !m) {
+    return;
+  }
+  const current = { ...(safeLoadOptions(root).files?.[fileKey(root, file)]?.analyzerConfig ?? {}) };
+  for (const k of Object.keys(current)) {
+    if (isTaintConfigOption(k)) {
+      delete current[k];
+    }
+  }
+  if (on) {
+    if (!fs.existsSync(m.path)) {
+      writeRulesFile(m.path, m.rules);
+    }
+    current[m.option] = m.path;
+  }
+  await patchFileOptions(file, { analyzerConfig: Object.keys(current).length ? current : undefined });
+}
+
 /** Everything besides the source that decides a run, as name → value for the change summary. */
 function runSettings(fo: FileOptions, checkers: string[], trim: boolean, tc: ToolchainReport): Record<string, string> {
   const s: Record<string, string> = {};
@@ -1056,6 +1140,7 @@ async function panelModel(
     pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
     catalog: await getCheckerCatalog(),
     options: await optionsModel(file),
+    taintRules: await taintRulesModel(file),
     layout: extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
     notes,
     focus: focusNote ? { tab: focusNote.view, key: focusNote.at! } : undefined,
@@ -2353,6 +2438,27 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       const list = ((msg.checkers as string[] | undefined) ?? []).map((c) => c.trim()).filter(Boolean);
       await patchFileOptions(last.uri.fsPath, { checkers: list.length ? list : undefined });
       await inspect(last.uri, last.fn, { tab: typeof msg.tab === 'string' ? msg.tab : undefined, rerun: true });
+      break;
+    }
+    case 'saveTaintRules':
+      if (Array.isArray(msg.rules)) {
+        await saveTaintRules(msg.rules as TaintRule[], typeof msg.apply === 'boolean' ? msg.apply : undefined);
+      }
+      break;
+    case 'useTaintRules':
+      if (last) {
+        await useTaintRules(msg.on === true);
+        await inspect(last.uri, last.fn, { rerun: true, tab: 'checkers' });
+      }
+      break;
+    case 'openTaintRules': {
+      const m = last ? await taintRulesModel(last.uri.fsPath) : undefined;
+      if (m) {
+        if (!fs.existsSync(m.path)) {
+          writeRulesFile(m.path, []);
+        }
+        await vscode.window.showTextDocument(vscode.Uri.file(m.path), { viewColumn: vscode.ViewColumn.One });
+      }
       break;
     }
     case 'copyExprInspectionSnippet':

@@ -588,3 +588,15 @@ select.ag-field { color: var(--vscode-dropdown-foreground, var(--vscode-input-fo
 .ag-set-error { margin-top: 12px; border: none; border-radius: 4px; }
 .ag-dialog-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 16px; }
 .ag-dialog-foot button { padding: 4px 14px; }
+/* Taint rules (the taint checker's Config YAML) in the Checkers tab */
+.taint-rules { margin-top: 12px; }
+.taint-rule-table { border-collapse: collapse; width: 100%; }
+.taint-rule-table td, .taint-rule-table th { padding: 2px 4px; vertical-align: middle; }
+.taint-rule-table select { border: none; padding: 1px 4px; font-family: inherit; }
+.taint-rule-table input.fn { width: 100%; min-width: 14ch; }
+.taint-rule-table input.args { width: 9ch; }
+.taint-rule-table input.bad { outline: 1px solid var(--vscode-inputValidation-errorBorder, #c62828); }
+.taint-rule-table .x { cursor: pointer; opacity: .7; }
+.taint-fix { margin-top: 2px; font-family: var(--vscode-font-family); }
+.taint-rule-table tr.taint-rule-add select { opacity: .85; }
+.taint-rule-table tr.taint-rule-add td { border-bottom: none; }

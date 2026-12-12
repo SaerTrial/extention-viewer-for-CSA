@@ -648,7 +648,7 @@ graph, one per path or loop iteration that reached it.
 Arithmetic, an assignment and an inlined call are no steps: the value they make
 has the tainted symbol in it, and the checker's list does not change. The rules
 of a taint configuration file (the checker's `Config` option) show like the
-built-in ones.
+built-in ones; [*Taint rules*](#taint-rules) writes one.
 
 A call that takes a tainted value and leaves nothing behind in the function
 (`log(name)`) is listed as *not propagated* only when its body is known to be
@@ -681,6 +681,50 @@ project. `lookup_row` loses the taint at a call into another file, and *Build
 CTU index* on that row gets the index reported:
 
 ![Taint propagation of lookup_row: not propagated at row_of(i), with the reason and Build CTU index](images/taint-stop.png)
+
+#### Taint rules
+
+Under the steps, *Taint rules* writes the taint checker's own rules: the YAML
+file its `Config` option reads (`TaintPropagation:Config`, whatever package
+this clang puts it in). Each row is one function:
+
+| Kind | From | To |
+| --- | --- | --- |
+| *source* | — | what is tainted after the call, whatever it takes: `-1` the return value, `0` the first argument |
+| *propagation* | the arguments whose taint the call takes | what is tainted after it, when one of them was |
+| *sanitizer* | — | the arguments it clears, with what they point to (a `Filters` rule) |
+| *sink* | — | the arguments that are reported when tainted |
+
+clang applies a sanitizer or a sink as the call starts, on its arguments. The
+call has no return value yet then, so `-1` in either does nothing (clang takes
+it without a word), and the section refuses it. To make what a call returns
+clean, clear the argument it is computed from: for `int return_idx(const char
+*s)` that is `0`. The call's body sees the cleared value, also when the
+analyzer inlines it, so `atoi(s)` in there takes no taint; `s` itself stays
+clean after the call too.
+
+To add one, pick its kind in *+ Add rule…*, the last row of the Kind column;
+changing a row's kind later keeps its arguments where they still fit. A
+qualified name (`net::recv_packet`) is split into the rule's `Scope` and
+`Name`. The rules come on top of the checker's built-in ones.
+
+![Taint rules being written for lookup_row: a propagation for row_of from the button on its not propagated step, then a sink and a sanitizer picked in + Add rule…](images/taint-rules-add.png)
+
+*Save rules & re-run* writes `.vscode/csa-taint-rules.yaml`, sets the checker's
+`Config` to it for this file, and runs again, so the steps above show what the
+rules changed. *Stop using for this file* takes the option off and leaves the
+file. When the file's options already name a rules file (one written by hand,
+or set in the project defaults), the section edits that one instead. *Open
+YAML* opens it in the editor; a file the section cannot read says where it is
+wrong. Fields it has no column for (`VariadicType`, `VariadicIndex`) are kept.
+
+A *not propagated* step has two buttons that fill a row in: *Rule: carry the
+taint through* (a propagation from every argument of the call to what the step
+lists as new values) and *Rule: report it as a sink*. Trim the arguments, then
+save. In the demo's `lookup_row`, a propagation for `row_of` takes the taint on
+without the CTU index, and the array bound checker reports the tainted index:
+
+![Taint rules: a propagation rule for row_of carries the taint from atoi(s) to table[row_of(i)], where the array bound checker reports it](images/taint-rules.png)
 
 #### A taint checker of your own
 
