@@ -73,7 +73,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .eg-listbox.collapsed { height: 0 !important; min-height: 0; overflow: hidden; }
 .split.graph-only > .side, .split.graph-only > .splitter, .split.graph-only .eg-listbox, .split.graph-only .splitter.y { display: none; }
 /* Expand button on the side pane (splitView() in main.js): the side pane takes the whole tab. */
-.split { position: relative; }
+.has-expand { position: relative; }
 .side-expand {
   position: absolute; top: 6px; right: 16px; z-index: 4;
   display: flex; align-items: center; justify-content: center;
@@ -82,10 +82,11 @@ main { flex: 1; min-height: 0; display: flex; }
   border: 1px solid var(--border); border-radius: 3px; opacity: .75;
 }
 .side-expand:hover, .side-expand.on { opacity: 1; color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground, var(--vscode-button-secondaryBackground)); }
-.split > .side > :first-child { margin-right: 30px; }
-.split.side-only > :not(.side):not(.side-expand) { display: none; }
-.split.side-only > .side { flex: 1; width: auto !important; max-width: none !important; min-width: 0; padding: 8px 10px; overflow: auto; }
-.split.graph-only > .side-expand, .split:has(> .side.collapsed):not(.side-only) > .side-expand { display: none; }
+.has-expand > .side > :first-child:not(.ag-ev-empty) { margin-right: 30px; }
+.side-only > :not(.side):not(.side-expand) { display: none !important; }
+.side-only > .side { flex: 1 1 auto; width: auto !important; max-width: none !important; }
+.side-only > .side.collapsed { min-width: 0; padding: 8px 10px; overflow: auto; }
+.split.graph-only > .side-expand, .has-expand:has(> .side.collapsed):not(.side-only) > .side-expand { display: none; }
 body.resizing { user-select: none; }
 body.resizing-x { cursor: col-resize; }
 body.resizing-y { cursor: row-resize; }

@@ -192,7 +192,8 @@
       view.y = whole ? Math.max(10, (h - sh * view.scale) / 2) : 10;
       apply();
     };
-    wrap.refit = () => { if (view.blind) view.fit(view.blind.whole); };
+    /** Fit again when the last fit was blind; force: the wrap changed size, show the whole graph in it. */
+    wrap.refit = (force) => { if (force) view.fit(true); else if (view.blind) view.fit(view.blind.whole); };
     view.focus = (g) => {
       if (!g || !view.svg || view.keepPlace === true) return;
       // Graphviz wraps everything in a translated <g>; use screen coords instead.
@@ -267,7 +268,8 @@
             apply();
             view.keepPlace = keep.soft ? 'soft' : true;
           } else {
-            view.fit();
+            // In a side pane that has the whole tab (expandButton()) the graph has room: all of it shows.
+            view.fit(!!wrap.closest('.side-only > .side'));
           }
           if (opts.onReady) opts.onReady(view);
           view.keepPlace = false;
@@ -426,29 +428,45 @@
   const ICON_EXPAND = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const ICON_COLLAPSE = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.5 6.5h-4v-4M9.5 6.5 14 2M2.5 9.5h4v4M6.5 9.5 2 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   /**
-   * Content and a side panel with a drag handle between them; graph tabs can hide the side panel.
-   * A button at the side panel's top right gives it the whole tab (and back): its state is
-   * kept in S.layout["<tab>:sideOnly"], so it stays across re-renders and reloads.
+   * The button at the top right of `box`'s side pane (its child .side) that gives the pane
+   * the whole of `box`, and brings the other columns back on a second click. Its state is
+   * kept in S.layout[key], so it stays across re-renders and reloads. onToggle(on) runs on
+   * each click, before the graphs are fitted again.
+   */
+  function expandButton(box, key, onToggle) {
+    const b = el('button', { class: 'side-expand' });
+    box.classList.add('has-expand');
+    if (S.layout[key]) box.classList.add('side-only');
+    const show = () => {
+      const on = box.classList.contains('side-only');
+      b.innerHTML = on ? ICON_COLLAPSE : ICON_EXPAND;
+      b.title = on ? 'Restore the left pane' : 'Expand this pane to the full width';
+      b.setAttribute('aria-label', b.title);
+      b.classList.toggle('on', on);
+    };
+    b.addEventListener('click', () => {
+      const on = !box.classList.contains('side-only');
+      S.layout[key] = on;
+      box.classList.toggle('side-only', on);
+      if (onToggle) onToggle(on);
+      show();
+      // A graph in the side pane has a new width; one on the left may have been laid out while hidden.
+      box.querySelectorAll('.graph-wrap').forEach((w) => w.refit && w.refit(!!w.closest('.side')));
+      saveLayout();
+    });
+    box.refreshExpand = show;
+    show();
+    return b;
+  }
+  /**
+   * Content and a side panel with a drag handle between them; graph tabs can hide the side
+   * panel, and the side panel can take the whole tab (expandButton(), "<tab>:sideOnly").
    */
   function splitView(tab, left, side, isGraph) {
-    const sideKey = tab + ':sideOnly';
     const graphKey = tab + ':graphOnly';
-    let cls = 'split';
-    if (S.layout[sideKey]) cls += ' side-only';
-    else if (isGraph && S.layout[graphKey]) cls += ' graph-only';
-    const expand = el('button', { class: 'side-expand' });
-    const split = el('div', { class: cls }, left, splitter('x', tab + ':side', side, 340), side, expand);
-    const show = () => {
-      const on = split.classList.contains('side-only');
-      expand.innerHTML = on ? ICON_COLLAPSE : ICON_EXPAND;
-      expand.title = on ? 'Restore the left pane' : 'Expand this pane to the full width';
-      expand.setAttribute('aria-label', expand.title);
-      expand.classList.toggle('on', on);
-    };
-    expand.addEventListener('click', () => {
-      const on = !split.classList.contains('side-only');
-      S.layout[sideKey] = on;
-      split.classList.toggle('side-only', on);
+    const split = el('div', { class: 'split' + (isGraph && S.layout[graphKey] && !S.layout[tab + ':sideOnly'] ? ' graph-only' : '') },
+      left, splitter('x', tab + ':side', side, 340), side);
+    split.append(expandButton(split, tab + ':sideOnly', (on) => {
       if (on && split.classList.contains('graph-only')) {
         // One pane at a time: "graph only" and "side only" exclude each other.
         S.layout[graphKey] = false;
@@ -456,12 +474,7 @@
         const g = split.querySelector('.graph-only-btn');
         if (g) g.classList.remove('on');
       }
-      show();
-      if (!on) split.querySelectorAll('.graph-wrap').forEach((w) => w.refit && w.refit());
-      saveLayout();
-    });
-    split.refreshExpand = show;
-    show();
+    }));
     return split;
   }
 
@@ -3835,6 +3848,8 @@
     fillEvidence(evidence, st);
     const body = el('main', { class: 'agent' + (showSessions() ? '' : ' no-sessions') },
       sessionsColumn(st), chat, splitter('x', 'agent:side', evidence, 520), evidence);
+    // The step on the right can take the whole panel: the sessions and the conversation give way.
+    body.append(expandButton(body, 'agent:sideOnly'));
     const stale = STALE_HOST ? el('div', { class: 'alert warning' },
       el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
       link('Reload window', () => post({ type: 'reloadWindow' }))) : null;
