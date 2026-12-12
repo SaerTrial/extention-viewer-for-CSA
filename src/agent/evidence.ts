@@ -1,6 +1,6 @@
-// What the Agent tab draws for a step: the graph of a call graph step and of a
-// cross-procedure CFG step, as dot the page lays out with Graphviz. The other
-// steps are tables the page draws itself. No vscode import.
+// What the Agent tab draws for a step: the graph of a call graph step, of a
+// cross-procedure CFG step and of a taint graph step, as dot the page lays out
+// with Graphviz. The other steps are tables the page draws itself. No vscode import.
 import { FONT, h, q } from '../dot';
 import { ANNOTATION, MARKER, REF } from '../liveness';
 import type { CfgFunction } from '../parsers';
@@ -96,7 +96,14 @@ export function compactCfg(cfg: CfgFunction, maxRows = 6, width = 56): CompactBl
 
 const BLUE = '#1e6fd9';
 
-function blockNode(prefix: string, b: CompactBlock, hot: boolean): string {
+/** How the blocks a step marks look: the colour of their border, rows added under their statements, and whether their edges take the colour. */
+interface Marks {
+  color: string;
+  rows?: Map<number, string[]>;
+  edges: boolean;
+}
+
+function blockNode(prefix: string, b: CompactBlock, hot: boolean, marks: Marks): string {
   const head = b.entry ? `B${b.id} ENTRY` : b.exit ? `B${b.id} EXIT` : `B${b.id}`;
   const rows = [`<TR><TD ALIGN="LEFT"><B>${h(head)}</B></TD></TR>`];
   for (const r of b.rows) {
@@ -105,21 +112,22 @@ function blockNode(prefix: string, b: CompactBlock, hot: boolean): string {
   if (b.more) {
     rows.push(`<TR><TD ALIGN="LEFT"><FONT COLOR="#777777">… ${b.more} more</FONT></TD></TR>`);
   }
-  const border = hot ? `BORDER="2" COLOR="${BLUE}"` : 'BORDER="1" COLOR="#555555"';
+  rows.push(...(marks.rows?.get(b.id) ?? []));
+  const border = hot ? `BORDER="2" COLOR="${marks.color}"` : 'BORDER="1" COLOR="#555555"';
   return `    ${prefix}B${b.id} [id="ag-${prefix}-B${b.id}",label=<<TABLE ${border} CELLBORDER="0" CELLSPACING="0" CELLPADDING="3" BGCOLOR="white">${rows.join('')}</TABLE>>];`;
 }
 
-function cluster(out: string[], prefix: string, title: string, cfg: CfgFunction, hot: number[]): CompactBlock[] {
+function cluster(out: string[], prefix: string, title: string, cfg: CfgFunction, hot: number[], marks: Marks = { color: BLUE, edges: true }): CompactBlock[] {
   const blocks = compactCfg(cfg);
   out.push(`  subgraph cluster_${prefix} {`);
   out.push(`    label=${q(title)}; labeljust=l; style="rounded,filled"; color="#9aa6b2"; fillcolor="#f4f6f9";`);
   for (const b of blocks) {
-    out.push(blockNode(prefix, b, hot.includes(b.id)));
+    out.push(blockNode(prefix, b, hot.includes(b.id), marks));
   }
   for (const b of blocks) {
     for (const s of b.succs) {
-      const hl = hot.includes(b.id) || hot.includes(s);
-      out.push(`    ${prefix}B${b.id} -> ${prefix}B${s} [id="ag-${prefix}-e${b.id}-${s}"${hl ? `,color="${BLUE}"` : ''}];`);
+      const hl = marks.edges && (hot.includes(b.id) || hot.includes(s));
+      out.push(`    ${prefix}B${b.id} -> ${prefix}B${s} [id="ag-${prefix}-e${b.id}-${s}"${hl ? `,color="${marks.color}"` : ''}];`);
     }
   }
   out.push('  }');
@@ -148,6 +156,92 @@ export function crossCfgDot(d: Extract<StepData, { kind: 'cross_cfg' }>): string
       out.push(`  bB${exit.id} -> aB${c} [id="ag-return-${c}",style=dashed,color="${BLUE}",constraint=false];`);
     }
   }
+  out.push('}');
+  return out.join('\n');
+}
+
+/** The colour of the taint: its path, and the blocks it is in. */
+export const TAINT = '#d92d20';
+
+/** A taint step's row in its block: background, text colour and the word for its kind. */
+export const TAINT_STEP_STYLE: Record<string, { bg: string; fg: string; word: string }> = {
+  source: { bg: '#fee4e2', fg: '#b42318', word: 'source' },
+  propagation: { bg: '#fef0c7', fg: '#b54708', word: 'propagation' },
+  filter: { bg: '#dcfae6', fg: '#067647', word: 'sanitizer' },
+  sink: { bg: '#fee4e2', fg: '#b42318', word: 'sink' },
+  stop: { bg: '#f2f4f7', fg: '#667085', word: 'not carried' },
+};
+
+/**
+ * The taint propagation graph: the CFG of the analyzed function and of each
+ * function inlined on the way, the call and the return between them, each taint
+ * step as a row of its block, and the taint going from step to step.
+ */
+export function taintGraphDot(d: Extract<StepData, { kind: 'taint_graph' }>): string {
+  const out = [
+    'digraph TaintGraph {',
+    `  graph [${FONT},nodesep=0.3,ranksep=0.35,newrank=true];`,
+    `  node [shape=plaintext,${FONT}];`,
+    `  edge [${FONT},color="#666666",arrowsize=0.7];`,
+  ];
+  const num = new Map(d.steps.map((s, i) => [s.id, i + 1]));
+  const drawn = d.steps.filter((s) => s.fn >= 0 && s.block !== undefined && d.functions[s.fn]?.cfg);
+  const blocksOf = new Map<number, CompactBlock[]>();
+  d.functions.forEach((f, fi) => {
+    const prefix = `f${fi}`;
+    const title = `${f.name} · ${f.file}${fi ? ` · inlined${f.foreign ? ' by CTU' : ''}${f.call ? ` at ${clip(f.call, 30)}` : ''}` : ''}`;
+    if (!f.cfg) {
+      out.push(`  subgraph cluster_${prefix} {`, `    label=${q(title)}; labeljust=l; style="rounded,dashed"; color="#9aa6b2";`);
+      out.push(`    ${prefix}none [id="ag-${prefix}-none",shape=box,style=dashed,color="#999999",fontcolor="#666666",label=${q(clip(`No CFG: ${f.error ?? 'clang printed none'}`, 60))}];`, '  }');
+      return;
+    }
+    const rows = new Map<number, string[]>();
+    for (const s of drawn.filter((x) => x.fn === fi)) {
+      const st = TAINT_STEP_STYLE[s.kind] ?? TAINT_STEP_STYLE.stop;
+      const what = !s.values.length ? '' : ` → ${s.kind === 'stop' ? 'untainted: ' : ''}${clip(s.values.join(', '), 28)}`;
+      const row = `<TR><TD ALIGN="LEFT" BGCOLOR="${st.bg}"><FONT COLOR="${st.fg}"><B>${num.get(s.id)} · ${h(st.word)}</B> ${h(clip(s.stmt, 40))}${h(what)}</FONT></TD></TR>`;
+      rows.set(s.block!, [...(rows.get(s.block!) ?? []), row]);
+    }
+    blocksOf.set(fi, cluster(out, prefix, title, f.cfg, [...rows.keys()], { color: TAINT, rows, edges: false }));
+  });
+  // The calls: from the blocks of the caller where the call is to the entry of the callee, and back from its exit.
+  d.functions.forEach((f, fi) => {
+    if (!fi || f.parent === undefined || !d.functions[f.parent]?.cfg) {
+      return;
+    }
+    const blocks = blocksOf.get(fi);
+    const entry = blocks ? `f${fi}B${blocks.find((b) => b.entry)?.id}` : `f${fi}none`;
+    const exit = blocks ? `f${fi}B${blocks.find((b) => b.exit)?.id}` : undefined;
+    const color = f.onPath ? TAINT : BLUE;
+    f.callBlocks.forEach((c, i) => {
+      out.push(`  f${f.parent}B${c} -> ${entry} [id="ag-call-${fi}-${c}",style=dashed,color="${color}",constraint=false];`);
+      if (!i) {
+        out.push(`  { rank=same; f${f.parent}B${c}; ${entry}; }`);
+      }
+      if (exit) {
+        out.push(`  ${exit} -> f${f.parent}B${c} [id="ag-return-${fi}-${c}",style=dashed,color="${color}",constraint=false];`);
+      }
+    });
+  });
+  // The taint, from the block of each step to the blocks of the steps it goes on to.
+  const edges = new Map<string, { from: string; to: string; what: Set<string> }>();
+  const byId = new Map(drawn.map((s) => [s.id, s]));
+  for (const s of drawn) {
+    for (const p of s.from.map((x) => byId.get(x)).filter((x) => !!x)) {
+      const a = `f${p!.fn}B${p!.block}`;
+      const b = `f${s.fn}B${s.block}`;
+      if (a === b) {
+        continue;
+      }
+      const e = edges.get(`${a}>${b}`) ?? { from: a, to: b, what: new Set<string>() };
+      p!.values.forEach((v) => e.what.add(v));
+      edges.set(`${a}>${b}`, e);
+    }
+  }
+  [...edges.values()].forEach((e, i) => {
+    const label = clip([...e.what].join(', '), 28);
+    out.push(`  ${e.from} -> ${e.to} [id="ag-taint-${i}",color="${TAINT}",fontcolor="${TAINT}",penwidth=2,constraint=false${label ? `,label=${q(label)}` : ''}];`);
+  });
   out.push('}');
   return out.join('\n');
 }
@@ -216,6 +310,9 @@ export function stepView(s: AgentStep): AgentStepView {
   }
   if (d?.kind === 'cross_cfg') {
     return { ...s, dot: crossCfgDot(d) };
+  }
+  if (d?.kind === 'taint_graph') {
+    return { ...s, dot: taintGraphDot(d) };
   }
   return s;
 }

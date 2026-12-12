@@ -45,11 +45,11 @@ binary.
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
 | `src/agent/provider.ts` | The agent's model API: one OpenAI-compatible chat completion with tools, over node's `http`/`https` (VS Code's proxy settings apply); errors with the provider's words and what to check |
-| `src/agent/tools.ts` | The agent's five tools (`call_graph`, `find_definition`, `run_checkers`, `cross_procedure_cfg`, `project_index`): each gives the model a text and the user a step, from `analyze()` and the project call graph; `AgentToolContext` is what they need |
+| `src/agent/tools.ts` | The agent's seven tools (`call_graph`, `find_definition`, `run_checkers`, `cross_procedure_cfg`, `taint_graph`, `add_taint_rule`, `project_index`): each gives the model a text and the user a step, from `analyze()` and the project call graph; `AgentToolContext` is what they need |
 | `src/agent/loop.ts` | `runAgent()`: the model asks for tools, they run, the model answers; steps numbered and cited, a step limit, stopping, follow-ups |
-| `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index) |
+| `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index, the taint rules a file's runs read and the writing of them) |
 | `src/agent/sessions.ts`, `src/agent/transcript.ts` | Sessions in `.vscode/csa-agent/sessions/`, without the key; a run as text |
-| `src/agent/evidence.ts` | What Agent mode draws for a step: a CFG's blocks as source (`compactCfg`), the cross-procedure CFG and the call graph as dot |
+| `src/agent/evidence.ts` | What Agent mode draws for a step: a CFG's blocks as source (`compactCfg`), the cross-procedure CFG, the taint graph and the call graph as dot |
 | `src/agentCommands.ts` | The agent in VS Code: the key in `SecretStorage` per origin, the state of Agent mode (`agentViewState`), a question with its steps sent to the page as they end (and to an output channel), the default scope (the function at the cursor or the one the Inspector opened, whichever was last) |
 | `src/cli/agent.ts` | The agent's command line, run by `tools/agent/csa-agent.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import; `FLAG_OPTIONS`, the `-cc1` flags listed as options (`-analyzer-max-loop`, `-analyzer-inline-max-stack-depth`): under the flag's name in `analyzerConfig` while in memory (`liftFlagOptions()` on load), in `cc1Args` on disk and in a setup file (`lowerFlagOptions()` on save), passed as the flag and its value (`analyzerConfigFlags()`) |
@@ -354,7 +354,12 @@ noreturn call and the null half of an unknown pointer are `info`: not gaps.
 
 **Block coverage.** `egraphCalls()` also returns the blocks of frame 0 that a
 `BlockEntrance` or `Edge` point names, the edges taken, and the block each node
-ends in. `blockCoverage()` counts the entry and the exit as reached, the way
+ends in (`nodeBlock`; `nodeInnerBlock` for the block of an inlined function, as
+its own CFG numbers it). A dump node is a chain of points with one state, so a
+statement, the edge after it and the next block can share a node: `pointPlaces`
+gives the frame and block of each point of such a node, and `placeOf()` the
+place of one point. The agent's taint graph puts a taint step (`TaintStep.point`)
+on its block that way. `blockCoverage()` counts the entry and the exit as reached, the way
 `debug.Stats` does, so both give the same number. For a block that was not
 entered it walks back through unentered predecessors to the reached ones: paths
 that gave up there explain it, else the branch toward it was never taken (or the
@@ -696,6 +701,7 @@ Host → webview:
 | `agentStep` | a step of the question being answered, as it ends |
 | `agentProgress` | what the agent is doing now (*Step 3: run_checkers lookup_row…*) |
 | `agentScope` | the default scope moved (the cursor went to another function) |
+| `taintRules` | the agent changed the taint rules of the file on screen: a fresh `TaintRulesModel` for the Checkers tab |
 | `agentModels` | the models an API lists, or why they could not be listed, and whether a key is kept for its origin (never the key) |
 | `agentSettingsSaved`, `agentSettingsError` | the settings dialog was saved, or what is wrong with it |
 

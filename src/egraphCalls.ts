@@ -74,6 +74,33 @@ export interface EGraphCalls {
   blockEdges: [number, number][];
   /** Node id → the block of frame 0 the path is in at the end of the node. */
   nodeBlock: Record<string, number>;
+  /** Node id → the block of the inlined function (a frame other than 0) the path is in at the end of the node, as that function's CFG numbers it. */
+  nodeInnerBlock?: Record<string, number>;
+  /**
+   * Node id → where each of its program points is, for a node whose points are
+   * not all in one place: the frame, and the block of that frame's function
+   * (as its CFG numbers it). A node dumps a chain of points with one state, so
+   * a statement, the edge after it and the next block can share a node; the
+   * maps above say where the node ends.
+   */
+  pointPlaces?: Record<string, EGraphPlace[]>;
+}
+
+/** Where a program point is: its frame, and the block of that frame's function. */
+export interface EGraphPlace {
+  frame: number;
+  block?: number;
+}
+
+/** Where a node's program point is (the last one when `point` is not given). */
+export function placeOf(calls: EGraphCalls, node: string, point?: number): EGraphPlace {
+  const at = point === undefined ? undefined : calls.pointPlaces?.[node]?.[point];
+  if (at) {
+    return at;
+  }
+  const frame = calls.nodeFrame[node] ?? 0;
+  const block = frame === 0 ? calls.nodeBlock[node] : calls.nodeInnerBlock?.[node];
+  return block === undefined ? { frame } : { frame, block };
 }
 
 export const CONSERVATIVE_TAG = 'ExprEngine : Conservative eval call';
@@ -87,6 +114,8 @@ interface Frame {
   callee?: string;
   call?: EGraphFrame['call'];
   enters: string[];
+  /** The block of the calling frame at the call, when that frame is itself inlined. */
+  callerBlock?: number;
 }
 
 interface EnvItem {
@@ -226,6 +255,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       }
       x.same = y;
       y.enters.push(...x.enters);
+      y.callerBlock ??= x.callerBlock;
       // The CallEnter's own call (expression, kind) says more than the stack's location.
       if (x.call && (!y.call || !y.call.text)) {
         y.call = { ...x.call, loc: x.call.loc ?? y.call?.loc };
@@ -248,16 +278,20 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
 
   const entry = new Map<string, Frame>();
   const pointFrames = new Map<string, Frame[]>();
+  const pointBlocks = new Map<string, (number | undefined)[]>();
   const order: string[] = [];
   const reached = new Set<number>();
   const blockEdges = new Map<string, [number, number]>();
   const nodeBlock: Record<string, number> = {};
-  const queue: { id: string; frame: Frame; prev?: ProgramPoint; block?: number; returned?: Frame }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
+  const nodeInnerBlock: Record<string, number> = {};
+  // block: where the path is in frame 0; inner: where it is in the inlined function it is in, if any.
+  const queue: { id: string; frame: Frame; prev?: ProgramPoint; block?: number; inner?: number; returned?: Frame }[] = g.nodes.filter((n) => !hasPred.has(n.id)).map((n) => ({ id: n.id, frame: top }));
   const visit = () => {
     for (let qi = 0; qi < queue.length; qi++) {
       const { id, frame } = queue[qi];
       let prev = queue[qi].prev;
       let block = queue[qi].block;
+      let inner = queue[qi].inner;
       const n = byId.get(id);
       if (!n || entry.has(id)) {
         continue;
@@ -273,12 +307,14 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       entry.set(id, cur);
       order.push(id);
       const frames: Frame[] = [];
+      const blocks: (number | undefined)[] = [];
       for (const p of n.points) {
         if (p.kind === 'CallEnter') {
           const ref = callRef(prev);
-          const callee: Frame = { parent: cur, enters: [id], call: { kind: ref.kind, text: ref.text, loc: ref.loc } };
+          const callee: Frame = { parent: cur, enters: [id], call: { kind: ref.kind, text: ref.text, loc: ref.loc }, callerBlock: find(cur) === find(top) ? undefined : inner };
           site(ref, `n:${String(p.node_id)}`, cur).inlinedFrames.push(callee);
           cur = callee;
+          inner = undefined;
         }
         frames.push(cur);
         if (find(cur) === find(top)) {
@@ -290,7 +326,12 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
             blockEdges.set(`${p.src_id}>${p.dst_id}`, [p.src_id, p.dst_id]);
             block = p.dst_id;
           }
+        } else if (p.kind === 'BlockEntrance' && typeof p.block_id === 'number') {
+          inner = p.block_id;
+        } else if (p.kind === 'Edge' && typeof p.dst_id === 'number') {
+          inner = p.dst_id;
         }
+        blocks.push(find(cur) === find(top) ? block : inner);
         if (p.tag === CONSERVATIVE_TAG) {
           const s = site(callRef(p), `n:${String(p.node_id)}`, cur);
           if (!s.opaque.includes(id)) {
@@ -308,6 +349,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
           returned = find(cur);
           cur = returned.parent ?? cur;
           cur = find(cur);
+          inner = cur === find(top) ? undefined : returned.callerBlock;
         } else if (returned && p.kind === 'PostInitializer') {
           // A base (or delegating) initializer: the constructor that just returned is that class's.
           if (!returned.callee && typeof p.type === 'string' && /Construct|InheritedCtor/.test(returned.call?.kind ?? '')) {
@@ -320,12 +362,16 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
         prev = p;
       }
       pointFrames.set(id, frames);
+      pointBlocks.set(id, blocks);
       if (block !== undefined) {
         nodeBlock[id] = block;
       }
+      if (inner !== undefined && find(cur) !== find(top)) {
+        nodeInnerBlock[id] = inner;
+      }
       for (const s of succs.get(id) ?? []) {
         if (!entry.has(s)) {
-          queue.push({ id: s, frame: cur, prev, block, returned });
+          queue.push({ id: s, frame: cur, prev, block, inner, returned });
         }
       }
     }
@@ -367,8 +413,14 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
     frames[0].callee = opts.top;
   }
   const nodeFrame: Record<string, number> = {};
+  const pointPlaces: Record<string, EGraphPlace[]> = {};
   for (const id of order) {
     const pf = pointFrames.get(id) ?? [];
+    const pb = pointBlocks.get(id) ?? [];
+    const places = pf.map((f, i) => (pb[i] === undefined ? { frame: idOf(f) } : { frame: idOf(f), block: pb[i] }));
+    if (places.some((x) => x.frame !== places[0].frame || x.block !== places[0].block)) {
+      pointPlaces[id] = places;
+    }
     let deepest = idOf(entry.get(id)!);
     const points = byId.get(id)!.points;
     pf.forEach((f, i) => {
@@ -406,7 +458,7 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
       out.push({ key, kind: f.ref.kind, text: f.ref.text, loc: f.ref.loc, caller: idOf(f.caller), inlined: [], opaque: [], modeled: f.nodes });
     }
   }
-  return { frames, nodeFrame, sites: out, reached: [...reached].sort((a, b) => a - b), blockEdges: [...blockEdges.values()], nodeBlock };
+  return { frames, nodeFrame, sites: out, reached: [...reached].sort((a, b) => a - b), blockEdges: [...blockEdges.values()], nodeBlock, nodeInnerBlock, pointPlaces };
 }
 
 /**

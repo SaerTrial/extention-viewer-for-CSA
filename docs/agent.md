@@ -3,9 +3,11 @@
 Ask a question about the code in your own words: *why does `lookup_row` get no
 warning?*, *where does `row_of` come from?*, *would CTU change this?* The agent
 answers from what the extension and clang can show, and nothing else: the
-project call graph, the analyzer's runs of one function, the CFGs. Each thing it
-looks at is a numbered step you can read, and the answer cites the steps it
-rests on, like `[step 3]`.
+project call graph, the analyzer's runs of one function, the CFGs, the path of
+the taint over them. Each thing it looks at is a numbered step you can read, and
+the answer cites the steps it rests on, like `[step 3]`. Asked to, it also adds
+a rule to the taint checker's rules and runs it again: see
+[Taint rules and the taint graph](#taint-rules-and-the-taint-graph).
 
 The model is yours: any API that speaks OpenAI's chat completions with tool
 calls. OpenAI, DeepSeek, Kimi (Moonshot) and a server on your own machine all
@@ -22,6 +24,7 @@ illustration from a scripted stand-in for the model, as each model words its own
 * [Asking](#asking)
 * [What each step shows](#what-each-step-shows)
 * [The tools](#the-tools)
+* [Taint rules and the taint graph](#taint-rules-and-the-taint-graph)
 * [Sessions](#sessions)
 * [From the command line](#from-the-command-line)
 * [Providers](#providers)
@@ -120,7 +123,9 @@ the model gets no more tools and answers from what it has, and says so.
 | --- | --- |
 | Call graph | the function, its callers on the left and callees on the right: blue, a body in another file; dashed, no body in the project (a library function); orange, several candidates. Double-click one to open it in the Inspector. Below, the same as tables |
 | Cross-procedure CFG | the caller's and the callee's CFGs side by side, each block with its statements as they read in the source (`int i = s ? atoi(s) : 0;`, not clang's numbered elements), the block with the call in blue, and dashed lines for the call and the return |
-| Checker run | the warnings with their locations and path notes, how far the analyzer got, the calls it did not inline (with where their body is), what CTU brought in, the taint steps; *Open in the Inspector* shows the whole run, exploded graph included |
+| Checker run | the warnings with their locations and path notes, how far the analyzer got, the calls it did not inline (with where their body is), what CTU brought in, the taint steps and the rules file the taint checker read; *Open in the Inspector* shows the whole run, exploded graph included |
+| Taint graph | the CFG of the function and of each function the analyzer inlined on the way, joined at the call (dashed: the call and the return, red when the taint goes through), each taint step as a row of its block (source and sink red, propagation orange, sanitizer green, a call that does not carry the taint grey), and red lines for the taint going from step to step. Below, the steps: a click on one shows its block |
+| Taint rule | the rule added or replaced, the rules file with a button that opens it, whether the file's taint checker reads it from now on, and all of its rules, the new one marked |
 | Find definition | the file and linkage of the definition, or the candidates |
 | Project index | the totals, the calls that go into another file, the calls with several candidates |
 
@@ -139,6 +144,8 @@ for the model and a step for you.
 | `find_definition` | the definition a call from a file refers to, by the linker's rules: `static` functions of other files never match, C++ overloads are narrowed by the number of arguments | the project call graph |
 | `run_checkers` | the analyzer on one function: warnings with their path notes, how much it explored (blocks reached, a budget that ran out), the calls it did not inline and why, the functions CTU brought in from other files, the taint steps. Checkers and CTU can be set per call | `analyze()`, as the panel does |
 | `cross_procedure_cfg` | the CFGs of a caller and of a callee in any file, and the caller's block with the call | `debug.DumpCFG` twice |
+| `taint_graph` | the taint propagation graph of one function: the CFGs of it and of the functions inlined on the way, each taint step on its block (where it starts, the calls that carry it on, where it is cleaned, where it reaches a report, the calls that do not carry it), and the warnings. The taint checker is turned on if the file's checkers have none; CTU can be set per call | `analyze()`, and `debug.DumpCFG` of each function drawn |
+| `add_taint_rule` | adds a source, propagation, sanitizer or sink to the rules the file's taint checker reads, and points it at them. Only when you ask for it | writes the rules file and `.vscode/csa-inspector.json` |
 | `project_index` | the project in numbers, the calls that go into another file, the calls with several candidates, the files clang could not index | the project call graph |
 
 The project call graph is brought up to date on the first tool that needs it:
@@ -154,6 +161,51 @@ own reason can't tell the two apart.
 `run_checkers` with `ctu: true` needs the CTU index: without one it tells the
 model to ask you to run **CSA Inspector: Build CTU Index**, and does not build it
 itself (that takes a while on a large project, and writes to the workspace).
+
+## Taint rules and the taint graph
+
+**The taint graph.** Ask *show me how the input from getenv() reaches the index
+of table in lookup_row* and the agent calls `taint_graph`: the analyzer runs the
+function with the taint checker, and the step draws the path of the taint over
+the CFGs. Each block a step is in has a red border and a row per step; the
+functions the analyzer inlined on the way are drawn beside it, joined at the
+call. With CTU on, `row_of` comes in from `src/table.c`, the taint goes through
+it, and ArrayBoundV2 reports the index:
+
+![The taint graph of lookup_row with CTU on, the step pane expanded: lookup_row's CFG with the source in B4, the propagation of atoi in B2 and the sink in B1, and row_of's CFG from src/table.c joined at the call in B1](images/agent-taint-graph.png)
+
+A step is placed on the block of its own statement (`atoi(s)` in B2, the arm of
+the `?:`), in the function it happened in: a propagation inside an inlined
+helper is on the helper's block. A function inlined at two calls is drawn once
+for each.
+
+**Adding a rule.** Ask *add a propagation rule for row_of, from its argument to
+its result, and re-run lookup_row*: the agent calls `add_taint_rule`, then
+`taint_graph` or `run_checkers` again, and says what changed. The rule goes into
+the rules file the file's taint checker reads: the one its `Config` option
+names, else `.vscode/csa-taint-rules.yaml`. When the option is not set, it sets
+it for the file, in `.vscode/csa-inspector.json`, as *Save rules & re-run* in
+the Checkers tab does; the [rules editor](features.md#taint-rules) shows the
+same file. A rule of the same kind for the same function replaces the one
+there.
+
+![Agent mode, asked to add a rule and re-run: the taint graph before (it stops at row_of), the rule step selected on the right with the rules file and its rules, and the graph after (it reaches the sink)](images/agent-taint-rule.png)
+
+*The steps are real clang results; the answer is from a scripted stand-in for
+the model.*
+
+The model is told to change the rules only when you ask it to, and each change
+is a step you can read. A rule clang would refuse (a sanitizer of the return
+value: it cleans as the call starts) is refused with clang's reason, and a
+rules file that cannot be read is never written over. Arguments count from 0;
+-1 is the return value.
+
+The taint checker takes one rule per call: the file's sanitizers come first,
+then its sinks, then its propagations and sources, and its own rules for the C
+library (`getenv`, `atoi`, `strcpy`…) before all of them. So a sink and a
+propagation for one function report the argument but do not carry the taint on,
+and a rule for `atoi` does nothing. The rule step says so when the function has
+rules of another kind (seen with clang 18).
 
 ## Sessions
 

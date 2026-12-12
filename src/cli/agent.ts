@@ -131,6 +131,14 @@ async function main(argv: string[]): Promise<number> {
   const cc = findCompileCommands(runnerCfg);
   const runner = new ClangRunner(runnerCfg);
   let names: Promise<string[]> | undefined;
+  // Read again for each run: the agent may point a file's taint checker at new rules.
+  const currentOptions = () => {
+    try {
+      return loadOptions(root);
+    } catch {
+      return opts;
+    }
+  };
   const ctx = workspaceContext({
     root,
     runner,
@@ -139,7 +147,7 @@ async function main(argv: string[]): Promise<number> {
     extdefMapping: choice.extdef,
     jobs: os.cpus().length,
     ctuDir: path.resolve(root, '.csa-ctu'),
-    fileOptions: (f) => effectiveOptions(opts, root, f),
+    fileOptions: (f) => effectiveOptions(currentOptions(), root, f),
     defaultCheckers: pathCheckers,
     extraCheckers: defaultPathDebugCheckers(true),
     toolchain: async () => choice.report,
