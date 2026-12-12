@@ -1,10 +1,11 @@
 # The agent
 
 Ask a question about the code in your own words: *why does `lookup_row` get no
-warning?*, *where does `row_of` come from?*, *would CTU change this?* The agent
-answers from what the extension and clang can show, and nothing else: the
-project call graph, the analyzer's runs of one function, the CFGs, the path of
-the taint from call to call. Each thing it looks at is a numbered step you can read, and
+warning?*, *where does `row_of` come from?*, *would CTU change this?*, *what
+does the analyzer report in this file, or in the project?* The agent answers
+from what the extension and clang can show, and nothing else: the project call
+graph, the reports of the whole TUs you analyzed, the analyzer's runs of one
+function, the CFGs, the path of the taint from call to call. Each thing it looks at is a numbered step you can read, and
 the answer cites the steps it rests on, like `[step 3]`. Asked to, it also adds
 a rule to the taint checker's rules and runs it again: see
 [Taint rules and the taint graph](#taint-rules-and-the-taint-graph).
@@ -24,6 +25,7 @@ illustration from a scripted stand-in for the model, as each model words its own
 * [Asking](#asking)
 * [What each step shows](#what-each-step-shows)
 * [The tools](#the-tools)
+* [Reports of a whole TU and of the project](#reports-of-a-whole-tu-and-of-the-project)
 * [Taint rules and the taint graph](#taint-rules-and-the-taint-graph)
 * [Sessions](#sessions)
 * [From the command line](#from-the-command-line)
@@ -72,9 +74,14 @@ Agent mode has three columns:
   API: a pick is the model of the next question (a session asked of another
   model does not continue: the next question starts a new one). *Settings…* at
   its end opens the settings. **Scope** says what it is about: the function, its
-  file, or the project. The function is the one at the cursor in the editor
-  (with a C/C++ language server that names it), or the one the Inspector opened
-  last, whichever came last; the header shows it. Each tool call becomes a
+  whole TU (every function of the file), or the project. The function is the
+  one at the cursor in the editor (with a C/C++ language server that names it),
+  or the one the Inspector opened last, whichever came last; after *Analyze This
+  File* it is that whole TU, and after *Analyze Project* the project, until the
+  cursor moves to a function. The header shows it. With the question the model
+  is told what the scope is and what the saved whole-TU runs have of it (*its
+  saved whole-TU run has 3 reports, 1 in or from this function*), so it knows
+  where to start. Each tool call becomes a
   numbered card as soon as it ends, with what it found in one line. The answer
   follows, with `[step 3]` as links, and the evidence it rests on: the steps it
   cites and the warnings they found. **Stop** ends the model request and the
@@ -128,6 +135,8 @@ the model gets no more tools and answers from what it has, and says so.
 | Taint rule | the rule added or replaced, the rules file with a button that opens it, whether the file's taint checker reads it from now on, and all of its rules, the new one marked |
 | Find definition | the file and linkage of the definition, or the candidates |
 | Project index | the totals, the calls that go into another file, the calls with several candidates |
+| Reports | the saved whole-TU runs that match: the totals and the count by checker, the checkers said once, then each file with its reports (where, the checker, the function it is in and the one its analysis started in, its path notes, *Inspect* opens that function); *Show in CSA Reports* opens the view |
+| Whole TU | the file's new run: when, how long, the checkers, the functions a budget cut short (a click opens one), whether it was saved, and its reports as above |
 
 A location opens the file at that line. A step that failed shows why; the model
 was told the same and can try another way.
@@ -147,6 +156,8 @@ for the model and a step for you.
 | `taint_graph` | the taint propagation graph of one function: each taint step (where it starts, the calls that carry it on, where it is cleaned, where it reaches a report, the calls that do not carry it and why), in the function it happened in (the analyzed one, or one inlined on the way, from another file with CTU) and on its CFG block, and the warnings. The taint checker is turned on if the file's checkers have none; CTU can be set per call | `analyze()` |
 | `add_taint_rule` | adds a source, propagation, sanitizer or sink to the rules the file's taint checker reads, and points it at them. Only when you ask for it | writes the rules file and `.vscode/csa-inspector.json` |
 | `project_index` | the project in numbers, the calls that go into another file, the calls with several candidates, the files clang could not index | the project call graph |
+| `reports` | the saved whole-TU runs of the files you analyzed (*Analyze This File*) or of the whole project (*Analyze Project*): each report with its location, checker, path notes, the function it is in and the function its analysis started in; each file with when it ran, whether it changed since, and the functions a budget cut short. Filtered by file or folder, checker or package, and function | reads `.vscode/csa-inspector-reports.json` |
+| `analyze_tu` | the analyzer on a whole file: every function, with the file's checkers or the ones given, no exploded graph. With the file's own checkers the run is saved, as *Analyze This File* saves it | `analyzeTu()` |
 
 The project call graph is brought up to date on the first tool that needs it:
 only the files that changed since the last build run clang again. The exploded
@@ -161,6 +172,53 @@ own reason can't tell the two apart.
 `run_checkers` with `ctu: true` needs the CTU index: without one it tells the
 model to ask you to run **CSA Inspector: Build CTU Index**, and does not build it
 itself (that takes a while on a large project, and writes to the workspace).
+
+The calls not inlined, the functions CTU brought in and the taint steps come
+from the function's exploded graph, which `run_checkers` and `taint_graph` dump
+only when it can be read. A function whose node budget ran out, or whose
+exploration took more than 150 ms, has a graph of hundreds of megabytes to
+gigabytes: on FFmpeg, `filter_channel` of `af_afftdn.c` dumps 4.6 GB in 89
+seconds, for a node count. Its run says *no exploded graph: too big to read*,
+keeps the warnings with their path notes, and takes 2.6 s; the model can ask
+for the graph anyway (`exploded_graph: true`), and *Open in the Inspector*
+shows the function in the panel.
+
+## Reports of a whole TU and of the project
+
+**Analyze This File** and **Analyze Project** ([Reports first](features.md#reports-first-a-whole-tu-or-the-project))
+keep each file's whole-TU run in `.vscode/csa-inspector-reports.json`: its
+reports, each with the function it is in, the function its analysis started
+in and its path notes, the checkers, when it ran and the functions a budget cut
+short. The agent reads the same file, so it knows what was analyzed:
+
+* Looking at a whole TU (the Inspector shows a file without a function), the
+  model is told so, and how many reports its saved run has; for the project,
+  the totals of every saved run.
+* `reports` lists them: the project in a line per file (the checkers said once,
+  path notes left out of a long list), or one file, checker or function in
+  full. A file that changed since its run is marked: its reports may be out of
+  date.
+* `analyze_tu` analyzes a file that has no saved run, or changed, and saves it
+  (with the file's own checkers): the CSA Reports view shows it at once.
+* To explain a report, the model runs `run_checkers` or `taint_graph` on the
+  function its analysis started in: a callee that clang inlined is not
+  analyzed on its own.
+
+![Agent mode on the whole TU of zlib's gzread.c: the scope is Whole TU: gzread.c; step 1 reads its saved run (3 reports), step 2 runs gzgetc_, where the overflow in gz_read starts, without its exploded graph (the node budget ran out); on the right, the three reports with their functions and Inspect links](images/agent-tu-reports.png)
+
+After **Analyze Project** the scope is the project, and the model starts from
+every saved run:
+
+![Agent mode after Analyze Project: the scope is Project, step 3 reads the saved runs of 17 files (8 reports), and the right pane lists crc32.c's four reports in crc32_z, each analyzed from crc32, with the 21 checkers folded into one line](images/agent-project-reports.png)
+
+*zlib with clang 18 and the Security preset, in VS Code. The steps are real; the
+answers are from a scripted stand-in for the model.*
+
+*What does the analyzer report in libavfilter, and which report should I look
+at first?* on the 32 FFmpeg files of the [project run](features.md#the-project-the-csa-reports-view)
+is one `reports` step of 22 reports in 11 files, about 5,000 characters for the
+model, and no clang run. The command line reads the same file: run
+`csa-agent.sh` with `--file` and no `--function` for a whole TU.
 
 ## Taint rules and the taint graph
 

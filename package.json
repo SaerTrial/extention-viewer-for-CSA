@@ -45,6 +45,18 @@
         "category": "CSA Inspector"
       },
       {
+        "command": "csaInspector.analyzeFile",
+        "title": "Analyze This File (whole TU: reports)",
+        "category": "CSA Inspector",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "csaInspector.analyzeProject",
+        "title": "Analyze Project (every TU in compile_commands.json)",
+        "category": "CSA Inspector",
+        "icon": "$(run-all)"
+      },
+      {
         "command": "csaInspector.openFromCompileDb",
         "title": "Open Translation Unit from compile_commands.json…",
         "category": "CSA Inspector"
@@ -118,6 +130,47 @@
         "command": "csaInspector.agentClearApiKey",
         "title": "Clear Agent API Key",
         "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.reports.inspect",
+        "title": "Inspect Function",
+        "category": "CSA Inspector",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "csaInspector.reports.openTu",
+        "title": "Open TU in the Inspector",
+        "category": "CSA Inspector",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "csaInspector.reports.reveal",
+        "title": "Go to the Report",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.reports.groupBy",
+        "title": "Group Reports…",
+        "category": "CSA Inspector",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "csaInspector.reports.filter",
+        "title": "Filter Reports by Checker…",
+        "category": "CSA Inspector",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "csaInspector.reports.clear",
+        "title": "Clear Reports",
+        "category": "CSA Inspector",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "csaInspector.reports.refresh",
+        "title": "Refresh Reports",
+        "category": "CSA Inspector",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -128,9 +181,84 @@
           "group": "navigation@90"
         },
         {
+          "command": "csaInspector.analyzeFile",
+          "when": "editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
+          "group": "navigation@90"
+        },
+        {
           "command": "csaInspector.agentAsk",
           "when": "editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
           "group": "navigation@91"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "csaInspector.analyzeProject",
+          "when": "view == csaInspector.reports",
+          "group": "navigation@1"
+        },
+        {
+          "command": "csaInspector.reports.filter",
+          "when": "view == csaInspector.reports",
+          "group": "navigation@2"
+        },
+        {
+          "command": "csaInspector.reports.groupBy",
+          "when": "view == csaInspector.reports",
+          "group": "navigation@3"
+        },
+        {
+          "command": "csaInspector.reports.refresh",
+          "when": "view == csaInspector.reports",
+          "group": "navigation@4"
+        },
+        {
+          "command": "csaInspector.reports.clear",
+          "when": "view == csaInspector.reports",
+          "group": "more@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "csaInspector.reports.inspect",
+          "when": "view == csaInspector.reports && viewItem == csaReport",
+          "group": "inline"
+        },
+        {
+          "command": "csaInspector.reports.inspect",
+          "when": "view == csaInspector.reports && viewItem == csaReport",
+          "group": "navigation@1"
+        },
+        {
+          "command": "csaInspector.reports.openTu",
+          "when": "view == csaInspector.reports && viewItem == csaTu",
+          "group": "inline"
+        },
+        {
+          "command": "csaInspector.reports.openTu",
+          "when": "view == csaInspector.reports && viewItem =~ /^csa(Tu|Report)/",
+          "group": "navigation@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "csaInspector.reports.inspect",
+          "when": "false"
+        },
+        {
+          "command": "csaInspector.reports.openTu",
+          "when": "false"
+        },
+        {
+          "command": "csaInspector.reports.reveal",
+          "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "csaInspector.analyzeFile",
+          "when": "resourceLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
+          "group": "navigation@90"
         }
       ]
     },
@@ -173,7 +301,12 @@
             "core",
             "debug.ExprInspection"
           ],
-          "description": "Checkers enabled for the path-sensitive run that produces the exploded graph."
+          "description": "Checkers enabled for the path-sensitive runs (a function's, and the whole-TU run of a file or the project) on top of clang's default checkers. The Checkers tab sets them per file or for the project, with one-click presets."
+        },
+        "csaInspector.generateExplodedGraph": {
+          "type": "boolean",
+          "default": false,
+          "description": "Dump the exploded graph of every function the Inspector opens. Off (the default), a function is still analyzed with its checkers (reports, debug.Stats), but clang writes no graph, which on a large function would be slow and huge or cut short by the node budget. The Exploded graph tab generates one for the function on screen when asked."
         },
         "csaInspector.trimExplodedGraph": {
           "type": "boolean",
@@ -216,6 +349,11 @@
           "default": 0,
           "description": "Parallel clang runs when building the CTU index or the project call graph index. 0 = number of CPUs."
         },
+        "csaInspector.projectJobs": {
+          "type": "number",
+          "default": 0,
+          "description": "How many clang processes Analyze Project runs at once. 0: one per CPU of the machine that runs the analysis (the SSH host under Remote-SSH)."
+        },
         "csaInspector.agent.baseUrl": {
           "type": "string",
           "default": "",
@@ -244,7 +382,21 @@
           "description": "max_tokens of each request. 0: not sent, the API's default. Some thinking models need room for their reasoning (Kimi: 16000 or more); OpenAI's reasoning models refuse the parameter."
         }
       }
-    }
+    },
+    "views": {
+      "explorer": [
+        {
+          "id": "csaInspector.reports",
+          "name": "CSA Reports"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "csaInspector.reports",
+        "contents": "No translation unit analyzed yet. Analyze every TU of compile_commands.json with each file's checkers, or only the file in the editor:\n[Analyze Project](command:csaInspector.analyzeProject)\n[Analyze This File](command:csaInspector.analyzeFile)\nThe reports show here, and stay after a reload."
+      }
+    ]
   },
   "scripts": {
     "copy-media": "node -e \"require('fs').copyFileSync('node_modules/@hpcc-js/wasm-graphviz/dist/index.js','media/graphviz.js')\"",

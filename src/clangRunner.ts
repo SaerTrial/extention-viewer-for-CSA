@@ -392,7 +392,7 @@ export class ClangRunner {
   async run(
     file: string,
     cc1Flags: string[],
-    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean; signal?: AbortSignal } = {},
+    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean; signal?: AbortSignal; output?: string } = {},
   ): Promise<RunResult> {
     const { flags, cwd } = await this.compileCommand(file, opts.fileOptions);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
@@ -418,7 +418,7 @@ export class ClangRunner {
       ...xclang('-analyzer-output=text'),
       ...xclang(...extra),
       '-o',
-      this.tempFile(`out-${Math.random().toString(36).slice(2)}.plist`),
+      opts.output ?? this.tempFile(`out-${Math.random().toString(36).slice(2)}.plist`),
       file,
     ];
     if (!fs.existsSync(cwd)) {
@@ -481,7 +481,35 @@ export class ClangRunner {
     return this.run(file, ['-analyzer-display-progress'], { fileOptions, signal });
   }
 
-  /** Path-sensitive run that dumps the exploded graph to a dot file. */
+  /**
+   * The whole TU with the file's checkers, every function, no exploded graph: its
+   * reports. clang writes them twice: as text on stderr (warnings only, with their
+   * ranges) and as a plist that names each report's function and keeps its path.
+   * The plist's text is in `plist` (empty when clang wrote none) and the file is gone.
+   */
+  async analyzeTu(file: string, fileOptions?: FileOptions, extraCheckers: string[] = [], signal?: AbortSignal): Promise<RunResult & { plist: string; checkers: string[] }> {
+    const out = this.tempFile(`tu-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.plist`);
+    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
+    // -analyzer-output takes the last value: plist-multi-file after the text that run() asks for. The plist
+    // consumer prints each warning (without its notes) as text too.
+    const flags = [`-analyzer-checker=${checkers.join(',')}`, SHOW_TIME, PRINT_RANGES, '-analyzer-output=plist-multi-file'];
+    const r = await this.run(file, flags, { fileOptions, signal, output: out });
+    let plist = '';
+    try {
+      plist = fs.readFileSync(out, 'utf8');
+    } catch {
+      // clang stopped before writing it (an error, or cancelled)
+    }
+    fs.rmSync(out, { force: true });
+    return { ...r, plist, checkers };
+  }
+
+  /**
+   * Path-sensitive run of a function (or the file) with the file's checkers. With `dump`
+   * (the default) it writes the exploded graph to a dot file; without it, clang only
+   * explores and reports (`dotPath` is empty), which on a large function is the
+   * difference between seconds and a dump of gigabytes.
+   */
   async runExplodedGraph(
     file: string,
     analyzeFunction: string | undefined,
@@ -489,21 +517,22 @@ export class ClangRunner {
     fileOptions?: FileOptions,
     extraCheckers: string[] = [],
     signal?: AbortSignal,
+    dump = true,
   ): Promise<RunResult & { dotPath: string }> {
-    const dotPath = this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`);
+    const dotPath = dump ? this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`) : '';
     const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
     // The ranges tell what a report points at: `q.c:5:65:{5:76-5:77}: warning: …` (taintFlows() looks for a tainted value there).
-    const flags = [`-analyzer-checker=${checkers.join(',')}`, `-analyzer-dump-egraph=${dotPath}`, PRINT_RANGES];
+    const flags = [`-analyzer-checker=${checkers.join(',')}`, ...(dump ? [`-analyzer-dump-egraph=${dotPath}`] : []), PRINT_RANGES];
     if (analyzeFunction) {
       // A function defined in a header gets path-sensitive analysis (and a graph) only
       // with this. With -analyze-function it adds nothing else: only that function runs.
       flags.push('-analyzer-opt-analyze-headers');
     }
-    if (trim) {
+    if (trim && dump) {
       flags.push('-trim-egraph');
     }
     const r = await this.run(file, flags, { analyzeFunction, fileOptions, signal });
-    if (r.aborted) {
+    if (r.aborted && dotPath) {
       fs.rmSync(dotPath, { force: true }); // whatever clang had written
     }
     return { ...r, dotPath };

@@ -2,6 +2,8 @@
 // model answers from what they gave. Each tool call is a step the user can see,
 // and the answer cites the steps it rests on.
 import * as path from 'path';
+import { fileKey } from '../options';
+import { sourceChanged, summarizeStore, type ReportStore } from '../tuReports';
 import { chat, ProviderError, type ChatMessage, type ProviderConfig, type Usage } from './provider';
 import { AGENT_TOOLS, relPath, type AgentStep, type AgentTool, type AgentToolContext, type ToolOutcome } from './tools';
 
@@ -10,7 +12,9 @@ export const SYSTEM_PROMPT = `You answer questions about C, C++ and Objective-C 
 Rules:
 - Every fact about the code or the analysis comes from a tool result of this conversation. When the tools cannot tell, say so, and say which run would.
 - Each tool result starts with [step N]. Cite the steps your answer rests on, like [step 2] or [step 1, 3].
-- Start with the cheap tools: call_graph, find_definition and project_index read an index. run_checkers, cross_procedure_cfg and taint_graph run clang and take seconds.
+- Start with the cheap tools: call_graph, find_definition and project_index read an index; reports reads the saved whole-TU runs. run_checkers, analyze_tu, cross_procedure_cfg and taint_graph run clang and take seconds.
+- What the analyzer reports in a file or in the project: start with reports, the runs of every function of a file that the user saved (one file, or every file of the project). analyze_tu runs a file again when it has no saved run, it changed since, or other checkers are wanted.
+- A report's analysis may start in another function than the one the bug is in (a callee inlined into it): run run_checkers or taint_graph on the function it started in to see its path.
 - When the analyzer did not inline a call, do not guess what the callee does: say it was not inlined, and why.
 - Change the taint rules (add_taint_rule) only when the user asks you to. After a change, run the checkers again (run_checkers or taint_graph) and say what the rule changed.
 - Answer briefly: a few sentences or a short list. Name functions, files and lines as the tools do. Paths are relative to the workspace.`;
@@ -80,12 +84,46 @@ export function citedSteps(answer: string, steps: number[]): number[] {
   return [...out].sort((x, y) => x - y);
 }
 
-function scopeText(ctx: AgentToolContext, scope?: AgentScope): string {
-  if (!scope?.file && !scope?.fn) {
-    return '';
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/**
+ * What the user is looking at, said after the question: a function, a whole TU (every
+ * function of a file) or the project, and what the saved whole-TU runs have for it.
+ */
+export function scopeText(ctx: AgentToolContext, scope?: AgentScope): string {
+  let store: ReportStore | undefined;
+  try {
+    store = ctx.savedReports?.();
+  } catch {
+    store = undefined;
   }
-  const file = scope.file ? relPath(ctx.root, path.resolve(ctx.root, scope.file)) : undefined;
-  return `\n\n(The user is looking at ${scope.fn ? `function ${scope.fn}` : 'the file'}${file ? ` in ${file}` : ''}.)`;
+  const abs = scope?.file ? path.resolve(ctx.root, scope.file) : undefined;
+  const file = abs ? relPath(ctx.root, abs) : undefined;
+  const saved = abs && store ? store.files[fileKey(ctx.root, abs)] : undefined;
+  const parts: string[] = [];
+  if (scope?.fn) {
+    parts.push(`The user is looking at function ${scope.fn}${file ? ` in ${file}` : ''}.`);
+  } else if (file) {
+    parts.push(`The user is looking at the whole TU of ${file}: every function of the file.`);
+  }
+  if (abs && saved) {
+    const stale = sourceChanged(ctx.root, fileKey(ctx.root, abs), saved) ? ' (the file changed since)' : '';
+    const inFn = scope?.fn ? saved.reports.filter((r) => r.function === scope.fn || r.entry === scope.fn).length : undefined;
+    parts.push(
+      saved.error
+        ? `Its saved whole-TU run failed${stale}: ${saved.error}.`
+        : saved.reports.length
+          ? `Its saved whole-TU run${stale} has ${plural(saved.reports.length, 'report')}${inFn !== undefined ? `, ${inFn} in or from this function` : ''}: the reports tool lists them.`
+          : `Its saved whole-TU run${stale} has no reports.`,
+    );
+  } else if (file && !scope?.fn) {
+    parts.push('No whole-TU run of it is saved: analyze_tu runs one.');
+  }
+  if (!file && store && Object.keys(store.files).length) {
+    const s = summarizeStore(store);
+    parts.push(`The user asks about the project. Saved whole-TU runs: ${plural(s.reports, 'report')} in ${plural(s.files, 'file')}${s.failed ? ` (${s.failed} failed)` : ''}: the reports tool lists them.`);
+  }
+  return parts.length ? `\n\n(${parts.join(' ')})` : '';
 }
 
 function parseArgs(raw: string): Record<string, unknown> | string {

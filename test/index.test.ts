@@ -6,10 +6,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
-import { analyze, dumpText, type Analysis, type AnalysisContext, type AnalysisRequest } from '../src/analysis';
+import { FILE_RUN, analyze, dumpText, type Analysis, type AnalysisContext, type AnalysisRequest } from '../src/analysis';
 import { ClangRunner, type FileOptions } from '../src/clangRunner';
 import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectIndex, ProjectIndex, type CallTarget, type UnitIndex } from '../src/projectIndex';
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
+import { checkerPresets, eachParallel, entryFunction, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, upToDate, type TuResult } from '../src/tuReports';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -94,14 +95,26 @@ describe('analysis without the panel', () => {
   it('gives the reports and statistics of the path-sensitive run', async () => {
     const a = await analyze(context(), request('leak.c', undefined));
     assert.ok(a);
-    // A file: call graph and function list, no exploded graph run.
+    // A file: call graph, function list, and the whole TU with the checkers (its reports); no exploded graph.
     assert.equal(a.egraph, undefined);
-    assert.equal(a.slow, undefined);
-    assert.deepEqual(Object.keys(a.runs).sort(), ['debug.DumpCallGraph', 'function list']);
+    assert.ok(a.slow);
+    assert.deepEqual(Object.keys(a.runs).sort(), ['debug.DumpCallGraph', 'function list', FILE_RUN].sort());
+    assert.ok(a.reports.some((r) => r.checker === 'unix.Malloc' && r.function === 'process' && r.entry === 'process'), JSON.stringify(a.reports));
     const fn = a.functions[0];
     const b = await analyze(context(), request('leak.c', fn));
     assert.ok(b);
     assert.ok(b.stats.length > 0, 'debug.Stats');
+  });
+
+  it('analyzes a function without its exploded graph when it is off', async () => {
+    const a = await analyze(context(), request('leak.c', 'process', { egraph: false }));
+    assert.ok(a);
+    assert.equal(a.egraph, undefined);
+    assert.equal(a.egraphOff, true);
+    assert.equal(a.egraphUnavailable, undefined, 'off is not a failure');
+    assert.ok(a.reports.some((r) => r.checker === 'unix.Malloc'), 'the reports are still there');
+    assert.ok(a.stats.length > 0, 'and debug.Stats');
+    assert.ok(a.egraphRun && !a.egraphRun.args.some((x) => x.startsWith('-analyzer-dump-egraph')), a.egraphRun?.args.join(' '));
   });
 
   it('stops clang and gives nothing when aborted', async () => {
@@ -109,6 +122,128 @@ describe('analysis without the panel', () => {
     const pending = analyze(context(), request('sample.c', 'compute', { signal: abort.signal }));
     abort.abort();
     assert.equal(await pending, undefined);
+  });
+});
+
+describe('reports of a whole TU', () => {
+  let dir: string;
+  let tuRunner: ClangRunner;
+  const src = [
+    '#include <stdlib.h>',
+    'static int deref(int *p) { return *p; }',
+    'int top(void) { int *q = 0; return deref(q); }',
+    'int divide(int x) { return x / 0; }',
+    'int quiet(int x) { return x + 1; }',
+    '',
+  ].join('\n');
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-tu-test-'));
+    fs.writeFileSync(path.join(dir, 'tu.c'), src);
+    fs.writeFileSync(path.join(dir, 'compile_commands.json'), JSON.stringify([{ directory: dir, file: 'tu.c', arguments: ['cc', '-c', 'tu.c'] }]));
+    tuRunner = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: path.join(dir, 'compile_commands.json'), workspaceRoots: [dir], timeoutMs: 60_000 });
+  });
+  after(() => {
+    tuRunner.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('names the function of each report and the one its analysis starts in', async () => {
+    const r = await tuRunner.analyzeTu(path.join(dir, 'tu.c'), NO_OPTIONS, ['debug.Stats']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.plist, /<plist/);
+    assert.ok(r.args.includes('-analyzer-output=plist-multi-file'), r.args.join(' '));
+    const reports = tuReports(r.stderr, r.plist);
+    const deref = reports.find((x) => x.checker === 'core.NullDereference');
+    assert.ok(deref, JSON.stringify(reports));
+    // The bug is in deref, inlined into top: the analysis to open starts in top.
+    assert.equal(deref.function, 'deref');
+    assert.equal(deref.entry, 'top');
+    assert.equal(deref.line, 2);
+    assert.ok(deref.path.some((n) => /Calling 'deref'/.test(n.message)), 'the path, from the plist');
+    assert.ok(deref.ranges?.length, 'the ranges, from the text');
+    const div = reports.find((x) => x.checker === 'core.DivideZero');
+    assert.equal(div?.entry, 'divide');
+    assert.ok(!reports.some((x) => x.checker === 'debug.Stats'), 'debug.Stats is not a report');
+    // Without a plist: the text warnings.
+    assert.equal(tuReports(r.stderr, undefined).length, reports.length);
+  });
+
+  it('the whole-TU analysis has the reports and a stat per function', async () => {
+    const a = await analyze(
+      { runner: tuRunner, root: dir, checkerNames: async () => [] },
+      { file: path.join(dir, 'tu.c'), fileOptions: NO_OPTIONS, pathCheckers: { base: ['core'], extra: ['debug.Stats'] }, trim: false, toolchain: Promise.resolve(toolchain) },
+    );
+    assert.ok(a && !a.pending);
+    assert.deepEqual(a.reports.map((x) => x.entry).sort(), ['divide', 'top']);
+    assert.ok(a.stats.length >= 3, a.stats.map((s) => s.function).join(', '));
+  });
+
+  it('reads a plist: dicts, arrays, entities, booleans', () => {
+    assert.deepEqual(
+      parsePlist('<?xml version="1.0"?><!DOCTYPE plist><plist version="1.0"><dict><key>a</key><string>x &amp; &apos;y&apos;</string><key>n</key><integer>3</integer><key>t</key><true/><key>l</key><array><real>1.5</real><dict/></array><!-- c --></dict></plist>'),
+      { a: "x & 'y'", n: 3, t: true, l: [1.5, {}] },
+    );
+    assert.deepEqual(plistReports('<plist><dict><key>files</key><array/></dict></plist>'), []);
+    assert.equal(entryFunction([{ depth: 0, message: "Calling 'g'" }, { depth: 1, message: "Entered call from 'f'" }], 'g'), 'f');
+    assert.equal(entryFunction([{ depth: 0, message: 'x' }], 'g'), 'g');
+  });
+
+  it('keeps the results per file, and says what is up to date', () => {
+    const store = loadReports(dir);
+    assert.deepEqual(store, { version: 1, files: {} });
+    const key = runKey({ clang: 'clang', checkers: ['core', 'unix'], options: {} });
+    assert.equal(key, runKey({ clang: 'clang', checkers: ['unix', 'core'], options: {} }), 'the order of the checkers does not matter');
+    assert.notEqual(key, runKey({ clang: 'clang', checkers: ['core'], options: {} }));
+    const res: TuResult = { analyzedAt: 1, mtimeMs: 5, key, checkers: ['core'], timeMs: 10, code: 0, reports: [{ checker: 'core.X', severity: 'warning', message: 'm', file: 'a.c', line: 1, column: 1, path: [] }], cwd: dir };
+    store.files['a.c'] = res;
+    store.files['b.c'] = { ...res, error: 'boom', reports: [] };
+    saveReports(dir, store);
+    assert.deepEqual(loadReports(dir), store);
+    assert.ok(upToDate(res, 5, key));
+    assert.ok(!upToDate(res, 6, key), 'the source changed');
+    assert.ok(!upToDate(res, 5, 'other'), 'other checkers or options');
+    assert.ok(!upToDate(store.files['b.c'], 5, key), 'a failed run is done again');
+    assert.deepEqual(summarizeStore(store), { files: 2, analyzed: 1, failed: 1, reports: 1, byChecker: [['core.X', 1]] });
+  });
+
+  it('runs a list of files a few at a time, and stops when aborted', async () => {
+    let running = 0;
+    let most = 0;
+    const done: number[] = [];
+    await eachParallel([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+      running++;
+      most = Math.max(most, running);
+      await new Promise((r) => setTimeout(r, 5));
+      done.push(n);
+      running--;
+    });
+    assert.equal(most, 3);
+    assert.deepEqual(done.sort(), [1, 2, 3, 4, 5, 6, 7]);
+    const abort = new AbortController();
+    const seen: number[] = [];
+    await eachParallel([1, 2, 3, 4], 1, async (n) => {
+      seen.push(n);
+      if (n === 2) abort.abort();
+    }, abort.signal);
+    assert.deepEqual(seen, [1, 2]);
+  });
+
+  it('fits the checker presets to the checkers of this clang', async () => {
+    const all = ['core.NullDereference', 'core.DivideZero', 'unix.Malloc', 'deadcode.DeadStores', 'security.insecureAPI.gets', 'security.insecureAPI.strcpy', 'security.ArrayBound', 'alpha.security.ArrayBoundV2', 'optin.taint.GenericTaint', 'debug.Stats', 'apiModeling.Errno'];
+    const p = Object.fromEntries(checkerPresets(all).map((x) => [x.id, x.checkers]));
+    assert.deepEqual(p.default, ['core', 'apiModeling', 'unix', 'deadcode', 'security.insecureAPI.gets']);
+    assert.ok(p.security.includes('security.ArrayBound') && p.security.includes('alpha.security') && p.security.includes('optin.taint'), p.security.join(', '));
+    assert.ok(!p.security.includes('security.insecureAPI.strcpy'), 'not the checkers that flag every strcpy');
+    assert.deepEqual(p.everything, ['alpha', 'core', 'deadcode', 'optin', 'security', 'unix']);
+    // With this clang's own list every preset is runnable.
+    const help = await runner.checkerHelp();
+    const names = [help.stable, help.alpha].join('\n').split('\n').map((l) => l.match(/^  ([a-zA-Z][\w.]+)/)?.[1]).filter((x): x is string => !!x);
+    for (const preset of checkerPresets(names)) {
+      assert.ok(preset.checkers.length > 0, preset.id);
+      const res = await tuRunner.analyzeTu(path.join(dir, 'tu.c'), { ...NO_OPTIONS, checkers: preset.checkers });
+      assert.equal(res.code, 0, `${preset.id}: ${res.stderr.slice(0, 500)}`);
+      assert.ok(tuReports(res.stderr, res.plist).some((x) => x.checker === 'core.DivideZero'), preset.id);
+    }
   });
 });
 
