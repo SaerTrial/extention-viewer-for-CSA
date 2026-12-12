@@ -700,6 +700,8 @@ changing a row's kind later keeps its arguments where they still fit. A
 qualified name (`net::recv_packet`) is split into the rule's `Scope` and
 `Name`. The rules come on top of the checker's built-in ones.
 
+![Taint rules being written for lookup_row: a propagation for row_of from the button on its not propagated step, then a sink and a sanitizer picked in + Add rule…](images/taint-rules-add.png)
+
 *Save rules & re-run* writes `.vscode/csa-taint-rules.yaml`, sets the checker's
 `Config` to it for this file, and runs again, so the steps above show what the
 rules changed. *Stop using for this file* takes the option off and leaves the
