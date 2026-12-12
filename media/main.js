@@ -2245,7 +2245,7 @@
         el('p', { class: 'note' }, `${actor.taggedNodes} ● · ${actor.stateChanges} ◆ · ${reps.length} report${reps.length === 1 ? '' : 's'}`),
         el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
         reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
-        takesPartInTaint(m, actor.name) ? taintSection(m) : null,
+        takesPartInTaint(m, actor.name) ? [taintSection(m), taintRulesSection(m)] : null,
         el('h4', {}, `Timeline (${actor.events.length})`),
         el('ol', { class: 'timeline mono' }, actor.events.slice(0, 400).map((e) =>
           el('li', { class: e.kind },
@@ -2256,7 +2256,8 @@
         actor.events.length > 400 ? el('p', { class: 'note' }, `${actor.events.length - 400} more events not shown.`) : null,
       );
     } else {
-      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph.' : (m.egraphUnavailable || 'No exploded graph for this function.')));
+      add(timeline, el('p', { class: 'note' }, m.egraph ? 'No checker left a trace in this exploded graph.' : (m.egraphUnavailable || 'No exploded graph for this function.')),
+        m.pathCheckers.some((c) => /taint/i.test(c)) || (m.taintRules && m.taintRules.applied) ? taintRulesSection(m) : null);
     }
 
     const left = el('div', { class: 'pane narrow' },
@@ -2333,9 +2334,165 @@
               report >= 0 ? link(s.message, () => { S.report = { idx: report, step: -1 }; S.tab = 'reports'; render(); }) : s.message || '')
               // The checker whose transition it is, when the node names it (clang's own taint checker does not).
               : s.checker ? el('div', {}, s.checker) : null,
-            r ? el('div', { class: r.info ? 'note' : 'eg-why' }, callReasonView(r, 'checkers')) : null));
+            r ? el('div', { class: r.info ? 'note' : 'eg-why' }, callReasonView(r, 'checkers')) : null,
+            s.kind === 'stop' && m.taintRules ? el('div', { class: 'toolbar taint-fix' },
+              btn('Rule: carry the taint through', () => addTaintRule(m, ruleForCall(s, r, 'propagation')), 'small', 'Add a propagation rule for this call to the taint rules below; save to re-run with it'),
+              btn('Rule: report it as a sink', () => addTaintRule(m, ruleForCall(s, r, 'sink')), 'small', 'Add a sink rule: a tainted argument of this call is reported')) : null));
       })),
     ];
+  }
+
+  // ---------- Taint rules (the taint checker's Config YAML) ----------
+  const RULE_KINDS = {
+    source: ['source', 'What the call returns or writes is tainted, whatever it takes (a propagation without SrcArgs).'],
+    propagation: ['propagation', 'When an argument under "from" is tainted, what is under "to" is tainted after the call.'],
+    filter: ['sanitizer', 'A filter: what is under "to" is no longer tainted after the call.'],
+    sink: ['sink', 'A tainted value in an argument under "to" is reported.'],
+  };
+  const argList = (xs) => (xs || []).join(', ');
+  function parseArgs(text) {
+    const parts = String(text).split(/[\s,]+/).filter(Boolean);
+    const out = parts.map((p) => (/^ret(urn)?$/i.test(p) ? -1 : Number(p)));
+    return out.every((n) => Number.isInteger(n)) ? out : null;
+  }
+  const qualified = (r) => (r.scope ? r.scope.replace(/::$/, '') + '::' : '') + r.name;
+  function unqualify(text) {
+    const t = String(text).replace(/\s+/g, '').replace(/\(.*$/, '');
+    const i = t.lastIndexOf('::');
+    if (i < 0) return { name: t, scope: undefined };
+    return { name: t.slice(i + 2), scope: t.slice(0, i).replace(/^::/, '') || undefined };
+  }
+  // The arguments of a call as clang prints it: top-level commas only.
+  function callArgCount(stmt) {
+    const open = stmt.indexOf('(');
+    if (open < 0 || !stmt.endsWith(')')) return 0;
+    const body = stmt.slice(open + 1, -1);
+    if (!body.trim()) return 0;
+    let depth = 0, n = 1, q = null;
+    for (const c of body) {
+      if (q) { if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if ('([{<'.includes(c)) depth++;
+      else if (')]}>'.includes(c)) depth--;
+      else if (c === ',' && depth === 0) n++;
+    }
+    return n;
+  }
+  // A rule for a call the taint stopped at: every argument as the source of the taint, and what the step names as new values.
+  function ruleForCall(s, r, kind) {
+    const callee = (r && r.callee) || (s.stmt.match(/^([\w:~]+)\s*\(/) || [])[1] || s.stmt;
+    const n = callArgCount(s.stmt);
+    const all = Array.from({ length: n }, (_, i) => i);
+    const { name, scope } = unqualify(callee);
+    if (kind === 'sink') return { kind, name, scope, args: all.length ? all : [0] };
+    const to = [...new Set(s.values.map((v) => {
+      const w = v.where || '';
+      if (/return/.test(w)) return -1;
+      const k = /^(\d+)\w*\s+argument/.exec(w);
+      return k ? Number(k[1]) - 1 : null;
+    }).filter((x) => x !== null))];
+    return { kind, name, scope, srcArgs: all.length ? all : [0], dstArgs: to.length ? to : [-1] };
+  }
+  function taintDraft(m) {
+    const key = JSON.stringify([m.taintRules.path, m.taintRules.rules]);
+    if (S.taintDraftKey !== key) {
+      S.taintDraftKey = key;
+      S.taintDraft = m.taintRules.rules.map((r) => Object.assign({}, r));
+    }
+    return S.taintDraft;
+  }
+  function addTaintRule(m, rule) {
+    const d = taintDraft(m);
+    if (!d.some((x) => JSON.stringify(x) === JSON.stringify(rule))) d.push(rule);
+    S.taintRulesOpen = true;
+    render();
+    setTimeout(() => { const t = document.querySelector('.taint-rules'); if (t) t.scrollIntoView({ block: 'nearest' }); }, 0);
+  }
+  function ruleProblem(r) {
+    if (!/^[A-Za-z_~][\w~]*$|^operator\S+$/.test(r.name.trim())) return 'not a function name';
+    if ((r.kind === 'source' || r.kind === 'propagation') && !(r.dstArgs || []).length && r.variadicType !== 'Dst') return 'nothing under "to"';
+    if (r.kind === 'propagation' && !(r.srcArgs || []).length && r.variadicType !== 'Src') return 'nothing under "from"';
+    if ((r.kind === 'filter' || r.kind === 'sink') && !(r.args || []).length) return 'no arguments';
+    return null;
+  }
+  function taintRulesSection(m) {
+    const tr = m.taintRules;
+    if (!tr) return null;
+    const draft = taintDraft(m);
+    const box = el('div', { class: 'taint-rules' });
+    const changed = () => JSON.stringify(draft.filter((r) => r.name.trim())) !== JSON.stringify(tr.rules);
+    function paint() {
+      box.innerHTML = '';
+      const save = btn('Save rules & re-run', () => {
+        const kept = draft.filter((r) => r.name.trim());
+        const bad = kept.find(ruleProblem);
+        if (bad) { S.taintRulesBad = `${qualified(bad)}: ${ruleProblem(bad)}`; paint(); return; }
+        S.taintRulesBad = null;
+        post({ type: 'saveTaintRules', rules: kept, apply: true });
+      }, changed() || !tr.applied ? 'primary' : '', `Write ${tr.shownPath} and have the taint checker of this file read it (${tr.option})`);
+      const row = (r, i) => {
+        const [word, title] = RULE_KINDS[r.kind];
+        const field = (key, placeholder, tip) => el('input', {
+          type: 'text', class: 'mono args', spellcheck: false, placeholder, title: tip,
+          value: argList(r[key]),
+          oninput: (e) => { const v = parseArgs(e.currentTarget.value); e.currentTarget.classList.toggle('bad', !v); if (v) { r[key] = v; sync(); } },
+        });
+        const problem = r.name.trim() ? ruleProblem(r) : null;
+        return el('tr', {},
+          el('td', {}, el('select', { title, class: 'badge taint-' + (r.kind === 'filter' ? 'filter' : r.kind), onchange: (e) => {
+            const k = e.currentTarget.value;
+            const to = r.kind === 'filter' || r.kind === 'sink' ? r.args : r.dstArgs;
+            const from = r.srcArgs;
+            draft[i] = Object.assign({ kind: k, name: r.name, scope: r.scope },
+              k === 'propagation' ? { srcArgs: from && from.length ? from : [0], dstArgs: to && to.length ? to : [-1] }
+                : k === 'source' ? { dstArgs: to && to.length ? to : [-1] } : { args: to && to.length ? to.filter((x) => x >= 0) : [0] });
+            paint();
+          } }, Object.entries(RULE_KINDS).map(([k, [w]]) => el('option', { value: k, selected: k === r.kind }, w)))),
+          el('td', {}, el('input', { type: 'text', class: 'mono fn', spellcheck: false, placeholder: 'function, or ns::function', value: qualified(r), title: 'The function the rule is for; a qualifier goes to Scope',
+            oninput: (e) => { Object.assign(r, unqualify(e.currentTarget.value)); if (!r.scope) delete r.scope; sync(); } })),
+          el('td', {}, r.kind === 'propagation' ? field('srcArgs', '0', 'Arguments whose taint the call takes, from 0') : el('span', { class: 'note' }, '—')),
+          el('td', {}, field(r.kind === 'filter' || r.kind === 'sink' ? 'args' : 'dstArgs', r.kind === 'filter' || r.kind === 'sink' ? '0' : '-1',
+            r.kind === 'sink' ? 'Arguments that are reported when tainted' : r.kind === 'filter' ? 'Arguments no longer tainted after the call' : 'What is tainted after the call: -1 is the return value, 0 the first argument'),
+            r.variadicType && r.variadicType !== 'None' ? el('span', { class: 'note', title: 'Kept as it is in the YAML' }, ` +variadic ${r.variadicType}${r.variadicIndex !== undefined ? ' from ' + r.variadicIndex : ''}`) : null),
+          el('td', {}, el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(i, 1); paint(); } }, '×'),
+            problem ? el('span', { class: 'warn', title: problem }, ' ⚠') : null));
+      };
+      const blank = (kind) => () => {
+        draft.push(kind === 'propagation' ? { kind, name: '', srcArgs: [0], dstArgs: [-1] } : kind === 'source' ? { kind, name: '', dstArgs: [-1] } : { kind, name: '', args: [0] });
+        paint();
+        const ins = box.querySelectorAll('input.fn');
+        if (ins.length) ins[ins.length - 1].focus();
+      };
+      add(box,
+        el('h4', {}, `Taint rules (${tr.rules.length})`),
+        el('p', { class: 'note' },
+          el('span', { class: 'mono link', title: tr.path, onclick: () => post({ type: 'openTaintRules' }) }, tr.shownPath), ' · ',
+          tr.applied ? [el('span', { class: 'badge good' }, 'in the run'), tr.appliedBy === 'defaults' ? ' (from the project defaults)' : ' for this file']
+            : [el('span', { class: 'badge' }, 'not in the run'), tr.exists ? ' for this file' : ''],
+          ' · ', el('span', { class: 'mono' }, tr.option)),
+        tr.staleOption ? el('p', { class: 'eg-why' }, 'The rules are set under ', el('span', { class: 'mono' }, tr.staleOption), ', a name this clang does not have. Saving moves them to ', el('span', { class: 'mono' }, tr.option), '.') : null,
+        tr.error ? el('p', { class: 'warn' }, 'Could not read the rules: ', tr.error, ' ', btn('Open YAML', () => post({ type: 'openTaintRules' }), 'small')) : null,
+        draft.length ? el('table', { class: 'taint-rule-table' },
+          el('tr', {}, el('th', {}, 'Kind'), el('th', {}, 'Function'), el('th', { title: 'Arguments whose taint a propagation takes' }, 'From'), el('th', { title: 'Tainted after the call (source, propagation), cleaned (sanitizer), or checked (sink)' }, 'To'), el('th', {}, '')),
+          draft.map(row))
+          : el('p', { class: 'note' }, 'No rules yet. Add one, or use the buttons on a "not propagated" step above.'),
+        el('p', { class: 'note' }, 'Arguments count from 0; -1 (or "ret") is the return value. These come on top of the checker\'s built-in rules.'),
+        el('div', { class: 'toolbar' },
+          btn('+ Source', blank('source'), 'small', RULE_KINDS.source[1]),
+          btn('+ Propagation', blank('propagation'), 'small', RULE_KINDS.propagation[1]),
+          btn('+ Sanitizer', blank('filter'), 'small', RULE_KINDS.filter[1]),
+          btn('+ Sink', blank('sink'), 'small', RULE_KINDS.sink[1])),
+        S.taintRulesBad ? el('p', { class: 'warn' }, 'Not saved: ', S.taintRulesBad) : null,
+        el('div', { class: 'toolbar', style: 'margin-top:6px' },
+          save,
+          changed() ? btn('Discard changes', () => { S.taintDraftKey = null; render(); }, '') : null,
+          tr.applied && tr.appliedBy === 'file' ? btn('Stop using for this file', () => post({ type: 'useTaintRules', on: false }), '', 'Leave the rules file as it is; run without it') : null,
+          btn('Open YAML', () => post({ type: 'openTaintRules' }), '', 'Edit the file itself')));
+      sync = () => { save.className = changed() || !tr.applied ? 'primary' : ''; };
+    }
+    let sync = () => {};
+    paint();
+    return box;
   }
 
   function diffView(before, after) {

@@ -27,6 +27,7 @@ import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf }
 import { compareOptionValues } from '../src/compare';
 import { buildCtuIndex, parseCtuIndex, readCtuIndex, sourcesNotInIndex, usrName, type CtuIndex } from '../src/ctu';
 import { calleeText, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
+import { parseRulesYaml, ruleProblem, rulesToYaml, splitQualified, taintConfigOption, writeRulesFile, type TaintRule } from '../src/taintConfig';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
 import { LOOP_TAG, blockCoverage, droppedReports, explainSink, pathEnds, reportOwners, reportWarnings, systemHeaderTest, tagChecker } from '../src/pathEnds';
 import { checkToolchain, llvmMajor, toolchainSummary, type ToolchainReport } from '../src/toolchain';
@@ -3733,6 +3734,72 @@ describe('taint propagation', () => {
     if (!ctu) return;
     assert.deepEqual(ctu.tree, ['source getenv("DEMO_ROW") [return value → s]', '  propagation atoi(s) [return value → i]', '    sink table[row_of(i)] [row_of(i)]']);
     assert.match(ctu.step('table[row_of(i)]').message!, INDEX);
+  });
+
+  it('a rule written from the panel carries the taint past a call it stopped at', async (t) => {
+    // What "Rule: carry the taint through" on the row_of(i) step adds, saved by the panel.
+    const yaml = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'csa-taint-rules-')), 'rules.yaml');
+    writeRulesFile(yaml, [{ kind: 'propagation', name: 'row_of', srcArgs: [0], dstArgs: [-1] }]);
+    const withRule = await flow(t, demoFlow, 'lookup_row', { noIndex: true, config: { [CONFIG]: yaml } });
+    if (!withRule) return;
+    assert.deepEqual(withRule.tree, [
+      'source getenv("DEMO_ROW") [return value → s]',
+      '  propagation atoi(s) [return value → i]',
+      '    propagation row_of(i) [return value]',
+      '      sink table[row_of(i)] [row_of(i)]',
+    ]);
+    assert.match(withRule.step('table[row_of(i)]').message!, INDEX);
+    // The panel's own rules for flows.c's t_rules: a source, a propagation and a sink, as rules.yaml has them.
+    writeRulesFile(yaml, [
+      { kind: 'source', name: 'read_request', dstArgs: [-1] },
+      { kind: 'propagation', name: 'decode', srcArgs: [0], dstArgs: [-1] },
+      { kind: 'filter', name: 'sanitize', args: [0] },
+      { kind: 'sink', name: 'run_query', args: [0] },
+    ]);
+    const rules = await flow(t, flowsC, 't_rules', { config: { [CONFIG]: yaml } });
+    assert.deepEqual(rules!.tree, ['source read_request() [return value → req]', '  propagation decode(req) [return value → q]', '    sink run_query(q) [1st argument]']);
+  });
+});
+
+describe('taint rules (the taint checker\'s Config)', () => {
+  it('reads the YAML clang reads, a propagation without SrcArgs as a source', () => {
+    const text = fs.readFileSync(path.join(root, 'test', 'fixtures', 'taint', 'rules.yaml'), 'utf8');
+    assert.deepEqual(parseRulesYaml(text), [
+      { kind: 'source', name: 'read_request', dstArgs: [-1] },
+      { kind: 'propagation', name: 'decode', srcArgs: [0], dstArgs: [-1] },
+      { kind: 'filter', name: 'sanitize', args: [0] },
+      { kind: 'sink', name: 'run_query', args: [0] },
+    ]);
+  });
+
+  it('writes what it reads back, with scopes, variadic arguments and block lists', () => {
+    const rules: TaintRule[] = [
+      { kind: 'source', name: 'recv_packet', scope: 'net::io', dstArgs: [1, -1] },
+      { kind: 'propagation', name: 'my_sprintf', srcArgs: [1], dstArgs: [0], variadicType: 'Src', variadicIndex: 2 },
+      { kind: 'filter', name: 'escape', args: [0] },
+      { kind: 'sink', name: 'exec', scope: 'std', args: [0, 1] },
+    ];
+    assert.deepEqual(parseRulesYaml(rulesToYaml(rules, 'a header')), rules);
+    assert.deepEqual(parseRulesYaml('Sinks:\n  - Name: "system"   # quoted\n    Args:\n      - 0\n      - 1\n'), [{ kind: 'sink', name: 'system', args: [0, 1] }]);
+    assert.deepEqual(parseRulesYaml('# nothing yet\n'), []);
+  });
+
+  it('says where a file is wrong', () => {
+    assert.throws(() => parseRulesYaml('Sources:\n  - Name: x\n'), /line 1: "Sources" is not a list/);
+    assert.throws(() => parseRulesYaml('Sinks:\n  - Name: x\n'), /Args is required/);
+    assert.throws(() => parseRulesYaml('Filters:\n  - Name: x\n    Args: [a]\n'), /"a" is not an argument index/);
+  });
+
+  it('checks a rule before clang does, and names the checker that reads it', () => {
+    assert.equal(ruleProblem({ kind: 'propagation', name: 'f', srcArgs: [0], dstArgs: [-1] }), undefined);
+    assert.match(ruleProblem({ kind: 'propagation', name: 'f', dstArgs: [-1] })!, /make it a source/);
+    assert.match(ruleProblem({ kind: 'source', name: 'f', dstArgs: [] })!, /nothing becomes tainted/);
+    assert.match(ruleProblem({ kind: 'sink', name: 'ns::f', args: [0] })!, /Scope/);
+    assert.match(ruleProblem({ kind: 'sink', name: 'f', args: [-2] })!, /not an argument index/);
+    assert.deepEqual(splitQualified('::a::b::f(int)'), { name: 'f', scope: 'a::b' });
+    assert.deepEqual(splitQualified('getenv'), { name: 'getenv' });
+    assert.equal(taintConfigOption(['core.DivideZero', 'optin.taint.TaintPropagation', 'optin.taint.GenericTaint']), 'optin.taint.TaintPropagation:Config');
+    assert.equal(taintConfigOption(['core.DivideZero']), 'alpha.security.taint.TaintPropagation:Config');
   });
 });
 
