@@ -16,10 +16,10 @@ import {
 // proportional font and the boxes come out ~30% too narrow for monospace text.
 // Courier's metrics are a fixed 0.6 em, like Menlo, Consolas and DejaVu Sans Mono,
 // which main.css draws the text in.
-const FONT = 'fontname="Courier",fontsize=10';
+export const FONT = 'fontname="Courier",fontsize=10';
 
 /** Escape text for use inside an HTML-like Graphviz label. */
-function h(s: string): string {
+export function h(s: string): string {
   return s
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -29,7 +29,8 @@ function h(s: string): string {
     .replace(/\[/g, '&#91;');
 }
 
-function q(s: string): string {
+/** A quoted dot string. */
+export function q(s: string): string {
   return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
 

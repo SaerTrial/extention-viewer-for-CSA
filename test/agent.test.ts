@@ -10,9 +10,10 @@ import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
+import { callGraphDot, compactCfg, crossCfgDot, stepView } from '../src/agent/evidence';
 import { citedSteps, runAgent, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
-import { chat, chatUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
-import { addTurn, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
+import { chat, chatUrl, listModels, modelsUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
+import { addTurn, deleteSession, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
 import { AGENT_TOOLS, callBlocks, toolByName, type AgentTool, type AgentToolContext, type StepData } from '../src/agent/tools';
 import { formatEnd, formatStep } from '../src/agent/transcript';
 import { agentRunOptions, workspaceContext } from '../src/agent/workspace';
@@ -26,12 +27,23 @@ const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
 const root = path.resolve(__dirname, '..', '..');
 
+/** Graphviz as the page has it (media/graphviz.js is a copy): dot to SVG. */
+let graphviz: Promise<{ dot(dot: string): string }> | undefined;
+function layout(dot: string): Promise<string> {
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const dynImport = new Function('s', 'return import(s)') as (s: string) => Promise<{ Graphviz: { load(): Promise<{ dot(dot: string): string }> } }>;
+  graphviz ??= dynImport(path.join(root, 'node_modules/@hpcc-js/wasm-graphviz/dist/index.js')).then((m) => m.Graphviz.load());
+  return graphviz.then((gv) => gv.dot(dot));
+}
+const svgIds = (svg: string) => [...svg.matchAll(/<g id="([^"]+)" class="(?:node|edge|cluster)"/g)].map((m) => m[1].replace(/&#45;/g, '-'));
+
 // ---------------------------------------------------------------------------
 // A stand-in for the model API
 // ---------------------------------------------------------------------------
 
 interface Seen {
   headers: http.IncomingHttpHeaders;
+  method: string;
   url: string;
   body: { model: string; messages: ChatMessage[]; tools?: { function: { name: string } }[]; tool_choice?: string; max_tokens?: number; temperature?: number };
 }
@@ -49,7 +61,8 @@ async function stub(script: (req: Seen, n: number) => Reply): Promise<{ url: str
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
-      const s: Seen = { headers: req.headers, url: req.url ?? '', body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+      const text = Buffer.concat(chunks).toString('utf8');
+      const s: Seen = { headers: req.headers, method: req.method ?? '', url: req.url ?? '', body: text ? JSON.parse(text) : undefined! };
       seen.push(s);
       const r = script(s, seen.length - 1);
       const send = () => {
@@ -187,6 +200,32 @@ describe('model API client', () => {
       for (const e of await Promise.allSettled([chat(cfg, { messages: msg })])) {
         assert.ok(e.status === 'rejected' && !String((e.reason as Error).message).includes(KEY));
       }
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('lists the models of an API, with the key, and says why it could not', async () => {
+    assert.equal(modelsUrl('https://api.example.com/v1/'), 'https://api.example.com/v1/models');
+    assert.equal(modelsUrl('https://api.example.com/v1/chat/completions'), 'https://api.example.com/v1/models');
+    const s = await stub((_r, n) =>
+      n === 0
+        ? { json: { object: 'list', data: [{ id: 'kimi-k3-pro' }, { id: 'kimi-k3' }, { id: 'kimi-k3' }, { object: 'model' }] } }
+        : n === 1
+          ? { status: 401, json: { error: { message: 'Invalid Authentication' } } }
+          : n === 2
+            ? { status: 404, raw: 'Not Found' }
+            : { json: { choices: [] } },
+    );
+    try {
+      assert.deepEqual(await listModels({ baseUrl: s.url, apiKey: KEY }), ['kimi-k3', 'kimi-k3-pro']);
+      assert.equal(s.seen[0].method, 'GET');
+      assert.equal(s.seen[0].url, '/v1/models');
+      assert.equal(s.seen[0].headers.authorization, `Bearer ${KEY}`);
+      await assert.rejects(listModels({ baseUrl: s.url, apiKey: KEY }), (e: ProviderError) => e.status === 401 && /Invalid Authentication/.test(e.message) && /Check the API key/.test(e.message) && !e.message.includes(KEY));
+      await assert.rejects(listModels({ baseUrl: s.url }), (e: ProviderError) => e.status === 404 && /type the model name/.test(e.message));
+      await assert.rejects(listModels({ baseUrl: s.url }), (e: ProviderError) => e.kind === 'format' && /no list of models/.test(e.message));
+      assert.equal(s.seen[2].headers.authorization, undefined);
     } finally {
       await s.close();
     }
@@ -357,7 +396,25 @@ describe('agent sessions', () => {
       const older = newSession('older', 'm', 'u', new Date('2026-12-01T00:00:00Z'));
       saveSession(dir, older);
       assert.deepEqual(listSessions(dir).map((x) => x.id), [s.id, older.id]);
+      // What the sessions list shows: the steps so far, and what the first question was about.
+      assert.deepEqual(listSessions(dir)[0], { id: s.id, title: 'Why is there no warning in lookup_row?', updated: '2026-12-10T09:31:00.000Z', turns: 1, steps: 1, file: undefined, fn: 'lookup_row' });
+      s = addTurn(s, 'And row_of?', { file: path.join(dir, 'src', 'table.c'), fn: 'row_of' }, run, new Date('2026-12-10T09:40:00Z'));
+      saveSession(dir, s);
+      // A question about the project (no scope) names nothing: the first one that has a scope does.
+      let p = newSession('Which calls go into another file?', 'm', 'u', new Date('2026-12-09T00:00:00Z'));
+      p = addTurn(p, 'Which calls go into another file?', undefined, { ...run, steps: [] }, new Date('2026-12-09T00:00:00Z'));
+      p = addTurn(p, 'And from table.c?', { file: path.join(dir, 'src', 'table.c') }, run, new Date('2026-12-09T00:01:00Z'));
+      saveSession(dir, p);
+      assert.deepEqual(
+        listSessions(dir).map((x) => [x.steps, x.file, x.fn]),
+        [[2, undefined, 'lookup_row'], [1, 'table.c', undefined], [0, undefined, undefined]],
+      );
       assert.equal(readSession(dir, '../../etc/passwd'), undefined);
+      // Deleting: the file goes, once; a path is no session id.
+      assert.equal(deleteSession(dir, older.id), true);
+      assert.equal(deleteSession(dir, older.id), false);
+      assert.equal(deleteSession(dir, '../../etc/passwd'), false);
+      assert.deepEqual(listSessions(dir).map((x) => x.id), [s.id, p.id]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -395,6 +452,27 @@ describe('agent tools without clang', () => {
     );
     assert.deepEqual(callBlocks(cfg, 'row_of'), [1]);
     assert.deepEqual(callBlocks(cfg, 'row'), []);
+  });
+
+  it('draws a call graph step: callers on the left, callees on the right, styled by where their body is', async () => {
+    const callees = [
+      { name: 'getenv', how: 'no body' as const, why: 'no body in the project' },
+      { name: 'row_of', file: 'src/table.c', how: 'other-file' as const, linkage: 'external' },
+      { name: 'pick', how: 'ambiguous' as const, candidates: ['src/a.c', 'src/b.c'] },
+      ...Array.from({ length: 31 }, (_, i) => ({ name: `f${i}`, file: 'src/x.c', how: 'same-file' as const })),
+    ];
+    const d = { kind: 'call_graph' as const, fn: { name: 'lookup_row', file: 'src/taint_flow.c' }, callees, callers: [{ name: 'main', file: 'src/main.c', how: 'other-file' as const }] };
+    const dot = callGraphDot(d);
+    assert.match(dot, /ag-cg-out-0".*style="rounded,dashed"/);
+    assert.match(dot, /ag-cg-out-1".*fillcolor="#e3eefc"/);
+    assert.match(dot, /ag-cg-out-2".*fillcolor="#fff1d6"/);
+    assert.match(dot, /\+4 more callees/);
+    const ids = svgIds(await layout(dot));
+    assert.ok(['ag-cg-fn', 'ag-cg-in-0', 'ag-cg-out-0', 'ag-cg-out-29'].every((id) => ids.includes(id)), ids.join(' '));
+    assert.equal(ids.includes('ag-cg-out-30'), false);
+    // The page gets the dot with the step; steps it draws as tables get none.
+    assert.equal(stepView({ n: 1, tool: 'call_graph', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1, data: d }).dot, dot);
+    assert.equal(stepView({ n: 2, tool: 'project_index', args: {}, title: '', subtitle: '', summary: '', ok: true, ms: 1 }).dot, undefined);
   });
 
   it('offers the five tools, each with a JSON schema', () => {
@@ -576,6 +654,33 @@ describe('agent tools on the demo', () => {
     assert.match(out.text, /Callee row_of in src\/table\.c \(another file\):\nint row_of\(int key\)/);
     // Every element, so that [B1.6] names one that is there.
     assert.match(out.text, /\n {2}6: \[B1\.5\] \(ImplicitCastExpr, FunctionToPointerDecay/);
+  });
+
+  it('the Agent tab draws lookup_row and row_of as source, joined at the call', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    const out = await use('cross_procedure_cfg', { caller: 'lookup_row', callee: 'row_of' });
+    const d = data(out.data, 'cross_cfg');
+    const rows = (cfg: typeof d.caller.cfg) => Object.fromEntries(compactCfg(cfg).filter((b) => b.rows.length).map((b) => [`B${b.id}`, b.rows]));
+    // The statements as they read in the source; the arms of the ?: in blocks of their own.
+    assert.deepEqual(rows(d.caller.cfg), {
+      B1: ['int i = s ? atoi(s) : 0;', 'return table[row_of(i)];'],
+      B2: ['atoi(s)'],
+      B3: ['0'],
+      B4: ['const char *s = getenv("DEMO_ROW");', 'T: s ? ... : ...'],
+    });
+    assert.deepEqual(rows(d.callee.cfg), { B1: ['return key * 2;'] });
+    const dot = crossCfgDot(d);
+    const call = d.callBlocks[0];
+    assert.match(dot, new RegExp(`aB${call} \\[id="ag-a-B${call}",label=<<TABLE BORDER="2" COLOR="#1e6fd9"`));
+    const svg = await layout(dot);
+    const ids = svgIds(svg);
+    for (const id of [`ag-a-B${call}`, 'ag-b-B1', `ag-call-${call}`, `ag-return-${call}`]) {
+      assert.ok(ids.includes(id), `${id} in ${ids.join(' ')}`);
+    }
+    // One box per function.
+    assert.equal(svg.match(/class="cluster"/g)?.length, 2);
   });
 
   it('project_index: the calls that go into another file', async (t: TestContext) => {

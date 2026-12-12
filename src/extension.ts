@@ -16,7 +16,7 @@ import {
   findCompileCommands,
   readCompileCommands,
 } from './clangRunner';
-import { registerAgent } from './agentCommands';
+import { noteAgentScope, onAgentMessage, registerAgent } from './agentCommands';
 import { Analysis, AnalysisContext, EGRAPH_MAX_BYTES, analyze, solverOfRun, statsFor } from './analysis';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
@@ -828,6 +828,7 @@ async function inspect(
   // A re-run of what the panel shows keeps those views until the new ones are complete.
   const onScreen = InspectorPanel.isOpen() && last?.uri.fsPath === file && last.fn === fn;
   last = { uri, fn };
+  noteAgentScope(file, fn);
 
   const panel = InspectorPanel.show(onWebviewMessage);
   const run = startInspection(`${path.basename(file)}${fn ? ' :: ' + fn : ''}`);
@@ -2142,6 +2143,10 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     }
     return;
   }
+  if (msg.type.startsWith('agent')) {
+    await onAgentMessage(msg);
+    return;
+  }
   if (msg.type === 'cancelSolvers') {
     if (solverRun) {
       solverRun.abort();
@@ -2289,7 +2294,9 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       break;
     case 'saveLayout':
       if (msg.layout && typeof msg.layout === 'object') {
-        await extensionContext?.globalState.update(LAYOUT_KEY, msg.layout);
+        // Merged: a page that has not had the saved sizes yet (Agent mode before any inspection) loses none of them.
+        const saved = extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY) ?? {};
+        await extensionContext?.globalState.update(LAYOUT_KEY, { ...saved, ...(msg.layout as Record<string, unknown>) });
       }
       break;
     case 'compareOption':
@@ -2490,6 +2497,13 @@ export function activate(context: vscode.ExtensionContext) {
       ready: async () => {
         warnIfStale();
         await ensureClang();
+      },
+      showPanel: () => void InspectorPanel.show(onWebviewMessage),
+      postToPanel: (m) => InspectorPanel.current?.send(m),
+      layout: () => extensionContext?.globalState.get<Record<string, unknown>>(LAYOUT_KEY),
+      inspect: async (file, fn) => {
+        await ensureClang();
+        await inspect(vscode.Uri.file(file), fn);
       },
     }),
   );

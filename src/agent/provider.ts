@@ -73,6 +73,11 @@ export function chatUrl(baseUrl: string): string {
   return /\/chat\/completions$/.test(b) ? b : b + '/chat/completions';
 }
 
+/** The models URL of a base URL: {base}/models, also from a base URL that ends in /chat/completions. */
+export function modelsUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '') + '/models';
+}
+
 /** The provider's own words from an error body: OpenAI and most others send {error: {message}}. */
 function errorText(body: string): string {
   try {
@@ -100,8 +105,15 @@ function httpError(status: number, body: string, cfg: ProviderConfig): ProviderE
   return new ProviderError(`The model API answered ${status}${said ? ': ' + said : ''}.${hint}`, 'http', status, body.slice(0, 4000));
 }
 
-/** POST a JSON body and read the JSON answer, with node's http(s): it follows VS Code's proxy settings. */
-function postJson(url: string, body: unknown, headers: Record<string, string>, timeoutMs: number, signal?: AbortSignal): Promise<{ status: number; text: string }> {
+/** POST a JSON body (or GET without one) and read the answer, with node's http(s): it follows VS Code's proxy settings. */
+function requestJson(
+  method: 'GET' | 'POST',
+  url: string,
+  body: unknown,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     let u: URL;
     try {
@@ -118,11 +130,14 @@ function postJson(url: string, body: unknown, headers: Record<string, string>, t
       reject(new ProviderError('Stopped.', 'aborted'));
       return;
     }
-    const data = Buffer.from(JSON.stringify(body));
+    const data = method === 'POST' ? Buffer.from(JSON.stringify(body)) : undefined;
     const lib = u.protocol === 'https:' ? https : http;
     const req = lib.request(
       u,
-      { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'Content-Length': String(data.length), ...headers } },
+      {
+        method,
+        headers: { Accept: 'application/json', ...(data ? { 'Content-Type': 'application/json', 'Content-Length': String(data.length) } : {}), ...headers },
+      },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
@@ -182,7 +197,7 @@ export async function chat(
   if (cfg.apiKey) {
     headers.Authorization = `Bearer ${cfg.apiKey}`;
   }
-  const res = await postJson(chatUrl(cfg.baseUrl), body, headers, cfg.timeoutMs ?? 120_000, req.signal);
+  const res = await requestJson('POST', chatUrl(cfg.baseUrl), body, headers, cfg.timeoutMs ?? 120_000, req.signal);
   if (res.status < 200 || res.status >= 300) {
     throw httpError(res.status, res.text, cfg);
   }
@@ -206,4 +221,36 @@ export async function chat(
     delete message.tool_calls;
   }
   return { message, finishReason: choice.finish_reason, usage: json.usage };
+}
+
+/**
+ * The models the API offers, from GET {base}/models (OpenAI's list: {data: [{id}]}),
+ * sorted. OpenAI, DeepSeek, Kimi and the usual local servers have it.
+ */
+export async function listModels(cfg: { baseUrl: string; apiKey?: string; timeoutMs?: number }, signal?: AbortSignal): Promise<string[]> {
+  if (!cfg.baseUrl.trim()) {
+    throw new ProviderError('No base URL for the model API.', 'config');
+  }
+  const url = modelsUrl(cfg.baseUrl);
+  const res = await requestJson('GET', url, undefined, cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}, cfg.timeoutMs ?? 15_000, signal);
+  if (res.status < 200 || res.status >= 300) {
+    const said = errorText(res.text);
+    const hint = res.status === 401 || res.status === 403 ? ' Check the API key.' : res.status === 404 ? ' This API lists no models there: type the model name.' : '';
+    throw new ProviderError(`${url} answered ${res.status}${said ? ': ' + said : ''}.${hint}`, 'http', res.status, res.text.slice(0, 4000));
+  }
+  let json: { data?: unknown; models?: unknown };
+  try {
+    json = JSON.parse(res.text);
+  } catch {
+    throw new ProviderError(`${url} sent something that is not JSON: ${res.text.slice(0, 200)}`, 'format', res.status, res.text.slice(0, 4000));
+  }
+  const list = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : undefined;
+  if (!list) {
+    throw new ProviderError(`${url} sent no list of models (no data[]).`, 'format', res.status, res.text.slice(0, 4000));
+  }
+  const ids = list
+    .map((m) => (typeof m === 'string' ? m : m && typeof m === 'object' ? (m as { id?: unknown; name?: unknown }).id ?? (m as { name?: unknown }).name : undefined))
+    .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+    .map((id) => id.trim());
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b)).slice(0, 1000);
 }
