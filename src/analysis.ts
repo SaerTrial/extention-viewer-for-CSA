@@ -46,12 +46,13 @@ import { Solver, solverOf } from './solverDiff';
 import { TaintModel, taintFlows, taintReporterOff } from './taint';
 import { ToolchainReport, llvmMajor } from './toolchain';
 import { CrosscheckModel, bugPathPreds, crosscheckModel } from './z3walk';
+import { tuReports } from './tuReports';
 
 /** Larger exploded graph dumps are counted, not loaded. */
 export const EGRAPH_MAX_BYTES = 128 * 1024 * 1024;
 /** The names of the slow run in the Raw tab: of a function, and of a file with CTU on. */
 export const GRAPH_RUN = 'exploded graph + path checkers';
-export const FILE_RUN = 'whole file, default checkers (CTU imports)';
+export const FILE_RUN = "whole TU, the file's checkers (reports)";
 
 export const megabytes = (bytes: number) => (bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : `${Math.round(bytes / (1 << 20))} MB`);
 
@@ -118,8 +119,14 @@ export interface AnalysisContext {
 
 export interface AnalysisRequest {
   file: string;
-  /** The function, as -analyze-function names it. None: the file's call graph and function list (with CTU on, the whole-file run too). */
+  /** The function, as -analyze-function names it. None: the whole TU (call graph, function list, and every function analyzed with the checkers for its reports). */
   fn?: string;
+  /**
+   * Dump the exploded graph of the function (default true). Off, the function is still
+   * analyzed with its checkers (reports, debug.Stats), but clang writes no graph: the
+   * Exploded graph tab, the checker timelines, taint steps and coverage are empty.
+   */
+  egraph?: boolean;
   fileOptions: FileOptions;
   /** Checkers of the exploded graph run: the file's list (or the setting), and the debug checkers added to it. */
   pathCheckers: { base: string[]; extra: string[] };
@@ -215,6 +222,8 @@ export interface Analysis {
   egraph?: EGraphAnalysis;
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;
+  /** The function was analyzed without dumping its exploded graph (AnalysisRequest.egraph false). */
+  egraphOff?: boolean;
 }
 
 /** What explainCalls() needs to say why a call of `file` was not inlined. */
@@ -282,20 +291,18 @@ export async function analyze(ctx: AnalysisContext, req: AnalysisRequest): Promi
   const empty: RunResult = { args: [], cwd: path.dirname(file), stdout: '', stderr: '', code: 0 };
   const noGraph = { ...empty, dotPath: '' };
   const only = <T>(start: () => Promise<T>, fallback: T) => (fn ? start() : Promise.resolve(fallback));
-  // One run is slow (seconds to minutes). Of a function: its paths, for the exploded
-  // graph. Of a file with CTU on: the whole analysis, which says what the importer
-  // could not bring in. The dumps below take milliseconds: their views can be shown
-  // without waiting for it.
-  const ctuOn = fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true';
-  const hasSlow = !!fn || ctuOn;
+  // One run is slow (seconds to minutes). Of a function: its paths, with the exploded
+  // graph when it is asked for. Of a file: every function with the file's checkers, for
+  // the reports of the TU (with CTU on its errors also say what the importer could not
+  // bring in). The dumps below take milliseconds: their views can be shown without
+  // waiting for it.
+  const dump = req.egraph !== false;
   const slowName = fn ? GRAPH_RUN : FILE_RUN;
-  let graphDone = !hasSlow;
-  const graphRun: Promise<RunResult & { dotPath: string }> = (
+  let graphDone = false;
+  const graphRun: Promise<RunResult & { dotPath: string; plist?: string }> = (
     fn
-      ? r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra, signal)
-      : ctuOn
-        ? r.analyzeFile(file, fo, signal).then((res) => ({ ...res, dotPath: '' }))
-        : Promise.resolve(noGraph)
+      ? r.runExplodedGraph(file, fn, trim, egFo, pathCheckers.extra, signal, dump)
+      : r.analyzeTu(file, fo, pathCheckers.extra, signal).then((res) => ({ ...res, dotPath: '' }))
   ).then((res) => {
     graphDone = true;
     return res;
@@ -356,17 +363,18 @@ export async function analyze(ctx: AnalysisContext, req: AnalysisRequest): Promi
    * so `slow` is empty and there is no exploded graph, no reports and no statistics
    * (of a file: no import errors).
    */
-  const derive = async (slow: RunResult & { dotPath: string }, pending: boolean): Promise<Analysis | undefined> => {
-    // The path-sensitive run of the function. A file has none: its slow run only adds import errors.
+  const derive = async (slow: RunResult & { dotPath: string; plist?: string }, pending: boolean): Promise<Analysis | undefined> => {
+    // The path-sensitive run of the function. A file has none: its slow run is the TU's reports.
     const eg = fn ? slow : noGraph;
-    const runs: Record<string, RunResult> = { ...quickRuns, ...(hasSlow && !pending ? { [slowName]: slow } : {}) };
+    const reportRun = fn ? eg : slow;
+    const runs: Record<string, RunResult> = { ...quickRuns, ...(!pending ? { [slowName]: slow } : {}) };
 
     // CTU's importer reports what it can't import as errors located in the other file:
     // they are neither compile errors of this file nor reports.
     const allDiags = parseClangDiagnostics(slow.stderr);
     const importErrors = ctuImportErrors(allDiags).map((e) => ({ ...e, file: path.resolve(slow.cwd, e.file) }));
-    const diags = parseClangDiagnostics(eg.stderr).filter((d) => !isCtuImportDiagnostic(d));
-    const reports = groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats');
+    const diags = parseClangDiagnostics(reportRun.stderr).filter((d) => !isCtuImportDiagnostic(d));
+    const reports = fn ? groupReports(diags).filter((rep) => rep.checker !== 'debug.Stats') : pending ? [] : tuReports(slow.stderr, slow.plist);
     const stats = parseStats(diags);
 
     let egraph: EGraphAnalysis | undefined;
@@ -452,7 +460,7 @@ export async function analyze(ctx: AnalysisContext, req: AnalysisRequest): Promi
       egraphOptions: egFo,
       runs,
       list,
-      slow: hasSlow && !pending ? slow : undefined,
+      slow: !pending ? slow : undefined,
       egraphRun: fn && !pending ? slow : undefined,
       cwd: cg.cwd,
       functions,
@@ -470,7 +478,8 @@ export async function analyze(ctx: AnalysisContext, req: AnalysisRequest): Promi
       stats,
       printStates: parsePrintStateDumps(eg.stdout + '\n' + eg.stderr),
       egraph,
-      egraphUnavailable: fn && !egraph && !pending ? egraphDumpProblem(eg.stderr) : undefined,
+      egraphUnavailable: fn && !egraph && !pending && dump ? egraphDumpProblem(eg.stderr) : undefined,
+      ...(fn && !dump ? { egraphOff: true } : {}),
     };
   };
 
@@ -487,15 +496,13 @@ export async function analyze(ctx: AnalysisContext, req: AnalysisRequest): Promi
     }
   }
   if (!graphDone) {
-    req.onStep?.(fn ? 'clang is still exploring paths (exploded graph)' : 'clang is analyzing the whole file with CTU (import errors)');
+    req.onStep?.(fn ? (dump ? 'clang is still exploring paths (exploded graph)' : 'clang is exploring paths (reports)') : 'clang is analyzing every function of the TU (reports)');
   }
   const eg = await graphRun;
   if (aborted()) {
     dropGraph();
     return undefined;
   }
-  if (hasSlow) {
-    req.onRun?.(slowName, eg);
-  }
+  req.onRun?.(slowName, eg);
   return derive(eg, false);
 }

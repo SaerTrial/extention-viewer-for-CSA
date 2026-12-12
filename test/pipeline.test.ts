@@ -1269,6 +1269,16 @@ describe('re-runs with new options', () => {
     assert.match(ch.summary, /^\d+ nodes, 2 reports, within budget$/);
   });
 
+  it('says the exploded graph is in, not that the options did nothing', () => {
+    const base: RunSummary = { settings: { checkers: 'core', 'exploded graph': 'off' }, reports: [{ key: 'k', label: 'r' }], limits: [], errors: [] };
+    const on = diffRuns(base, { ...base, settings: { checkers: 'core', 'exploded graph': 'on', 'only paths to reports': 'off' }, nodes: 120, sinks: 1, calls: 2 }, 'f');
+    assert.deepEqual(on.results, []);
+    assert.match(on.hint ?? '', /exploded graph is in now/);
+    const off = diffRuns({ ...base, settings: { checkers: 'core', 'exploded graph': 'on' }, nodes: 120 }, base, 'f');
+    assert.deepEqual(off.results, ['no exploded graph this time']);
+    assert.equal(off.hint, undefined);
+  });
+
   it('makes clang reject a bad option value instead of ignoring it', async () => {
     const r = await runner.runExplodedGraph(file(), 'no_loop', false, opts({ 'max-nodes': 'lots', 'unroll-loops': 'maybe' }));
     assert.ok(r.args.includes('-analyzer-config-compatibility-mode=false'));

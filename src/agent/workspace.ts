@@ -4,13 +4,14 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { analyze, dumpText, type Analysis } from '../analysis';
-import type { ClangRunner, FileOptions } from '../clangRunner';
+import { egraphRunOptions, type ClangRunner, type FileOptions } from '../clangRunner';
 import { cleanOptionSet, fileKey, loadOptions, saveOptions } from '../options';
-import { parseAnalyzedFunctions, parseCfgDump } from '../parsers';
+import { analysisTimeMs, parseAnalyzedFunctions, parseCfgDump, parseClangDiagnostics, parseStats } from '../parsers';
 import { buildProjectIndex, type ProjectIndex } from '../projectIndex';
 import { defaultRulesPath, isTaintConfigOption, readRulesFile, ruleProblem, taintConfigOption, writeRulesFile, type TaintRule } from '../taintConfig';
 import type { ToolchainReport } from '../toolchain';
-import type { AgentToolContext, TaintRulesInfo } from './tools';
+import { loadReports, runKey, storeTuResult, tuReports, tuResultOf } from '../tuReports';
+import type { AgentAnalysis, AgentToolContext, TaintRulesInfo, TuRun } from './tools';
 
 export interface WorkspaceSetup {
   root: string;
@@ -36,11 +37,40 @@ export interface WorkspaceSetup {
   onIndex?(index: ProjectIndex): void;
   /** Told when the agent wrote a file's taint rules. */
   onTaintRules?(file: string, rules: TaintRulesInfo): void;
+  /** Told when the agent saved a whole-TU run of a file, so the extension can show it. */
+  onTuSaved?(file: string): void;
   /** What a slow step is doing. */
   onProgress?(text: string): void;
 }
 
 const CTU_ON = 'experimental-enable-naive-ctu-analysis';
+
+/**
+ * Past this much path exploration a function's exploded graph is too big to read
+ * (analysis.ts EGRAPH_MAX_BYTES, 128 MB): on FFmpeg a node of the dump takes 10 to
+ * 30 KB, and a millisecond of exploration about 100 nodes. Its dump would take
+ * seconds to minutes and give a node count.
+ */
+export const AGENT_EGRAPH_MAX_MS = 150;
+
+/**
+ * Why the exploded graph of a function is not worth dumping, from a run that only
+ * explores it: the node budget ran out (the graph is as big as the analyzer allows:
+ * on FFmpeg, gigabytes), or the exploration took long. Undefined when it can be read.
+ */
+export function egraphTooBig(stderr: string, fn: string): string | undefined {
+  const stats = parseStats(parseClangDiagnostics(stderr));
+  const plainName = fn.replace(/\(.*$/, '');
+  const st = stats.find((x) => x.function === fn || x.function.replace(/\(.*$/, '') === plainName) ?? (stats.length === 1 ? stats[0] : undefined);
+  if (st && !st.emptyWorkList) {
+    return `the analyzer's node budget ran out on ${plainName}: its exploded graph is as big as the analyzer allows (gigabytes on a large function), too big to read`;
+  }
+  const ms = analysisTimeMs(stderr, fn) ?? analysisTimeMs(stderr, plainName);
+  if (ms !== undefined && ms > AGENT_EGRAPH_MAX_MS) {
+    return `exploring ${plainName} took ${Math.round(ms)} ms: its exploded graph would be hundreds of megabytes, too big to read`;
+  }
+  return undefined;
+}
 
 /** A file's options with these checkers, and CTU on or off when `ctu` says. */
 export function agentRunOptions(fo: FileOptions, opts: { checkers?: string[]; ctu?: boolean }, ctuDir: string): FileOptions {
@@ -141,22 +171,37 @@ export function workspaceContext(w: WorkspaceSetup): AgentToolContext {
       indexing ??= buildIndex(signal);
       return indexing;
     },
-    async analyze(file, fn, opts, signal): Promise<Analysis | undefined> {
+    async analyze(file, fn, opts, signal): Promise<AgentAnalysis | undefined> {
       const fo = agentRunOptions(w.fileOptions(file), opts, w.ctuDir);
+      const base = fo.checkers ?? w.defaultCheckers;
+      // Unless told, the exploded graph is dumped only when it can be read: a run that only
+      // explores says first (a second of a large file, where the dump would take minutes).
+      let skipped: string | undefined;
+      if (opts.egraph === undefined) {
+        w.onProgress?.(`Exploring ${fn}`);
+        const extra = w.extraCheckers.includes('debug.Stats') ? w.extraCheckers : [...w.extraCheckers, 'debug.Stats'];
+        const probe = await w.runner.runExplodedGraph(file, fn, false, egraphRunOptions({ ...fo, checkers: base }), extra, signal, false);
+        if (probe.aborted || signal?.aborted) {
+          return undefined;
+        }
+        skipped = egraphTooBig(probe.stderr, fn);
+      }
       w.onProgress?.(`Running the analyzer on ${fn}`);
-      return analyze(
+      const a = await analyze(
         { runner: w.runner, root: w.root, ctuDir: w.ctuDir, checkerNames: w.checkerNames },
         {
           file,
           fn,
           fileOptions: fo,
-          pathCheckers: { base: fo.checkers ?? w.defaultCheckers, extra: w.extraCheckers },
+          pathCheckers: { base, extra: w.extraCheckers },
           // All of the paths: what the analyzer did not report is evidence too.
           trim: false,
+          egraph: opts.egraph ?? !skipped,
           toolchain: w.toolchain(),
           signal,
         },
       );
+      return a && skipped ? { ...a, egraphSkipped: skipped } : a;
     },
     async cfg(file, fn, signal) {
       const r = await w.runner.runDebugChecker(file, 'debug.DumpCFG', fn, w.fileOptions(file), signal);
@@ -197,6 +242,37 @@ export function workspaceContext(w: WorkspaceSetup): AgentToolContext {
       const after = await taintRulesOf(w.root, w.fileOptions(file), w.checkerNames);
       w.onTaintRules?.(file, after);
       return after;
+    },
+    savedReports: () => loadReports(w.root),
+    async analyzeTu(file, opts, signal): Promise<TuRun | undefined> {
+      // As Analyze This File runs it: the file's options and checkers, and the debug ones every
+      // run adds. The key is the one the extension computes, so a project run takes the run as
+      // up to date.
+      const fo = w.fileOptions(file);
+      const own = fo.checkers ?? w.defaultCheckers;
+      const asked = opts.checkers?.length ? [...new Set(opts.checkers)] : undefined;
+      const same = !asked || (asked.length === new Set(own).size && asked.every((c) => own.includes(c)));
+      const checkers = asked ?? own;
+      w.onProgress?.(`Analyzing every function of ${path.basename(file)}`);
+      const t0 = Date.now();
+      const res = await w.runner.analyzeTu(file, { ...fo, checkers }, w.extraCheckers, signal);
+      if (res.aborted || signal?.aborted) {
+        return undefined;
+      }
+      const result = tuResultOf({
+        file,
+        run: res,
+        reports: tuReports(res.stderr, res.plist),
+        checkers,
+        key: runKey({ clang: w.runner.config.clangPath, checkers: [...checkers, ...w.extraCheckers], options: same ? fo : { ...fo, checkers } }),
+        timeMs: Date.now() - t0,
+      });
+      if (!same) {
+        return { result, saved: false, own };
+      }
+      storeTuResult(w.root, file, result);
+      w.onTuSaved?.(file);
+      return { result, saved: true };
     },
   };
 }

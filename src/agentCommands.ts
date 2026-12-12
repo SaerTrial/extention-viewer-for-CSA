@@ -48,6 +48,8 @@ export interface AgentHost {
   layout(): Record<string, unknown> | undefined;
   /** The agent changed the taint rules a file's runs read: the panel shows them again. */
   taintRulesChanged?(file: string): void;
+  /** The agent saved a whole-TU run of a file: the CSA Reports view shows it. */
+  tuSaved?(file: string): void;
 }
 
 /** What the Agent mode of the panel shows. */
@@ -363,6 +365,7 @@ function contextFor(h: AgentHost, root: string, file?: string): AgentToolContext
     checkerNames: () => h.checkerNames(),
     onIndex: (index) => cc && h.keepIndex(h.indexCacheDir(cc), index),
     onTaintRules: (f) => h.taintRulesChanged?.(f),
+    onTuSaved: (f) => h.tuSaved?.(f),
   });
 }
 
@@ -646,10 +649,13 @@ function setScope(h: AgentHost, scope: AgentScope | undefined): void {
   h.postToPanel({ type: 'agentScope', scope: viewScope(scope, h.rootFor(scope.file) ?? current?.root) });
 }
 
-/** The Inspector opened a function: it is what the next question is about, until the cursor moves to another. */
-export function noteAgentScope(file: string, fn?: string): void {
+/**
+ * The Inspector opened a function, or a whole TU (no `fn`), or the project was analyzed (no
+ * `file`): it is what the next question is about, until the cursor moves to a function.
+ */
+export function noteAgentScope(file?: string, fn?: string): void {
   if (host) {
-    setScope(host, { file, fn });
+    setScope(host, file ? { file, fn } : {});
   }
 }
 

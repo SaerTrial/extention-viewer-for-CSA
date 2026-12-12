@@ -2,22 +2,10 @@
 
 This project builds a VS Code extension to inspect the internal states of the
 Clang Static Analyzer and its checkers, for security analysts or checker devs to better understand what is going on.
-It analyzes a file of your project and shows the call graph, the CFG with
+It statically analyzes your project and shows the call graph, the CFG with
 liveness, the dominator trees with control and data dependencies, and the
 exploded graph with the program state at each node, as interactive views beside
 the code.
-
-Its **Agent** mode answers questions about your code in your own words, such as
-*why is there no warning in lookup_row?*, with a model of your choice. The agent
-works from the project call graph and the analyzer's own runs, draws each step
-it takes, and cites the steps in its answer: see [Ask the agent](#ask-the-agent).
-
-![Agent mode: a question about lookup_row, the four steps the agent took and its answer, with step 2's cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
-
-*Agent mode on the demo. The steps are real clang results; the answer is from a
-scripted stand-in for the model.*
-
-Consult [Working over SSH](docs/features.md#working-over-ssh) if needed.
 
 ## Quickstart
 
@@ -73,26 +61,40 @@ own rules, cross builds.
    compile_commands.json…** from the Command Palette and pick
    `new_compile_commands.json`.
 
-2. Open `inflate.c`, put the cursor in `updatewindow` (line 368) and press
+2. Start from the reports. Open `gzread.c` and click the checklist button in
+   the editor's title bar, **Analyze This File (whole TU: reports)**: clang runs
+   every function with the file's checkers, and the panel opens on the
+   **Reports** tab. Pick a preset in the **Checkers** tab (here *Security*),
+   save, and *Inspect* a report to open its function. **Analyze Project**, in
+   the *CSA Reports* view of the Explorer or the panel's header, does every TU
+   and lists the reports in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
+
+   ![VS Code with gzread.c open: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](docs/images/analyze-buttons.png)
+
+   ![Reports of gzread.c: three reports, each with its function and checker, and the bug path of the first](docs/images/tu-reports.png)
+
+3. Open `inflate.c`, put the cursor in `updatewindow` (line 368) and press
    `Ctrl+Alt+I` (`Cmd+Alt+I` on macOS). The panel opens on the file's call
    graph, with `updatewindow` selected:
 
    ![Call graph of inflate.c with updatewindow selected](docs/images/callgraph.png)
 
-3. Open the **CFG** tab. Each block shows the variables live on entry (IN) and
+4. Open the **CFG** tab. Each block shows the variables live on entry (IN) and
    on exit (OUT). Click a block for its elements:
 
    ![CFG of updatewindow with block B15 selected](docs/images/cfg-liveness.png)
 
-4. Open the **Dominators** tab for the dominator tree. The buttons above it
+5. Open the **Dominators** tab for the dominator tree. The buttons above it
    switch to post-dominators, control dependencies and
    [data dependencies](docs/features.md#data-dependencies) with a backward
    slice per statement. Click a block for its elements:
 
    ![Dominator tree of updatewindow with block B9 selected](docs/images/dominators.png)
 
-5. Open the **Exploded graph** tab. Type in the filter under the graph to find a
-   node, and click it for its program points and program state:
+6. Open the **Exploded graph** tab. It is off by default (large functions make
+   huge graphs): click *Generate for this function*. Type in the filter under
+   the graph to find a node, and click it for its program points and program
+   state:
 
    ![Exploded graph of updatewindow with node #1472 selected](docs/images/exploded-graph.png)
 
@@ -102,7 +104,7 @@ own rules, cross builds.
 
    ![Exploded graph of delete_without_virtual_dtor: Square::Square() is inlined, with Polygon::Polygon() inside it](docs/images/inlined-calls.png)
 
-6. The **Options** tab shows the `compile_commands.json` in use and sets
+7. The **Options** tab shows the `compile_commands.json` in use and sets
    analyzer options for the file or the project. *Export setup…* and *Import
    setup…* carry them to another project:
 
@@ -129,25 +131,13 @@ The **Exploded graph** tab names the call that was left out and the option that
 changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
 More in [Compare values](docs/features.md#compare-values).
 
-## Ask the agent
-
-The panel's **Agent** mode (or **CSA Inspector: Ask the Agent**) answers a
-question about the function at the cursor (*why is there no warning here?*,
-*where does this call go?*) with a model of your choice: any OpenAI-compatible
-API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
-graph and the analyzer's own runs, one numbered step at a time, draws each step
-(the call graph, the caller's and callee's CFGs joined at the call, the taint
-from step to step, the run's warnings) and cites the steps. Asked to, it adds
-a source, propagation, sanitizer or sink to the taint checker's rules and runs
-it again: [docs/agent.md](docs/agent.md).
-
 ## Documentation
 
 * [Features](docs/features.md): every view, per-file options and sharing them,
   notes, CTU, the project call graph, Remote-SSH, settings
-* [The agent](docs/agent.md): questions answered from the call graph and
-  analyzer runs, with the model API of your choice; its tools, sessions and
-  command line
+* [The agent](docs/agent.md): questions answered from the call graph, the
+  saved reports of a TU or the project, and analyzer runs, with the model API
+  of your choice; its tools, sessions and command line
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,

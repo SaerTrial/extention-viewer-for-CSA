@@ -11,18 +11,19 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, it, type TestContext } from 'node:test';
 import { callGraphDot, compactCfg, crossCfgDot, stepView, taintGraphDot } from '../src/agent/evidence';
-import { citedSteps, runAgent, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
+import { citedSteps, runAgent, scopeText, SYSTEM_PROMPT, type AgentRun } from '../src/agent/loop';
 import { chat, chatUrl, listModels, modelsUrl, ProviderError, type ChatMessage, type ProviderConfig } from '../src/agent/provider';
 import { addTurn, deleteSession, listSessions, newSession, readSession, saveSession, sessionsDir } from '../src/agent/sessions';
 import { AGENT_TOOLS, callBlocks, ruleInEffect, ruleText, toolByName, type AgentTool, type AgentToolContext, type StepData } from '../src/agent/tools';
 import { formatEnd, formatStep } from '../src/agent/transcript';
-import { agentRunOptions, workspaceContext } from '../src/agent/workspace';
+import { AGENT_EGRAPH_MAX_MS, agentRunOptions, egraphTooBig, workspaceContext } from '../src/agent/workspace';
 import { ClangRunner } from '../src/clangRunner';
 import { buildCtuIndex } from '../src/ctu';
 import { effectiveOptions, loadOptions } from '../src/options';
 import { parseCfgDump, parseCheckerHelp } from '../src/parsers';
 import { parseRulesYaml, writeRulesFile } from '../src/taintConfig';
 import { checkToolchain } from '../src/toolchain';
+import { loadReports, reportsPath, saveReports, type ReportStore, type TuResult } from '../src/tuReports';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -551,12 +552,148 @@ describe('agent tools without clang', () => {
     assert.equal(ruleInEffect([{ ...prop, scope: 'a' }], prop), undefined);
   });
 
-  it('offers the seven tools, each with a JSON schema', () => {
-    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'taint_graph', 'add_taint_rule', 'project_index']);
+  it('offers the nine tools, each with a JSON schema', () => {
+    assert.deepEqual(AGENT_TOOLS.map((t) => t.spec.function.name), ['call_graph', 'find_definition', 'run_checkers', 'cross_procedure_cfg', 'taint_graph', 'add_taint_rule', 'project_index', 'reports', 'analyze_tu']);
     for (const t of AGENT_TOOLS) {
       assert.equal((t.spec.function.parameters as { type: string }).type, 'object');
       assert.ok(t.spec.function.description.length > 40);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reports of whole TUs: the saved runs the agent reads, and what it is told of them
+// ---------------------------------------------------------------------------
+
+describe('agent and the saved whole-TU runs', () => {
+  let dir: string;
+  let ctx: AgentToolContext;
+  const at = (file: string, line: number, column: number) => ({ file, line, column, severity: 'note', message: '' });
+  const run = (over: Partial<TuResult>): TuResult => ({ analyzedAt: Date.UTC(2026, 11, 12, 14, 0), mtimeMs: 0, key: 'k', checkers: ['core', 'unix'], timeMs: 1200, code: 0, reports: [], cwd: dir, ...over });
+
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-agent-store-'));
+    fs.mkdirSync(path.join(dir, 'src', 'filters'), { recursive: true });
+    for (const f of ['src/filters/echo.c', 'src/filters/mix.c', 'src/broken.c', 'src/old.c']) {
+      fs.writeFileSync(path.join(dir, f), 'int x;\n');
+    }
+    const mtime = (f: string) => fs.statSync(path.join(dir, f)).mtimeMs;
+    const store: ReportStore = {
+      version: 1,
+      files: {
+        'src/filters/echo.c': run({
+          mtimeMs: mtime('src/filters/echo.c'),
+          functions: 8,
+          budgetHit: ['init', 'config_output'],
+          reports: [
+            {
+              checker: 'core.NullDereference',
+              severity: 'warning',
+              message: "Access to field 'pts' results in a dereference of a null pointer",
+              file: 'src/filters/echo.c',
+              line: 241,
+              column: 19,
+              function: 'try_push_frame',
+              entry: 'activate',
+              path: [
+                { ...at('src/filters/echo.c', 293, 15), message: "Calling 'try_push_frame'" },
+                { ...at('src/filters/echo.c', 222, 23), message: 'Initializing to a null pointer value' },
+                { ...at('src/filters/echo.c', 241, 19), message: "Access to field 'pts' results in a dereference of a null pointer" },
+              ],
+            },
+            { checker: 'deadcode.DeadStores', severity: 'warning', message: "Value stored to 'i' is never read", file: 'src/filters/echo.c', line: 308, column: 5, function: 'find_index', entry: 'find_index', path: [] },
+          ],
+        }),
+        'src/filters/mix.c': run({ mtimeMs: mtime('src/filters/mix.c'), functions: 5 }),
+        'src/broken.c': run({ mtimeMs: mtime('src/broken.c'), code: 1, error: "'config.h' file not found" }),
+        // Changed since its run.
+        'src/old.c': run({ mtimeMs: 1, reports: [{ checker: 'unix.Malloc', severity: 'warning', message: 'Potential memory leak', file: 'src/old.c', line: 3, column: 1, function: 'make', entry: 'make', path: [] }] }),
+      },
+    };
+    saveReports(dir, store);
+    ctx = { root: dir, savedReports: () => loadReports(dir) } as AgentToolContext;
+  });
+
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const use = (args: Record<string, unknown>) => toolByName('reports')!.run(args, ctx);
+  const reportsData = (d: StepData | undefined) => {
+    assert.equal(d?.kind, 'reports');
+    return d as Extract<StepData, { kind: 'reports' }>;
+  };
+
+  it('reports: the project in a line a file, the checkers said once, the function a report starts in', async () => {
+    const out = await use({});
+    assert.equal(out.ok, true);
+    const lines = out.text.split('\n');
+    assert.equal(lines[0], `Saved whole-TU runs (.vscode/csa-inspector-reports.json): 4 files, 3 reports, 1 failed; the last analyzed 2026-12-12 14:00 UTC. 1 file changed since its run (the reports may be out of date): src/old.c.`);
+    assert.equal(lines[1], 'Checkers: core, unix.');
+    assert.equal(lines[2], 'By checker: core.NullDereference 1, deadcode.DeadStores 1, unix.Malloc 1.');
+    assert.ok(lines.includes('src/filters/echo.c: 2 reports (8 functions, 2 cut short by a budget).'), out.text);
+    assert.ok(lines.includes("1. src/filters/echo.c:241:19 [core.NullDereference] Access to field 'pts' results in a dereference of a null pointer; in try_push_frame, analyzed from activate (inlined there)"), out.text);
+    assert.ok(lines.includes("src/broken.c: failed: 'config.h' file not found."), out.text);
+    assert.ok(lines.includes('src/old.c: 1 report. Changed since its run.'), out.text);
+    assert.ok(lines.includes('1 other file without reports: src/filters/mix.c.'), out.text);
+    // Three reports: each with its path.
+    assert.ok(lines.some((l) => l === "   path: 293:15 Calling 'try_push_frame'; 222:23 Initializing to a null pointer value; 241:19 Access to field 'pts' results in a dereference of a null pointer"), out.text);
+    assert.equal(out.summary, "3 reports in 2 files; the first at src/filters/echo.c:241:19: Access to field 'pts' results in a dereference of a null pointer. 1 file changed since its run.");
+    const d = reportsData(out.data);
+    assert.deepEqual(d.totals, { files: 4, failed: 1, reports: 3, stale: 1 });
+    assert.deepEqual(d.tus.map((t) => t.file), ['src/filters/echo.c', 'src/old.c', 'src/broken.c']);
+    assert.equal(d.tus[0].reports[0].entry, 'activate');
+    assert.equal(d.tus[0].reports[1].entry, undefined, 'the entry is said only when it is another function');
+    assert.equal(d.quiet, 1);
+  });
+
+  it('reports: one file in full, by its name, a folder, a checker or package, a function or the one a report starts in', async () => {
+    const one = await use({ file: 'echo.c' });
+    assert.match(one.text, /\nsrc\/filters\/echo\.c: analyzed 2026-12-12 14:00 UTC in 1\.2 s with core, unix; 2 reports; 8 functions analyzed on their own, a budget cut 2 short \(some of their paths were not explored\): init, config_output\.\n/);
+    assert.deepEqual(reportsData(one.data).tus.map((t) => t.file), ['src/filters/echo.c']);
+    const folder = reportsData((await use({ file: 'src/filters/' })).data);
+    assert.deepEqual(folder.tus.map((t) => t.file), ['src/filters/echo.c', 'src/filters/mix.c'], 'a folder of a few files: each one, reports or not');
+    const pkg = await use({ checker: 'core' });
+    assert.deepEqual(reportsData(pkg.data).tus.flatMap((t) => t.reports.map((r) => r.checker)), ['core.NullDereference']);
+    assert.match(pkg.text, /\n3 other files with no matching report: /);
+    assert.deepEqual(reportsData((await use({ function: 'activate' })).data).tus.flatMap((t) => t.reports.map((r) => r.function)), ['try_push_frame']);
+    assert.deepEqual(reportsData((await use({ function: 'find_index' })).data).tus.flatMap((t) => t.reports.map((r) => r.function)), ['find_index']);
+    const none = await use({ file: 'src/nothere.c' });
+    assert.equal(none.ok, true);
+    assert.match(none.text, /^No saved whole-TU run of src\/nothere\.c \(4 files are saved in \.vscode\/csa-inspector-reports\.json\)\. analyze_tu analyzes it now\.$/);
+  });
+
+  it('reports: says how to get them when nothing is saved', async () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-agent-nostore-'));
+    try {
+      const out = await toolByName('reports')!.run({}, { root: empty, savedReports: () => loadReports(empty) } as AgentToolContext);
+      assert.equal(out.ok, true);
+      assert.equal(out.summary, 'No whole-TU run is saved yet.');
+      assert.match(out.text, /analyze_tu analyzes one file now; for every file of the project, ask the user to run "CSA Inspector: Analyze Project"\.$/);
+    } finally {
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
+  });
+
+  it('tells the model what the user looks at: a function, a whole TU or the project, and what is saved of it', () => {
+    const f = (rel: string) => path.join(dir, rel);
+    assert.equal(
+      scopeText(ctx, { file: f('src/filters/echo.c'), fn: 'activate' }),
+      '\n\n(The user is looking at function activate in src/filters/echo.c. Its saved whole-TU run has 2 reports, 1 in or from this function: the reports tool lists them.)',
+    );
+    assert.equal(scopeText(ctx, { file: f('src/filters/mix.c') }), '\n\n(The user is looking at the whole TU of src/filters/mix.c: every function of the file. Its saved whole-TU run has no reports.)');
+    assert.equal(scopeText(ctx, { file: f('src/old.c') }), '\n\n(The user is looking at the whole TU of src/old.c: every function of the file. Its saved whole-TU run (the file changed since) has 1 report: the reports tool lists them.)');
+    assert.equal(scopeText(ctx, { file: f('src/new.c') }), '\n\n(The user is looking at the whole TU of src/new.c: every function of the file. No whole-TU run of it is saved: analyze_tu runs one.)');
+    assert.equal(scopeText(ctx, {}), '\n\n(The user asks about the project. Saved whole-TU runs: 3 reports in 4 files (1 failed): the reports tool lists them.)');
+    assert.equal(scopeText(noCtx, {}), '');
+    assert.match(SYSTEM_PROMPT, /start with reports/);
+  });
+
+  it("dumps a function's exploded graph only when it can be read", () => {
+    const stats = (wl: string) => `f.c:3:1: warning: big -> Total CFGBlocks: 36 | Unreachable CFGBlocks: 0 | Exhausted Block: yes | Empty WorkList: ${wl} [debug.Stats]\n`;
+    const progress = (ms: number) => `ANALYZE (Syntax): f.c big : 0.4 ms\nANALYZE (Path,  Inline_Regular): f.c big : ${ms} ms\n`;
+    assert.match(egraphTooBig(progress(20) + stats('no'), 'big') ?? '', /^the analyzer's node budget ran out on big: /);
+    assert.match(egraphTooBig(progress(AGENT_EGRAPH_MAX_MS + 100) + stats('yes'), 'big') ?? '', /^exploring big took 250 ms: /);
+    assert.equal(egraphTooBig(progress(12) + stats('yes'), 'big'), undefined);
+    assert.equal(egraphTooBig('', 'big'), undefined, 'nothing to go by: dump it');
   });
 });
 
@@ -1090,6 +1227,95 @@ describe('agent taint tools on the demo', () => {
       assert.match(results[1], /\n4\. sink table\[row_of\(i\)\] at 49:10, in lookup_row B1, from 3 → row_of\(i\): alpha\.security\.ArrayBoundV2: /);
       // The model is told to change the rules only when asked.
       assert.match(String(s.seen[0].body.messages[0].content), /Change the taint rules \(add_taint_rule\) only when the user asks you to/);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Whole TUs with clang: analyze_tu saves the run, reports reads it, the loop knows the TU
+// ---------------------------------------------------------------------------
+
+describe('agent whole-TU tools on the demo', () => {
+  let dir: string;
+  let demo: string;
+  let runner: ClangRunner | undefined;
+  let ctx: AgentToolContext;
+  let skip: string | undefined;
+
+  before(async () => {
+    ({ dir, demo, runner, ctx, skip } = await demoWorkspace('csa-agent-tu-'));
+  });
+
+  after(() => {
+    runner?.dispose();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const use = (name: string, args: Record<string, unknown>) => toolByName(name)!.run(args, ctx);
+
+  it("analyze_tu: every function of buffer.c with its own checkers, saved for reports and the CSA Reports view", async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    const out = await use('analyze_tu', { file: 'src/buffer.c' });
+    assert.equal(out.ok, true, out.text);
+    assert.equal(out.title, 'Whole TU');
+    assert.match(out.text, /^src\/buffer\.c: analyzed .+ with core, unix\.Malloc, debug\.ExprInspection; 2 reports; \d+ functions? analyzed on (its|their) own\.\nSaved with the other whole-TU runs \(\.vscode\/csa-inspector-reports\.json\)/);
+    assert.match(out.text, /\n1\. src\/buffer\.c:19:13 \[unix\.Malloc\] Potential leak of memory pointed to by 'buf'; in fill_buffer\n {3}path: 15:15 Calling 'make_buffer'; /);
+    assert.match(out.text, /\n2\. src\/buffer\.c:22:10 \[unix\.Malloc\] Use of memory after it is freed; in fill_buffer\n/);
+    assert.equal(out.data?.kind, 'tu');
+    const saved = loadReports(demo).files['src/buffer.c'];
+    assert.equal(saved?.reports.length, 2);
+    assert.deepEqual(saved?.checkers, ['core', 'unix.Malloc', 'debug.ExprInspection']);
+    assert.ok(fs.existsSync(reportsPath(demo)));
+    // reports reads what it saved, path notes and all.
+    const listed = await use('reports', { file: 'src/buffer.c' });
+    assert.match(listed.text, /\n1\. src\/buffer\.c:19:13 \[unix\.Malloc\] Potential leak of memory pointed to by 'buf'; in fill_buffer\n {3}path: 15:15 /);
+  });
+
+  it('analyze_tu: other checkers run, but the saved run stays the one of the file\'s own', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    const before = fs.readFileSync(reportsPath(demo), 'utf8');
+    const out = await use('analyze_tu', { file: 'src/buffer.c', checkers: ['core', 'security.insecureAPI.strcpy'] });
+    assert.equal(out.ok, true, out.text);
+    assert.match(out.text, /^src\/buffer\.c: analyzed .+ with core, security\.insecureAPI\.strcpy; 2 reports;/, "clang's default checkers (unix.Malloc among them) run too");
+    assert.match(out.text, /\nNot saved: it ran with other checkers than the file's own \(core, unix\.Malloc, debug\.ExprInspection\)\./);
+    assert.equal(fs.readFileSync(reportsPath(demo), 'utf8'), before);
+    assert.match((await use('analyze_tu', { file: 'src/nothere.c' })).text, /^Error: there is no file src\/nothere\.c$/);
+    assert.match((await use('analyze_tu', { file: 'src/buffer.c', checkers: ['core', 'no.SuchChecker'] })).text, /^Error: this clang has no checker or package no\.SuchChecker$/);
+  });
+
+  it('the loop: asked about the TU the user looks at, the model reads its saved run and runs the function a report starts in', async (t: TestContext) => {
+    if (skip) {
+      return t.skip(skip);
+    }
+    const s = await stub((_r, n) =>
+      [
+        calls(['reports', { file: 'src/buffer.c' }]),
+        calls(['run_checkers', { function: 'fill_buffer', file: 'src/buffer.c' }]),
+        answer('buffer.c has two unix.Malloc reports, both in fill_buffer [step 1]: buf leaks when fail_early is set, and is used after free otherwise [step 2].'),
+      ][n],
+    );
+    try {
+      const steps: string[] = [];
+      const run = await runAgent({ question: 'What does the analyzer report in this file?', scope: { file: path.join(demo, 'src', 'buffer.c') }, provider: provider(s.url), ctx, onStep: (st) => steps.push(`${st.title}: ${st.subtitle}`) });
+      assert.equal(run.stopped, undefined, run.error);
+      assert.deepEqual(steps, ['Reports: file src/buffer.c', 'Checker run: fill_buffer · Malloc, ExprInspection · CTU off']);
+      // The model is told which TU the user looks at, and what is saved of it.
+      assert.equal(
+        String(s.seen[0].body.messages[1].content),
+        'What does the analyzer report in this file?\n\n(The user is looking at the whole TU of src/buffer.c: every function of the file. Its saved whole-TU run has 2 reports: the reports tool lists them.)',
+      );
+      const results = s.seen[2].body.messages.filter((m) => m.role === 'tool').map((m) => String(m.content));
+      assert.match(results[0], /^\[step 1\] Saved whole-TU runs \(\.vscode\/csa-inspector-reports\.json\): 1 file, 2 reports, 0 failed;/);
+      // A small function: its exploded graph is read (the calls it did not inline come from it).
+      assert.match(results[1], /\nExploded graph: \d+ nodes;/);
     } finally {
       await s.close();
     }

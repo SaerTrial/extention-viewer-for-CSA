@@ -169,6 +169,11 @@ export function diffRuns(before: RunSummary, after: RunSummary, functionName: st
   let hint: string | undefined;
   if (options.length && !results.length) {
     const names = options.map((o) => o.name);
+    if (names.every((n) => n === 'exploded graph' || n === 'only paths to reports')) {
+      // Dumping the graph is not an option of the analysis: clang explores the same paths.
+      hint = after.nodes !== undefined ? 'The exploded graph is in now; clang explored the same paths as before.' : 'clang explored the same paths, without writing the exploded graph.';
+      return { functionName, options, results, summary, hint };
+    }
     const loopChange =
       names.some((n) => LOOP_OPTIONS.has(n)) ||
       options.some((o) => o.name === '-cc1 flags' && /max-loop/.test(`${o.before ?? ''} ${o.after ?? ''}`));

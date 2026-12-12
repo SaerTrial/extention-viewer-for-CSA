@@ -28,12 +28,15 @@ import type { EGraphCallSite, EGraphFrame } from './egraphCalls';
 import type { CallReason } from './callGaps';
 import type { Coverage, DroppedReport, PathEnd } from './pathEnds';
 import type { TaintModel } from './taint';
+import type { CheckerPreset } from './tuReports';
 
 export interface CheckerCatalog {
   /** Every checker the configured clang knows (stable, alpha, developer). */
   all: (CheckerInfo & { group: 'stable' | 'alpha' | 'developer' })[];
   /** debug.* checkers and how the extension surfaces each one. */
   debug: (DebugCheckerCoverage & { name: string; description: string; inThisClang: boolean })[];
+  /** One-click sets of checkers for the Checkers tab (tuReports.ts checkerPresets()). */
+  presets: CheckerPreset[];
 }
 
 export interface DebugRunResult {
@@ -146,6 +149,14 @@ export interface InspectorModel {
   };
   /** Set when a function was analyzed but no exploded graph could be written. */
   egraphUnavailable?: string;
+  /** The function was analyzed without its exploded graph (csaInspector.generateExplodedGraph is off): reports and debug.Stats only. */
+  egraphOff?: boolean;
+  /** csaInspector.generateExplodedGraph: whether every function gets its exploded graph. */
+  egraphDefault?: boolean;
+  /** The checkers of the project defaults (.vscode/csa-inspector.json), when they are set: the file has its own when they differ. */
+  defaultCheckers?: string[];
+  /** A report to select when the model is shown (opened from a TU's reports). */
+  focusReport?: { line: number; column?: number; checker?: string };
   /**
    * The path-sensitive run is still going (since this time, ms): the model has no
    * exploded graph, reports or statistics yet, and a complete one follows.
