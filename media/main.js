@@ -631,7 +631,7 @@
       if (!name) {
         add(side, 
           el('h3', {}, 'Call graph'),
-          el('p', { class: 'note' }, 'Click a function to open it: the tabs show its views. Double-click goes to its CFG. Dashed nodes have no body in this TU.'),
+          el('p', { class: 'note' }, 'Click a function to open it: the tabs show its views. Double-click goes to its CFG. Dashed nodes have no body in this TU: double-click one to open it in the file of the project that has it.'),
           el('h4', {}, 'Functions with a body in this TU'),
           functionList(m),
         );
@@ -644,7 +644,7 @@
       add(side, 
         // The name goes to the source.
         el('h3', { class: 'mono' }, isRoot ? name : el('span', { class: 'link', title: 'Go to source', onclick: () => post({ type: 'gotoFunction', name }) }, name)),
-        bodies.length || isRoot ? null : el('p', { class: 'note' }, 'No body in this translation unit (declared only), so it has no CFG here.'),
+        bodies.length || isRoot ? null : el('p', { class: 'note' }, 'No body in this translation unit (declared only). Double-click it to open it in the file of the project that has it (the project call graph index).'),
         notesSection('callgraph', name),
         bodies.length > 1 ? [el('h4', {}, 'Overloads'), el('ul', { class: 'plain mono' }, bodies.map((b) => el('li', {}, link(b, () => post({ type: 'drill', name: b, functions: m.functions, tab: 'cfg' })))))] : null,
         el('h4', {}, `Callers (${callers.length})`),
