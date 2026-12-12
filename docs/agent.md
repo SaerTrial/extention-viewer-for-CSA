@@ -204,6 +204,16 @@ short. The agent reads the same file, so it knows what was analyzed:
   function its analysis started in: a callee that clang inlined is not
   analyzed on its own.
 
+![Agent mode on the whole TU of zlib's gzread.c: the scope is Whole TU: gzread.c; step 1 reads its saved run (3 reports), step 2 runs gzgetc_, where the overflow in gz_read starts, without its exploded graph (the node budget ran out); on the right, the three reports with their functions and Inspect links](images/agent-tu-reports.png)
+
+After **Analyze Project** the scope is the project, and the model starts from
+every saved run:
+
+![Agent mode after Analyze Project: the scope is Project, step 3 reads the saved runs of 17 files (8 reports), and the right pane lists crc32.c's four reports in crc32_z, each analyzed from crc32, with the 21 checkers folded into one line](images/agent-project-reports.png)
+
+*zlib with clang 18 and the Security preset, in VS Code. The steps are real; the
+answers are from a scripted stand-in for the model.*
+
 *What does the analyzer report in libavfilter, and which report should I look
 at first?* on the 32 FFmpeg files of the [project run](features.md#the-project-the-csa-reports-view)
 is one `reports` step of 22 reports in 11 files, about 5,000 characters for the

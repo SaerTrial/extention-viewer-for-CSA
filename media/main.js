@@ -3502,7 +3502,8 @@
       const d = s.data;
       if (d && d.kind === 'run') for (const w of d.warnings.slice(0, 2)) links.push(el('span', {}, 'Warning, ', locLink(w.loc)));
       const tuReps = d && d.kind === 'tu' ? d.tu.reports : d && d.kind === 'reports' ? d.tus.flatMap((t) => t.reports) : [];
-      for (const w of tuReps.slice(0, 2)) links.push(el('span', {}, 'Report, ', locLink(w.loc)));
+      // Two checkers can report the same place: one link for it.
+      for (const loc of [...new Set(tuReps.map((w) => w.loc))].slice(0, 2)) links.push(el('span', {}, 'Report, ', locLink(loc)));
     }
     return links.length ? el('div', { class: 'ag-evidence-links note' }, 'Evidence: ', links.map((l, i) => [i ? ' · ' : '', l])) : null;
   }
@@ -3536,12 +3537,15 @@
       btn('Set up…', openSettings, 'primary', 'Base URL, API key and model'));
   }
   function introCard(st) {
-    const fn = st.scope && st.scope.fn;
+    const sc = st.scope || {};
+    const fn = sc.fn;
     const ex = fn
       ? [`Why does ${fn} get no warning?`, `Which calls in ${fn} are not inlined, and why?`, `Would CTU change what the analyzer finds in ${fn}?`]
-      : ['Which calls of this file go into other files?', 'Where is this function defined?', 'Why is there no warning here?'];
+      : sc.file
+        ? [`What does the analyzer report in ${sc.fileName || 'this file'}, and where should I start?`, 'Which calls of this file go into other files?', 'Which functions did the analyzer give up on?']
+        : ['Which reports in the project should I look at first?', 'Which files have the most reports?', 'Which calls go into other files?'];
     return el('div', { class: 'ag-intro' },
-      el('p', {}, 'Ask about ', fn ? el('span', { class: 'mono' }, fn) : 'your code', '. The agent looks at the project call graph, runs the analyzer and reads CFGs, and each thing it looks at is a step you can open. The answer cites the steps.'),
+      el('p', {}, 'Ask about ', fn ? el('span', { class: 'mono' }, fn) : sc.file ? ['the whole TU of ', el('span', { class: 'mono' }, sc.fileName || sc.file)] : 'your project', '. The agent reads the reports you analyzed (a TU, or the project), looks at the project call graph, runs the analyzer and reads CFGs, and each thing it looks at is a step you can open. The answer cites the steps.'),
       el('div', { class: 'ag-examples' }, ex.map((q) => el('span', { class: 'ag-example', onclick: () => { S.agent.draft = q; const ta = app.querySelector('.ag-input'); if (ta) { ta.value = q; ta.focus(); } } }, q))));
   }
 
@@ -3587,7 +3591,7 @@
   function composer(st) {
     const running = !!(st && st.running);
     const ready = !!(st && st.configured);
-    const ta = el('textarea', { class: 'ag-input', rows: 3, placeholder: `Ask about this function, file or project (${SEND_KEYS} sends)`, disabled: !ready || undefined });
+    const ta = el('textarea', { class: 'ag-input', rows: 3, placeholder: `Ask about this function, its whole TU or the project (${SEND_KEYS} sends)`, disabled: !ready || undefined });
     ta.value = S.agent.draft;
     ta.addEventListener('input', () => { S.agent.draft = ta.value; });
     const send = () => {
@@ -3595,6 +3599,7 @@
       if (!q || running || !ready) return;
       S.agent.draft = '';
       S.agent.sel = null;
+      S.agent.toEnd = true;
       const now = scopeChoices(S.agent.state);
       const c = now.find((x) => x[0] === S.agent.scope) || now[0];
       post({ type: 'agentAsk', question: q, scope: c[2] });
@@ -3956,7 +3961,7 @@
     return [
       el('h4', {}, fileLink(t.file), el('span', { class: 'note' }, t.error ? ' · failed' : ` · ${plural(t.total, 'report')}`)),
       el('p', { class: 'note' }, `Analyzed ${new Date(t.analyzedAt).toLocaleString()} in ${(t.ms / 1000).toFixed(1)} s`,
-        common && sameList(t.checkers, common) ? '' : ` · ${t.checkers.join(', ')}`,
+        common && sameList(t.checkers, common) ? '' : t.checkers.length > 6 ? el('span', { title: t.checkers.join(', ') }, ` · ${t.checkers.length} checkers`) : ` · ${t.checkers.join(', ')}`,
         t.functions !== undefined ? ` · ${plural(t.functions, 'function')}` : '',
         cut ? ` · ${cut} cut short by a budget` : ''),
       cut ? el('details', { class: 'note' }, el('summary', {}, 'Cut short by a budget: some of their paths were not explored'),
@@ -3975,7 +3980,9 @@
       el('p', {}, `Saved whole-TU runs: ${plural(tt.files, 'file')} · ${plural(tt.reports, 'report')}`, tt.failed ? el('span', { class: 'warn' }, ` · ${tt.failed} failed`) : null, tt.stale ? el('span', { class: 'warn' }, ` · ${tt.stale} changed since`) : null),
       asked ? el('p', { class: 'note' }, 'Asked for ', asked) : null,
       d.byChecker.length ? el('p', { class: 'note' }, 'By checker: ', d.byChecker.map(([c, n], i) => [i ? ', ' : '', el('span', { class: 'mono' }, c), ` ${n}`])) : null,
-      common ? el('p', { class: 'note' }, 'Checkers: ', common.join(', ')) : null,
+      common ? (common.length > 6
+        ? el('details', { class: 'note' }, el('summary', {}, `${common.length} checkers, the same for every file below unless it says`), el('p', {}, common.join(', ')))
+        : el('p', { class: 'note' }, 'Checkers: ', common.join(', '))) : null,
       tt.files ? el('div', { class: 'actions' }, btn('Show in CSA Reports', () => post({ type: 'showReports' }), '', 'The CSA Reports view in the Explorer: every saved run, by file or by checker')) : null,
       d.tus.length ? d.tus.map((t) => [tuHeadView(t, common), t.reports.map((w) => tuReportView(w, t.file))])
         : el('p', { class: 'note' }, tt.files ? 'Nothing matches.' : 'No whole-TU run is saved yet: Analyze This File and Analyze Project keep one for each file they analyze.'),
@@ -4059,7 +4066,9 @@
       el('span', {}, 'CSA Inspector was updated while this window was open, and the window still runs the old version: parts of this panel do not respond. '),
       link('Reload window', () => post({ type: 'reloadWindow' }))) : null;
     add(app, stale, header, body);
-    thread.scrollTop = atEnd ? thread.scrollHeight : top;
+    // A question just sent: its turn is at the end, and the conversation goes there.
+    thread.scrollTop = atEnd || S.agent.toEnd ? thread.scrollHeight : top;
+    if (st && st.running) S.agent.toEnd = false;
   }
   // The panel got narrower or wider: the sessions column follows, unless the user showed or hid it.
   let agentResize = 0;

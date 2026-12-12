@@ -62,6 +62,8 @@ header counts them (*3 reports in 15 functions*), and the Problems view gets
 them too. *Open Translation Unit from compile_commands.json…* opens a TU this
 way.
 
+![VS Code with gzread.c open: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](images/analyze-buttons.png)
+
 ![Reports of gzread.c with the Security preset: an overflow in gz_read, inlined into gzgetc_, a division by zero in gzfread and an out of bound access in gzungetc; the side pane has the bug path and Inspect gzgetc_](images/tu-reports.png)
 
 *Inspect* (or a double-click on the row) opens the function in the Inspector

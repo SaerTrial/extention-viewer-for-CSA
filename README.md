@@ -69,6 +69,8 @@ own rules, cross builds.
    the *CSA Reports* view of the Explorer or the panel's header, does every TU
    and lists the reports in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
 
+   ![VS Code with gzread.c open: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](docs/images/analyze-buttons.png)
+
    ![Reports of gzread.c: three reports, each with its function and checker, and the bug path of the first](docs/images/tu-reports.png)
 
 3. Open `inflate.c`, put the cursor in `updatewindow` (line 368) and press

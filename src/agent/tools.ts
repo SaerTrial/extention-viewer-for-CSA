@@ -608,6 +608,12 @@ function runText(d: Extract<StepData, { kind: 'run' }>, a: AgentAnalysis): strin
   return out.join('\n');
 }
 
+/** The checkers of a run in a step's subtitle: a few by name, a preset's worth by count. */
+function checkerLabel(checkers: string[]): string {
+  const named = checkers.filter((x) => x !== 'core');
+  return !named.length ? 'core' : named.length > 3 ? `${checkers.length} checkers` : named.map((x) => x.split('.').pop()).join(', ');
+}
+
 /** The checkers a tool was asked for, if any. */
 function checkerList(v: unknown): string[] | undefined {
   const list = Array.isArray(v) ? v.filter((c): c is string => typeof c === 'string' && !!c.trim()).map((c) => c.trim()) : [];
@@ -688,7 +694,7 @@ const runCheckers: AgentTool = {
       ok: true,
       text: clip(runText(d, a)),
       title: 'Checker run',
-      subtitle: `${plain(where.fn)} · ${checkers.filter((x) => x !== 'core').map((x) => x.split('.').pop()).join(', ') || 'core'} · CTU ${ctu ? 'on' : 'off'}`,
+      subtitle: `${plain(where.fn)} · ${checkerLabel(checkers)} · CTU ${ctu ? 'on' : 'off'}`,
       summary,
       data: d,
     };
@@ -1448,7 +1454,7 @@ const analyzeTuTool: AgentTool = {
     const key = fileKey(ctx.root, file);
     const t = tuRow(ctx, key.startsWith('..') ? rel : key, run.result);
     const data: StepData = { kind: 'tu', tu: t, saved: run.saved, ...(run.own ? { own: run.own } : {}) };
-    const subtitle = `${path.basename(file)} · ${t.checkers.filter((x) => x !== 'core').map((x) => x.split('.').pop()).join(', ') || 'core'}`;
+    const subtitle = `${path.basename(file)} · ${checkerLabel(t.checkers)}`;
     if (t.error) {
       return {
         ok: false,
