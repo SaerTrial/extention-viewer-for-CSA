@@ -68,6 +68,8 @@ export interface AgentViewState {
   layout?: Record<string, unknown>;
   /** What the settings of Agent mode show. Never the key: only whether one is kept for the base URL's origin. */
   settings: AgentSettingsView;
+  /** The models the API lists, for the Model menu under the question box, once they are known. */
+  models?: string[];
 }
 
 export interface AgentSettingsView {
@@ -90,6 +92,10 @@ let current: { session: AgentSession; root: string; ctx: AgentToolContext; api: 
 /** The question being answered. */
 let live: { question: string; scope?: AgentScope; steps: AgentStepView[]; status: string; firstStep: number; abort: AbortController } | undefined;
 let lastError: string | undefined;
+/** The models of the API in the settings (GET /models), asked for once per base URL; a failure is asked again after a while. */
+let modelCache: { url: string; models?: string[]; at: number } | undefined;
+let modelFetch: Promise<void> | undefined;
+const MODEL_RETRY_MS = 5 * 60_000;
 /** What a question is about by default: the function at the cursor or the one the Inspector opened, whichever was last. */
 let scopeNow: AgentScope | undefined;
 
@@ -283,6 +289,34 @@ async function modelsFor(h: AgentHost, msg: Record<string, unknown>): Promise<{ 
   }
 }
 
+/** The Model menu's list: known, or asked for in the background (the state is sent again when it comes). */
+function cachedModels(h: AgentHost, provider: ProviderConfig | undefined): string[] | undefined {
+  if (!provider) {
+    return undefined;
+  }
+  const url = plainUrl(provider.baseUrl);
+  if (modelCache?.url === url && (modelCache.models || Date.now() - modelCache.at < MODEL_RETRY_MS)) {
+    return modelCache.models;
+  }
+  if (!modelFetch) {
+    modelFetch = listModels({ baseUrl: provider.baseUrl, apiKey: provider.apiKey, timeoutMs: 15_000 })
+      .then(
+        (models) => {
+          modelCache = { url, models, at: Date.now() };
+        },
+        () => {
+          modelCache = { url, at: Date.now() };
+        },
+      )
+      .then(() => {
+        modelFetch = undefined;
+        return sendState(h);
+      })
+      .catch(() => undefined);
+  }
+  return undefined;
+}
+
 /** The model API from the settings and the secret storage, or what is missing. */
 async function providerConfig(h: AgentHost): Promise<{ provider?: ProviderConfig; missing?: string }> {
   const c = config();
@@ -370,6 +404,7 @@ export async function agentViewState(h: AgentHost): Promise<AgentViewState> {
     error: lastError,
     layout: h.layout(),
     settings: await settingsView(h),
+    models: cachedModels(h, provider),
   };
 }
 
@@ -537,6 +572,9 @@ export async function onAgentMessage(msg: { type: string; [k: string]: unknown }
       break;
     case 'agentSaveSettings': {
       const error = await saveSettings(h, msg);
+      if (!error) {
+        modelCache = undefined;
+      }
       h.postToPanel(error ? { type: 'agentSettingsError', error } : { type: 'agentSettingsSaved' });
       if (!error) {
         lastError = undefined;
@@ -547,6 +585,17 @@ export async function onAgentMessage(msg: { type: string; [k: string]: unknown }
     case 'agentModels': {
       const r = await modelsFor(h, msg);
       h.postToPanel({ type: 'agentModels', request: msg.request, ...r });
+      if (r.models && typeof msg.baseUrl === 'string' && plainUrl(msg.baseUrl.trim()) === plainUrl(config().get<string>('baseUrl', '').trim()) && !msg.apiKey) {
+        modelCache = { url: plainUrl(msg.baseUrl.trim()), models: r.models, at: Date.now() };
+      }
+      break;
+    }
+    case 'agentSetModel': {
+      const model = typeof msg.model === 'string' ? msg.model.trim() : '';
+      if (model) {
+        await writeSetting('model', model);
+      }
+      await sendState(h);
       break;
     }
     case 'agentRemoveKey': {
@@ -554,6 +603,7 @@ export async function onAgentMessage(msg: { type: string; [k: string]: unknown }
       if (name) {
         await h.context.secrets.delete(name);
       }
+      modelCache = undefined;
       await sendState(h);
       break;
     }

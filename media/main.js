@@ -3239,6 +3239,28 @@
     out.push(['project', 'Project', {}]);
     return out;
   }
+  const SEND_KEYS = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? '⌘Enter' : 'Ctrl+Enter';
+  /** The models of the API in the settings: a pick makes it the model of the next question. The API and the key are in Settings. */
+  function modelSelect(st) {
+    if (!st || !st.configured) return btn('Set up…', openSettings, 'ag-model', 'Agent settings: the model API, its key and the model');
+    const names = (st.models || []).includes(st.model) ? st.models : [st.model].concat(st.models || []);
+    const sel = el('select', {
+      class: 'ag-model', disabled: st.running ? true : undefined,
+      title: st.running ? 'The agent is answering: the model can change after it' : `${st.model} at ${st.origin}${st.models ? '' : ' (the API has not listed its models)'}`,
+      onchange: () => {
+        if (sel.selectedOptions[0] && sel.selectedOptions[0].dataset.settings) {
+          sel.value = st.model;
+          openSettings();
+        } else if (sel.value && sel.value !== st.model) {
+          post({ type: 'agentSetModel', model: sel.value });
+        }
+      },
+    },
+    names.map((m) => el('option', { value: m, selected: m === st.model || undefined }, m)),
+    el('option', { disabled: true }, '──────────'),
+    el('option', { value: '', 'data-settings': '1' }, 'Settings…'));
+    return sel;
+  }
   function scopeSelect(st) {
     const choices = scopeChoices(st);
     // The narrowest scope, unless the user picked another that is still there.
@@ -3250,7 +3272,7 @@
   function composer(st) {
     const running = !!(st && st.running);
     const ready = !!(st && st.configured);
-    const ta = el('textarea', { class: 'ag-input', rows: 3, placeholder: 'Ask about this function, file or project', disabled: !ready || undefined });
+    const ta = el('textarea', { class: 'ag-input', rows: 3, placeholder: `Ask about this function, file or project (${SEND_KEYS} sends)`, disabled: !ready || undefined });
     ta.value = S.agent.draft;
     ta.addEventListener('input', () => { S.agent.draft = ta.value; });
     const send = () => {
@@ -3268,12 +3290,12 @@
     return el('div', { class: 'ag-composer' }, st && st.session && !st.session.continues && st.configured && !running ? el('p', { class: 'note ag-switch' }, `This session was asked of ${st.session.model}: a question now starts a new session with ${st.model}.`) : null,
       ta,
       el('div', { class: 'ag-controls' },
+        el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Model'), modelSelect(st)),
         el('span', { class: 'ag-ctl' }, el('label', { class: 'note' }, 'Scope'), scopeSelect(st)),
-        el('span', { class: 'ag-grow' }),
-        el('span', { class: 'ag-ctl' }, el('span', { class: 'note ag-keys' }, '⌘/Ctrl+Enter'),
+        el('span', { class: 'ag-ctl ag-send-ctl' },
           running
             ? btn('Stop', () => post({ type: 'agentStop' }), 'ag-send', 'Stop the model and the clang run in progress')
-            : el('button', { class: 'primary ag-send', onclick: send, disabled: !ready || undefined, title: ready ? 'Ask' : 'Set up a model first' }, 'Send'))));
+            : el('button', { class: 'primary ag-send', onclick: send, disabled: !ready || undefined, title: ready ? `Ask (${SEND_KEYS})` : 'Set up a model first' }, 'Send'))));
   }
 
   function sessionsList(st) {
@@ -3570,7 +3592,7 @@
     const header = el('header', { class: 'with-mode' },
       agentTitle(st),
       modeToggle(),
-      btn('⚙\uFE0E ' + (st && st.configured && st.model ? st.model : 'Set up a model'), openSettings, 'ag-settings-btn', st && st.configured ? `Agent settings: ${st.model} at ${st.origin}. Change the model, the API or its key` : 'Agent settings: the model API, its key and the model'),
+      btn('⚙\uFE0E Settings', openSettings, 'ag-settings-btn', st && st.configured ? `Agent settings: ${st.model} at ${st.origin}; the API, its key, the model and the limits` : 'Agent settings: the model API, its key and the model'),
       btn(showSessions() ? 'Hide sessions' : 'Show sessions', () => { S.layout['agent:sessions'] = !showSessions(); saveLayout(); render(); }, '', 'The list of sessions on the left'));
     const thread = el('div', { class: 'ag-thread' });
     if (!st) thread.append(el('p', { class: 'note' }, 'Loading…'));

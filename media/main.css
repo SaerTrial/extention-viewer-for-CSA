@@ -519,11 +519,11 @@ button.danger:hover { background: #a00f00; }
   font: inherit; color: var(--vscode-dropdown-foreground, var(--vscode-foreground)); background: var(--vscode-dropdown-background, transparent);
   border: 1px solid var(--vscode-dropdown-border, var(--border)); border-radius: 4px; padding: 3px 6px; max-width: 260px;
 }
-.ag-controls .ag-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ag-controls .ag-model::after { content: ' ▾'; color: var(--muted); }
-.ag-grow { flex: 1; }
-.ag-keys { margin: 0; font-size: .85em; }
-.ag-ctl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ag-controls .ag-model, .ag-controls .ag-scope { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ag-controls button.ag-model::after { content: ' ▾'; color: var(--muted); }
+.ag-controls .ag-send-ctl { margin-left: auto; }
+.ag-ctl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.ag-ctl > select, .ag-ctl > .ag-model { flex: 0 1 auto; min-width: 0; }
 .ag-controls .ag-send { padding: 4px 16px; }
 .ag-input:disabled { opacity: .6; }
 .ag-evidence { width: 520px; flex: 0 1 auto; min-width: 220px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; padding: 10px 12px; }

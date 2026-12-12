@@ -31,7 +31,7 @@ illustration from a scripted stand-in for the model, as each model words its own
 
 1. Open Agent mode: **CSA Inspector: Ask the Agent** (also in the editor's
    context menu), or the **Agent** switch next to the panel's title.
-2. **Set up…** (later, the **⚙ model** button in the header) opens the agent's
+2. **Set up…** (later, **⚙ Settings** in the header) opens the agent's
    settings:
    * **Provider** fills in the base URL of OpenAI, DeepSeek, Kimi or a local
      server; any other OpenAI-compatible URL can be typed into **Base URL**.
@@ -65,14 +65,17 @@ Agent mode has three columns:
   *Hide sessions* in the header gives the space back (a narrow panel starts
   without them).
 * **The conversation**, in the middle. Type the question and press **Send**
-  (⌘/Ctrl+Enter). **Scope** says what it is about: the function, its file, or
-  the project. The function is the one at the cursor in the editor (with a
-  C/C++ language server that names it), or the one the Inspector opened last,
-  whichever came last; the header shows it. Each tool call becomes a numbered
-  card as soon as it ends, with what it found in one line. The answer follows,
-  with `[step 3]` as links, and the evidence it rests on: the steps it cites and
-  the warnings they found. **Stop** ends the model request and the clang run in
-  progress.
+  (⌘/Ctrl+Enter). **Model**, under the question box, lists the models of your
+  API: a pick is the model of the next question (a session asked of another
+  model does not continue: the next question starts a new one). *Settings…* at
+  its end opens the settings. **Scope** says what it is about: the function, its
+  file, or the project. The function is the one at the cursor in the editor
+  (with a C/C++ language server that names it), or the one the Inspector opened
+  last, whichever came last; the header shows it. Each tool call becomes a
+  numbered card as soon as it ends, with what it found in one line. The answer
+  follows, with `[step 3]` as links, and the evidence it rests on: the steps it
+  cites and the warnings they found. **Stop** ends the model request and the
+  clang run in progress.
 * **The step**, on the right: the one clicked, else the newest while the agent
   works, else the first one the answer cites. See
   [What each step shows](#what-each-step-shows).
