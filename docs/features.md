@@ -8,6 +8,7 @@
 * [Analyzer options per file](#analyzer-options-per-file)
 * [Cross translation unit (CTU) analysis](#cross-translation-unit-ctu-analysis)
 * [Project call graph](#project-call-graph)
+* [The agent](#the-agent)
 * [Working over SSH](#working-over-ssh)
 * [Which clang](#which-clang)
 * [Settings](#settings)
@@ -979,6 +980,16 @@ call refers to is worked out the way the linker would:
   have, or a function that is only `static` in other files. The message says
   which.
 
+## The agent
+
+The panel's **Agent** mode (the switch next to its title, or **CSA Inspector:
+Ask the Agent**) answers a question about your code with a model of your choice
+(any OpenAI-compatible API), from the project call graph, the analyzer's runs
+and the CFGs. Each tool call is a numbered step you can open, drawn on the
+right: the call graph, the caller's and callee's CFGs joined at the call, a run's
+warnings and the calls it did not inline. The answer cites the steps. See
+[agent.md](agent.md).
+
 ## Working over SSH
 
 The extension is a *workspace* extension (`"extensionKind": ["workspace"]`). With
@@ -1098,3 +1109,4 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |
+| `csaInspector.agent.*` | | the agent's model API, step limit and timeout: see [agent.md](agent.md#settings) |

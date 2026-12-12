@@ -1,0 +1,206 @@
+# The agent
+
+Ask a question about the code in your own words: *why does `lookup_row` get no
+warning?*, *where does `row_of` come from?*, *would CTU change this?* The agent
+answers from what the extension and clang can show, and nothing else: the
+project call graph, the analyzer's runs of one function, the CFGs. Each thing it
+looks at is a numbered step you can read, and the answer cites the steps it
+rests on, like `[step 3]`.
+
+The model is yours: any API that speaks OpenAI's chat completions with tool
+calls. OpenAI, DeepSeek, Kimi (Moonshot) and a server on your own machine all
+do. The extension sends the model your question and what the tools return,
+which includes function names, file paths and CFGs of your code. Nothing else
+leaves the machine.
+
+![Agent mode: the sessions on the left, a question with its four steps and the answer in the middle, step 2's cross-procedure CFG of lookup_row and row_of on the right](images/agent-mode.png)
+
+*Agent mode on the demo. The steps are what the tools found; the answer is an
+illustration from a scripted stand-in for the model, as each model words its own.*
+
+* [Setting it up](#setting-it-up)
+* [Asking](#asking)
+* [What each step shows](#what-each-step-shows)
+* [The tools](#the-tools)
+* [Sessions](#sessions)
+* [From the command line](#from-the-command-line)
+* [Providers](#providers)
+* [Settings](#settings)
+
+## Setting it up
+
+1. Open Agent mode: **CSA Inspector: Ask the Agent** (also in the editor's
+   context menu), or the **Agent** switch next to the panel's title.
+2. **Set up…** (later, **⚙ Settings** in the header) opens the agent's
+   settings:
+   * **Provider** fills in the base URL of OpenAI, DeepSeek, Kimi or a local
+     server; any other OpenAI-compatible URL can be typed into **Base URL**.
+   * **API key**: paste it once. With a key kept, leave the field empty to keep
+     it, or *Remove it*.
+   * **Model**: the models the API lists (`GET /models`), or *Another model* to
+     type a name. *Refresh* asks the API again, with the key in the field if
+     one was typed.
+   * **Limits**: max steps, max tokens and the timeout of a request.
+
+   **Save** writes the base URL, the model and the limits to your settings
+   (`csaInspector.agent.*`). **CSA Inspector: Set Agent API Key…** asks for the
+   same from the command palette.
+3. The key goes to VS Code's secret storage (the system keychain), never to a
+   settings file. It is kept for the base URL's origin (`https://api.deepseek.com`)
+   and sent only there: point the base URL at another provider and the agent
+   asks for that provider's key. The page never gets a key back, only whether
+   one is kept. **Clear Agent API Key** removes it too.
+4. A server on this machine (`localhost`, `127.0.0.1`) needs no key.
+
+Under Remote-SSH the agent runs on the SSH host, next to clang, and the requests
+to the model go out from there.
+
+## Asking
+
+Agent mode has three columns:
+
+* **Sessions**, on the left: *+ New session*, a search, and the sessions of this
+  workspace, today's first. A click opens one: the next question continues it.
+  The **×** of a session deletes it and its file, after you confirm.
+  *Hide sessions* in the header gives the space back (a narrow panel starts
+  without them).
+* **The conversation**, in the middle. Type the question and press **Send**
+  (⌘/Ctrl+Enter). **Model**, under the question box, lists the models of your
+  API: a pick is the model of the next question (a session asked of another
+  model does not continue: the next question starts a new one). *Settings…* at
+  its end opens the settings. **Scope** says what it is about: the function, its
+  file, or the project. The function is the one at the cursor in the editor
+  (with a C/C++ language server that names it), or the one the Inspector opened
+  last, whichever came last; the header shows it. Each tool call becomes a
+  numbered card as soon as it ends, with what it found in one line. The answer
+  follows, with `[step 3]` as links, and the evidence it rests on: the steps it
+  cites and the warnings they found. **Stop** ends the model request and the
+  clang run in progress.
+* **The step**, on the right: the one clicked, else the newest while the agent
+  works, else the first one the answer cites. See
+  [What each step shows](#what-each-step-shows).
+
+The steps and the answer are also written as text to the *CSA Inspector Agent*
+output channel. On the demo (the steps are what the tools give; the answer is an
+illustration, each model words its own):
+
+```
+━━ Why is there no warning in lookup_row?
+   (looking at lookup_row in src/taint_flow.c)
+[1] Call graph · lookup_row · project index · 2.3 s
+    lookup_row calls getenv, atoi, row_of. row_of is in src/table.c. No body in the project: getenv, atoi.
+[2] Checker run · lookup_row · TaintPropagation, ArrayBoundV2 · CTU off · 167 ms
+    0 warnings. Not inlined: row_of(i) (body in src/table.c).
+[3] Checker run · lookup_row · TaintPropagation, ArrayBoundV2 · CTU on · 162 ms
+    1 warning at src/taint_flow.c:49:10: Potential out of bound access to 'table' with tainted index. Inlined from other files: row_of (src/table.c).
+
+The index is tainted by getenv and reaches table[row_of(i)] [step 2]. Without CTU,
+row_of is not inlined, its result is a new value and the taint stops there
+[step 2]. With CTU, row_of comes in from src/table.c and ArrayBoundV2 reports
+the access at 49:10 [step 3].
+(cites steps 2, 3 · 3 steps · 4100 tokens)
+```
+
+The next question continues the session: the model keeps what it has seen, and
+the steps go on from the last number. *+ New session* (or **New Agent
+Session**) starts over. A session asked of another model, or another API, is
+not continued: the next question starts a new one, and the question box says so.
+
+A question may take `csaInspector.agent.maxSteps` tool calls (8). At the limit
+the model gets no more tools and answers from what it has, and says so.
+
+## What each step shows
+
+| Step | On the right |
+| --- | --- |
+| Call graph | the function, its callers on the left and callees on the right: blue, a body in another file; dashed, no body in the project (a library function); orange, several candidates. Double-click one to open it in the Inspector. Below, the same as tables |
+| Cross-procedure CFG | the caller's and the callee's CFGs side by side, each block with its statements as they read in the source (`int i = s ? atoi(s) : 0;`, not clang's numbered elements), the block with the call in blue, and dashed lines for the call and the return |
+| Checker run | the warnings with their locations and path notes, how far the analyzer got, the calls it did not inline (with where their body is), what CTU brought in, the taint steps; *Open in the Inspector* shows the whole run, exploded graph included |
+| Find definition | the file and linkage of the definition, or the candidates |
+| Project index | the totals, the calls that go into another file, the calls with several candidates |
+
+A location opens the file at that line. A step that failed shows why; the model
+was told the same and can try another way.
+
+
+## The tools
+
+What the model can ask for. Each one is cheap to call again, and returns text
+for the model and a step for you.
+
+| Tool | What it gives | Runs |
+| --- | --- | --- |
+| `call_graph` | a function's callees and callers in the whole project, each call with where its body is: the same file, another file, no body in the project (a library function), or several candidates | the [project call graph](features.md#project-call-graph) |
+| `find_definition` | the definition a call from a file refers to, by the linker's rules: `static` functions of other files never match, C++ overloads are narrowed by the number of arguments | the project call graph |
+| `run_checkers` | the analyzer on one function: warnings with their path notes, how much it explored (blocks reached, a budget that ran out), the calls it did not inline and why, the functions CTU brought in from other files, the taint steps. Checkers and CTU can be set per call | `analyze()`, as the panel does |
+| `cross_procedure_cfg` | the CFGs of a caller and of a callee in any file, and the caller's block with the call | `debug.DumpCFG` twice |
+| `project_index` | the project in numbers, the calls that go into another file, the calls with several candidates, the files clang could not index | the project call graph |
+
+The project call graph is brought up to date on the first tool that needs it:
+only the files that changed since the last build run clang again. The exploded
+graph itself never goes to the model: it is too big. `run_checkers` gives what
+the panel derives from it.
+
+For a call the analyzer did not inline, `run_checkers` adds what the project
+call graph knows: *the body is in src/table.c* (CTU would bring it in) or *no
+body in the project* (a library function). With CTU off and no CTU index, clang's
+own reason can't tell the two apart.
+
+`run_checkers` with `ctu: true` needs the CTU index: without one it tells the
+model to ask you to run **CSA Inspector: Build CTU Index**, and does not build it
+itself (that takes a while on a large project, and writes to the workspace).
+
+## Sessions
+
+Each session is a file in the workspace, `.vscode/csa-agent/sessions/<time>-<question>.json`:
+the questions, each one's steps with what they found, the answers, the token
+counts, and the conversation as the model saw it (to continue it). The key is
+not in it: a string that is the key is replaced by `[redacted]` before the file
+is written. Add `.vscode/csa-agent/` to `.gitignore` if the sessions should not
+be shared.
+
+## From the command line
+
+`tools/agent/csa-agent.sh` runs the same loop, tools and session files without
+VS Code, in a built checkout (`npm install && npm run compile`):
+
+```sh
+export CSA_AGENT_BASE_URL=https://api.deepseek.com CSA_AGENT_MODEL=deepseek-flash
+read -rs CSA_AGENT_API_KEY && export CSA_AGENT_API_KEY    # not echoed, not in the shell history
+cd csa-inspector-demo
+/path/to/checkout/tools/agent/csa-agent.sh --file src/taint_flow.c --function lookup_row \
+  "Why is there no warning in lookup_row?"
+```
+
+The steps go to standard error, the answer to standard output. `--session ID`
+asks a follow-up in a saved session, `--json` prints the whole run, `--help`
+lists the rest. The key is read from the environment only: a command line can
+be read by other users of the machine. Behind a proxy (`HTTPS_PROXY`), Node.js
+22.21 or later needs `NODE_USE_ENV_PROXY=1`.
+
+## Providers
+
+| Provider | Base URL | Notes |
+| --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | |
+| DeepSeek | `https://api.deepseek.com` | a thinking model sends `reasoning_content`, which must come back with the next request: the agent sends every message back as the model sent it |
+| Kimi (Moonshot) | `https://api.moonshot.ai/v1` (`.cn` in China) | the same for `reasoning_content`; set `csaInspector.agent.maxTokens` to 16000 or more |
+| A local server (llama.cpp, vLLM, Ollama's OpenAI API) | e.g. `http://localhost:8080/v1` | no key needed; the model must support tool calls |
+
+The agent sends no `temperature` (thinking models fix their own, and some
+refuse it), and `max_tokens` only when `csaInspector.agent.maxTokens` is set
+(OpenAI's reasoning models refuse it). A base URL that already ends in
+`/chat/completions` is used as it is.
+
+## Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `csaInspector.agent.baseUrl` | | the model API, see [Providers](#providers) |
+| `csaInspector.agent.model` | | the model, as the API names it |
+| `csaInspector.agent.maxSteps` | `8` | tool calls for one question before the model must answer |
+| `csaInspector.agent.timeoutSeconds` | `120` | per request to the model API |
+| `csaInspector.agent.maxTokens` | `0` (not sent) | `max_tokens` of each request |
+
+The agent's settings dialog writes them all (see [Setting it up](#setting-it-up)).
+The key is not a setting: it is in VS Code's secret storage.

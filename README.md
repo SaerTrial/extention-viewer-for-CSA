@@ -119,10 +119,25 @@ The **Exploded graph** tab names the call that was left out and the option that
 changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
 More in [Compare values](docs/features.md#compare-values).
 
+## Ask the agent
+
+The panel's **Agent** mode (or **CSA Inspector: Ask the Agent**) answers a
+question about the function at the cursor (*why is there no warning here?*,
+*where does this call go?*) with a model of your choice: any OpenAI-compatible
+API (OpenAI, DeepSeek, Kimi, a local server). It answers from the project call
+graph and the analyzer's own runs, one numbered step at a time, draws each step
+(the call graph, the caller's and callee's CFGs joined at the call, the run's
+warnings) and cites the steps: [docs/agent.md](docs/agent.md).
+
+![Agent mode: a question, its steps and the answer, with the cross-procedure CFG of lookup_row and row_of](docs/images/agent-mode.png)
+
 ## Documentation
 
 * [Features](docs/features.md): every view, per-file options and sharing them,
   notes, CTU, the project call graph, Remote-SSH, settings
+* [The agent](docs/agent.md): questions answered from the call graph and
+  analyzer runs, with the model API of your choice; its tools, sessions and
+  command line
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,

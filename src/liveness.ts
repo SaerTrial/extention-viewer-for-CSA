@@ -128,10 +128,10 @@ interface Elem {
 }
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
-const REF = /\[B(\d+)\.(\d+)\]/g;
-const ANNOTATION = /(?:^|\s)\((?:OperatorCall|BindTemporary|CXXRecordTypedCall|CXXConstructExpr|[A-Z]\w*CastExpr, )/;
+export const REF = /\[B(\d+)\.(\d+)\]/g;
+export const ANNOTATION = /(?:^|\s)\((?:OperatorCall|BindTemporary|CXXRecordTypedCall|CXXConstructExpr|[A-Z]\w*CastExpr, )/;
 const ASSIGN = /^\(*\[B(\d+)\.(\d+)\]\)* (=|\*=|\/=|%=|\+=|-=|<<=|>>=|&=|\^=|\|=) /;
-const MARKER = /\((?:Implicit destructor|Lifetime ends|Temporary object destructor|Member object destructor|Base object destructor|LoopExit)\)$|^CFGScope(?:Begin|End)\(|^CleanupFunction \(|^CFGNewAllocator\(/;
+export const MARKER = /\((?:Implicit destructor|Lifetime ends|Temporary object destructor|Member object destructor|Base object destructor|LoopExit)\)$|^CFGScope(?:Begin|End)\(|^CleanupFunction \(|^CFGNewAllocator\(/;
 const DTOR = /^(?:\[B(\d+)\.(\d+)\]|\[Parm: ([\w$]+)\]|([A-Za-z_$][\w$]*))\.~.*\(Implicit destructor\)$/;
 const STORAGE = /\b(?:static|extern|thread_local|_Thread_local|__thread)\b/;
 const TYPE_WORDS = new Set([

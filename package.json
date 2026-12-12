@@ -98,6 +98,26 @@
         "command": "csaInspector.checkToolchain",
         "title": "Check Toolchain (clang on this machine)",
         "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.agentAsk",
+        "title": "Ask the Agent",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.agentNewSession",
+        "title": "New Agent Session",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.agentSetApiKey",
+        "title": "Set Agent API Key…",
+        "category": "CSA Inspector"
+      },
+      {
+        "command": "csaInspector.agentClearApiKey",
+        "title": "Clear Agent API Key",
+        "category": "CSA Inspector"
       }
     ],
     "menus": {
@@ -106,6 +126,11 @@
           "command": "csaInspector.inspectFunction",
           "when": "editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
           "group": "navigation@90"
+        },
+        {
+          "command": "csaInspector.agentAsk",
+          "when": "editorLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
+          "group": "navigation@91"
         }
       ]
     },
@@ -190,6 +215,33 @@
           "type": "number",
           "default": 0,
           "description": "Parallel clang runs when building the CTU index or the project call graph index. 0 = number of CPUs."
+        },
+        "csaInspector.agent.baseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Base URL of the agent's model API: an OpenAI-compatible chat completions API such as https://api.openai.com/v1, https://api.deepseek.com or https://api.moonshot.ai/v1. The key is not a setting: the settings of Agent mode, or CSA Inspector: Set Agent API Key, keep it in VS Code's secret storage."
+        },
+        "csaInspector.agent.model": {
+          "type": "string",
+          "default": "",
+          "description": "The model, as the API names it (it must support tool calls)."
+        },
+        "csaInspector.agent.maxSteps": {
+          "type": "number",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 40,
+          "description": "Tool calls the agent may make for one question before it must answer."
+        },
+        "csaInspector.agent.timeoutSeconds": {
+          "type": "number",
+          "default": 120,
+          "description": "Timeout for each request to the model API. Thinking models can take a minute before their first tool call."
+        },
+        "csaInspector.agent.maxTokens": {
+          "type": "number",
+          "default": 0,
+          "description": "max_tokens of each request. 0: not sent, the API's default. Some thinking models need room for their reasoning (Kimi: 16000 or more); OpenAI's reasoning models refuse the parameter."
         }
       }
     }
