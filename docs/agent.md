@@ -78,7 +78,12 @@ Agent mode has three columns:
   clang run in progress.
 * **The step**, on the right: the one clicked, else the newest while the agent
   works, else the first one the answer cites. See
-  [What each step shows](#what-each-step-shows).
+  [What each step shows](#what-each-step-shows). The button at its top right
+  gives it the whole panel, and its graph is fitted again to show all of it; a
+  second click brings the sessions and the conversation back. Like the panel
+  sizes, it stays as you left it.
+
+![Agent mode with the step pane expanded to the whole panel: step 2's cross-procedure CFG of lookup_row and row_of, and the button that brings the conversation back at the top right](images/agent-expand-after.png)
 
 The steps and the answer are also written as text to the *CSA Inspector Agent*
 output channel. On the demo (the steps are what the tools give; the answer is an

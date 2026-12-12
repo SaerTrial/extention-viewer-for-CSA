@@ -111,9 +111,10 @@ Drag the bar between a graph and its side panel, or above the exploded graph's
 node list, to resize them; double-click the bar to hide or show the panel. ⤢ in
 the graph's toolbar shows the graph alone. The mirror of it is the expand button
 at the top right of the side panel, on every tab with one (Call graph, CFG,
-Dominators, Exploded graph, Reports, Checkers, Debug checkers): the side panel
-takes the whole tab, so long function and checker names show in full, and a
-second click brings the left pane back. Sizes, and which pane has the tab, are
+Dominators, Exploded graph, Reports, Checkers, Debug checkers) and on the step
+pane of [Agent mode](agent.md#asking): the side panel takes the whole tab, so
+long function and checker names show in full, and a second click brings the
+left pane back. Sizes, and which pane has the tab, are
 kept per tab, across windows.
 
 ![Checkers tab of lookup_row with the side pane expanded to the whole tab: each taint step and its reason on one line, and the button to bring the left pane back at the top right](images/side-expand-after.png)
