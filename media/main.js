@@ -2346,8 +2346,8 @@
   const RULE_KINDS = {
     source: ['source', 'What the call returns or writes is tainted, whatever it takes (a propagation without SrcArgs).'],
     propagation: ['propagation', 'When an argument under "from" is tainted, what is under "to" is tainted after the call.'],
-    filter: ['sanitizer', 'A filter: what is under "to" is no longer tainted after the call.'],
-    sink: ['sink', 'A tainted value in an argument under "to" is reported.'],
+    filter: ['sanitizer', 'A filter: as the call starts, the arguments under "to" and what they point to are no longer tainted. Arguments only: the call has no return value yet.'],
+    sink: ['sink', 'As the call starts, a tainted value in an argument under "to" is reported.'],
   };
   const argList = (xs) => (xs || []).join(', ');
   function parseArgs(text) {
@@ -2413,6 +2413,9 @@
     if ((r.kind === 'source' || r.kind === 'propagation') && !(r.dstArgs || []).length && r.variadicType !== 'Dst') return 'nothing under "to"';
     if (r.kind === 'propagation' && !(r.srcArgs || []).length && r.variadicType !== 'Src') return 'nothing under "from"';
     if ((r.kind === 'filter' || r.kind === 'sink') && !(r.args || []).length) return 'no arguments';
+    // clang applies both as the call starts: -1 names a value that is not there yet, and it says nothing.
+    if (r.kind === 'filter' && (r.args || []).includes(-1)) return 'a sanitizer clears arguments as the call starts, before there is a return value, so -1 does nothing: clear the argument the result is computed from instead (0 is the first)';
+    if (r.kind === 'sink' && (r.args || []).includes(-1)) return 'a sink checks arguments as the call starts, before there is a return value, so -1 never reports';
     return null;
   }
   function taintRulesSection(m) {
@@ -2423,13 +2426,28 @@
     const changed = () => JSON.stringify(draft.filter((r) => r.name.trim())) !== JSON.stringify(tr.rules);
     function paint() {
       box.innerHTML = '';
+      const saveTitle = `Write ${tr.shownPath} and have the taint checker of this file read it (${tr.option})`;
       const save = btn('Save rules & re-run', () => {
         const kept = draft.filter((r) => r.name.trim());
-        const bad = kept.find(ruleProblem);
-        if (bad) { S.taintRulesBad = `${qualified(bad)}: ${ruleProblem(bad)}`; paint(); return; }
-        S.taintRulesBad = null;
+        if (kept.some(ruleProblem)) return;
         post({ type: 'saveTaintRules', rules: kept, apply: true });
-      }, changed() || !tr.applied ? 'primary' : '', `Write ${tr.shownPath} and have the taint checker of this file read it (${tr.option})`);
+      }, changed() || !tr.applied ? 'primary' : '', saveTitle);
+      const discard = btn('Discard changes', () => { S.taintDraftKey = null; render(); }, '');
+      // What is wrong with each named row: a ⚠ on the row and a line under the table, kept up to date while typing.
+      const warns = [];
+      const problemsBox = el('div');
+      showProblems = () => {
+        for (const [r, w] of warns) {
+          const p = r.name.trim() ? ruleProblem(r) : null;
+          w.textContent = p ? ' ⚠' : '';
+          w.title = p || '';
+        }
+        const problems = draft.filter((r) => r.name.trim()).map((r) => [r, ruleProblem(r)]).filter(([, p]) => p);
+        problemsBox.innerHTML = '';
+        add(problemsBox, problems.map(([r, p]) => el('p', { class: 'warn' }, el('span', { class: 'mono' }, qualified(r)), ': ', p)));
+        save.disabled = problems.length > 0;
+        save.title = problems.length ? 'Fix the rules marked ⚠ first' : saveTitle;
+      };
       const row = (r, i) => {
         const [word, title] = RULE_KINDS[r.kind];
         const field = (key, placeholder, tip) => el('input', {
@@ -2437,7 +2455,8 @@
           value: argList(r[key]),
           oninput: (e) => { const v = parseArgs(e.currentTarget.value); e.currentTarget.classList.toggle('bad', !v); if (v) { r[key] = v; sync(); } },
         });
-        const problem = r.name.trim() ? ruleProblem(r) : null;
+        const warn = el('span', { class: 'warn' });
+        warns.push([r, warn]);
         return el('tr', {},
           el('td', {}, el('select', { title, class: 'badge taint-' + (r.kind === 'filter' ? 'filter' : r.kind), onchange: (e) => {
             const k = e.currentTarget.value;
@@ -2452,10 +2471,11 @@
             oninput: (e) => { Object.assign(r, unqualify(e.currentTarget.value)); if (!r.scope) delete r.scope; sync(); } })),
           el('td', {}, r.kind === 'propagation' ? field('srcArgs', '0', 'Arguments whose taint the call takes, from 0') : el('span', { class: 'note' }, '—')),
           el('td', {}, field(r.kind === 'filter' || r.kind === 'sink' ? 'args' : 'dstArgs', r.kind === 'filter' || r.kind === 'sink' ? '0' : '-1',
-            r.kind === 'sink' ? 'Arguments that are reported when tainted' : r.kind === 'filter' ? 'Arguments no longer tainted after the call' : 'What is tainted after the call: -1 is the return value, 0 the first argument'),
+            r.kind === 'sink' ? 'Arguments checked as the call starts, from 0; reported when tainted'
+              : r.kind === 'filter' ? 'Arguments cleared as the call starts, from 0. Not -1: the call has no return value yet'
+                : 'What is tainted after the call: -1 is the return value, 0 the first argument'),
             r.variadicType && r.variadicType !== 'None' ? el('span', { class: 'note', title: 'Kept as it is in the YAML' }, ` +variadic ${r.variadicType}${r.variadicIndex !== undefined ? ' from ' + r.variadicIndex : ''}`) : null),
-          el('td', {}, el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(i, 1); paint(); } }, '×'),
-            problem ? el('span', { class: 'warn', title: problem }, ' ⚠') : null));
+          el('td', {}, el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(i, 1); paint(); } }, '×'), warn));
       };
       const blank = (kind) => {
         draft.push(kind === 'propagation' ? { kind, name: '', srcArgs: [0], dstArgs: [-1] } : kind === 'source' ? { kind, name: '', dstArgs: [-1] } : { kind, name: '', args: [0] });
@@ -2479,19 +2499,21 @@
         tr.staleOption ? el('p', { class: 'eg-why' }, 'The rules are set under ', el('span', { class: 'mono' }, tr.staleOption), ', a name this clang does not have. Saving moves them to ', el('span', { class: 'mono' }, tr.option), '.') : null,
         tr.error ? el('p', { class: 'warn' }, 'Could not read the rules: ', tr.error, ' ', btn('Open YAML', () => post({ type: 'openTaintRules' }), 'small')) : null,
         el('table', { class: 'taint-rule-table' },
-          el('tr', {}, el('th', {}, 'Kind'), el('th', {}, 'Function'), el('th', { title: 'Arguments whose taint a propagation takes' }, 'From'), el('th', { title: 'Tainted after the call (source, propagation), cleaned (sanitizer), or checked (sink)' }, 'To'), el('th', {}, '')),
+          el('tr', {}, el('th', {}, 'Kind'), el('th', {}, 'Function'), el('th', { title: 'Arguments whose taint a propagation takes' }, 'From'), el('th', { title: 'Tainted after the call (source, propagation), cleared as the call starts (sanitizer), or checked as it starts (sink)' }, 'To'), el('th', {}, '')),
           draft.map(row),
           adder),
-        el('p', { class: 'note' }, 'Arguments count from 0; -1 (or "ret") is the return value. These come on top of the checker\'s built-in rules.'),
-        S.taintRulesBad ? el('p', { class: 'warn' }, 'Not saved: ', S.taintRulesBad) : null,
+        problemsBox,
+        el('p', { class: 'note' }, 'Arguments count from 0. -1 (or "ret") is the return value, for sources and propagations: a sanitizer or a sink acts as the call starts, on its arguments. These come on top of the checker\'s built-in rules.'),
         el('div', { class: 'toolbar', style: 'margin-top:6px' },
           save,
-          changed() ? btn('Discard changes', () => { S.taintDraftKey = null; render(); }, '') : null,
+          discard,
           tr.applied && tr.appliedBy === 'file' ? btn('Stop using for this file', () => post({ type: 'useTaintRules', on: false }), '', 'Leave the rules file as it is; run without it') : null,
           btn('Open YAML', () => post({ type: 'openTaintRules' }), '', 'Edit the file itself')));
-      sync = () => { save.className = changed() || !tr.applied ? 'primary' : ''; };
+      sync = () => { save.className = changed() || !tr.applied ? 'primary' : ''; discard.hidden = !changed(); showProblems(); };
+      sync();
     }
     let sync = () => {};
+    let showProblems = () => {};
     paint();
     return box;
   }

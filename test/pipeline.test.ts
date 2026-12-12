@@ -3685,7 +3685,7 @@ describe('taint propagation', () => {
       t.skip('set CSA_TAINT_TREES=1 to print them');
       return;
     }
-    const c = ['t_env', 't_copy', 't_index', 't_lost', 't_ctu', 't_loop', 't_two', 't_sites', 't_scrub', 't_peek', 't_global', 't_void', 't_field'];
+    const c = ['t_env', 't_copy', 't_index', 't_lost', 't_ctu', 't_loop', 't_two', 't_sites', 't_scrub', 't_peek', 't_global', 't_void', 't_field', 't_sanitized'];
     const demoFns = ['run_command', 'list_directory', 'scaled_index', 'lookup_row'];
     const runs: [string, string, Parameters<typeof flow>[3]][] = [
       ...c.map((fn): [string, string, Parameters<typeof flow>[3]] => [flowsC, fn, {}]),
@@ -3759,6 +3759,24 @@ describe('taint propagation', () => {
     const rules = await flow(t, flowsC, 't_rules', { config: { [CONFIG]: yaml } });
     assert.deepEqual(rules!.tree, ['source read_request() [return value → req]', '  propagation decode(req) [return value → q]', '    sink run_query(q) [1st argument]']);
   });
+
+  it('a sanitizer acts as the call starts: on the argument of an inlined helper it cleans the result, on the return value it does nothing', async (t) => {
+    const yaml = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'csa-taint-rules-')), 'rules.yaml');
+    // -1 written by hand: the panel refuses it (ruleProblem), clang takes it and nothing changes.
+    writeRulesFile(yaml, [{ kind: 'filter', name: 'parse_index', args: [-1] }]);
+    const onReturn = await flow(t, flowsC, 't_sanitized', { config: { [CONFIG]: yaml } });
+    if (!onReturn) return;
+    const none = await flow(t, flowsC, 't_sanitized');
+    assert.deepEqual(onReturn.tree, none!.tree);
+    assert.equal(onReturn.step('atoi(s)').call, 'parse_index(s)');
+    assert.match(onReturn.step('table[parse_index(s)]').message!, INDEX);
+    assert.equal(onReturn.reports, 1);
+    // On the argument: the taint is off s before the body runs, so atoi takes none.
+    writeRulesFile(yaml, [{ kind: 'filter', name: 'parse_index', args: [0] }]);
+    const onArg = await flow(t, flowsC, 't_sanitized', { config: { [CONFIG]: yaml } });
+    assert.deepEqual(onArg!.tree, ['source getenv("T_INDEX") [return value → s]', '  filter parse_index(s) [1st argument]']);
+    assert.equal(onArg!.reports, 0);
+  });
 });
 
 describe('taint rules (the taint checker\'s Config)', () => {
@@ -3796,6 +3814,10 @@ describe('taint rules (the taint checker\'s Config)', () => {
     assert.match(ruleProblem({ kind: 'source', name: 'f', dstArgs: [] })!, /nothing becomes tainted/);
     assert.match(ruleProblem({ kind: 'sink', name: 'ns::f', args: [0] })!, /Scope/);
     assert.match(ruleProblem({ kind: 'sink', name: 'f', args: [-2] })!, /not an argument index/);
+    // A filter or a sink acts as the call starts: on a return value it does nothing.
+    assert.match(ruleProblem({ kind: 'filter', name: 'return_idx', args: [-1] })!, /as the call starts.*-1 does nothing/);
+    assert.match(ruleProblem({ kind: 'sink', name: 'f', args: [0, -1] })!, /-1 never reports/);
+    assert.equal(ruleProblem({ kind: 'filter', name: 'return_idx', args: [0] }), undefined);
     assert.deepEqual(splitQualified('::a::b::f(int)'), { name: 'f', scope: 'a::b' });
     assert.deepEqual(splitQualified('getenv'), { name: 'getenv' });
     assert.equal(taintConfigOption(['core.DivideZero', 'optin.taint.TaintPropagation', 'optin.taint.GenericTaint']), 'optin.taint.TaintPropagation:Config');

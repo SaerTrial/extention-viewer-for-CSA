@@ -692,8 +692,16 @@ this clang puts it in). Each row is one function:
 | --- | --- | --- |
 | *source* | — | what is tainted after the call, whatever it takes: `-1` the return value, `0` the first argument |
 | *propagation* | the arguments whose taint the call takes | what is tainted after it, when one of them was |
-| *sanitizer* | — | the arguments that are no longer tainted after the call (a `Filters` rule) |
+| *sanitizer* | — | the arguments it clears, with what they point to (a `Filters` rule) |
 | *sink* | — | the arguments that are reported when tainted |
+
+clang applies a sanitizer or a sink as the call starts, on its arguments. The
+call has no return value yet then, so `-1` in either does nothing (clang takes
+it without a word), and the section refuses it. To make what a call returns
+clean, clear the argument it is computed from: for `int return_idx(const char
+*s)` that is `0`. The call's body sees the cleared value, also when the
+analyzer inlines it, so `atoi(s)` in there takes no taint; `s` itself stays
+clean after the call too.
 
 To add one, pick its kind in *+ Add rule…*, the last row of the Kind column;
 changing a row's kind later keeps its arguments where they still fit. A

@@ -168,3 +168,15 @@ void t_filter(void) {
   sanitize(req);
   run_query(req);
 }
+
+// A sanitizer (a Filters rule) on a helper the analyzer inlines. The checker
+// applies a filter as the call starts: on the argument it cleans what the body
+// computes from it, on the return value (Args: [-1]) it does nothing.
+int parse_index(const char *s) {
+  return s ? atoi(s) : 0;
+}
+
+int t_sanitized(void) {
+  const char *s = getenv("T_INDEX");
+  return table[parse_index(s)];
+}

@@ -8,12 +8,15 @@
 //       DstArgs: [-1]        # -1 is the return value
 //       VariadicType: Dst    # optional: None, Src, Dst
 //       VariadicIndex: 1     # optional: the first variadic argument
-//   Filters:                 # Args are no longer tainted after the call (a sanitizer)
+//   Filters:                 # Args, and what they point to, are no longer tainted (a sanitizer)
 //     - Name: sanitize
 //       Args: [0]
 //   Sinks:                   # a tainted value in Args is reported
 //     - Name: run_query
 //       Args: [0]
+//
+// The checker applies a filter or a sink as the call starts, on its arguments:
+// -1 there names a return value that is not there yet, and does nothing.
 //
 // The panel shows a propagation without SrcArgs as a *source* of its own, the
 // way a security analyst thinks of it; it is written back as a propagation.
@@ -296,6 +299,14 @@ export function ruleProblem(r: TaintRule): string | undefined {
   }
   if ((r.kind === 'filter' || r.kind === 'sink') && !(r.args ?? []).length) {
     return 'add the arguments it applies to';
+  }
+  // clang applies a filter or a sink as the call starts (checkPreCall): the
+  // return value is not there yet, and -1 is accepted and does nothing.
+  if (r.kind === 'filter' && (r.args ?? []).includes(-1)) {
+    return 'a sanitizer clears arguments as the call starts, before there is a return value, so -1 does nothing: clear the argument the result is computed from instead (0 is the first)';
+  }
+  if (r.kind === 'sink' && (r.args ?? []).includes(-1)) {
+    return 'a sink checks arguments as the call starts, before there is a return value, so -1 never reports';
   }
   return undefined;
 }
