@@ -10,7 +10,8 @@ import { FILE_RUN, analyze, dumpText, type Analysis, type AnalysisContext, type 
 import { ClangRunner, type FileOptions } from '../src/clangRunner';
 import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectIndex, ProjectIndex, type CallTarget, type UnitIndex } from '../src/projectIndex';
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
-import { checkerPresets, eachParallel, entryFunction, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, upToDate, type TuResult } from '../src/tuReports';
+import { checkerPresets, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
+import { crashReport, functionInProgress, runFailure } from '../src/runFailure';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -243,6 +244,134 @@ describe('reports of a whole TU', () => {
       const res = await tuRunner.analyzeTu(path.join(dir, 'tu.c'), { ...NO_OPTIONS, checkers: preset.checkers });
       assert.equal(res.code, 0, `${preset.id}: ${res.stderr.slice(0, 500)}`);
       assert.ok(tuReports(res.stderr, res.plist).some((x) => x.checker === 'core.DivideZero'), preset.id);
+    }
+  });
+});
+
+describe('a whole-TU run that ends early', () => {
+  let dir: string;
+  // What clang prints of FFmpeg's af_afftdn.c before it is stopped: a header called error.h is no error.
+  const progress = [
+    'ANALYZE (Syntax): ./libavutil/error.h av_make_error_string : 0.1 ms',
+    'ANALYZE (Syntax): libavfilter/af_afftdn.c filter_channel : 0.4 ms',
+    'ANALYZE (Path,  Inline_Regular): libavfilter/af_afftdn.c init : 12.0 ms',
+    'ANALYZE (Path,  Inline_Regular): libavfilter/af_afftdn.c filter_channel',
+  ].join('\n');
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-tu-stop-'));
+  });
+  after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A clang that prints `progress` and then does `then` (a shell command). */
+  function standIn(name: string, then: string): ClangRunner {
+    const clang = path.join(dir, name);
+    fs.writeFileSync(clang, `#!/bin/sh\nprintf '%s' '${progress}' >&2\n${then}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'slow.c'), 'int f(void) { return 0; }\n');
+    return new ClangRunner({ clangPath: clang, extraArgs: [], pathCheckers: ['core'], workspaceRoots: [dir], timeoutMs: 60_000, tuTimeoutMs: 1000 });
+  }
+
+  it('does not take a progress line for an error', () => {
+    const f = runFailure({ stderr: progress + '\n', code: 1 });
+    assert.deepEqual(f, { kind: 'exit', message: 'clang exited with code 1 while analyzing filter_channel', fn: 'filter_channel' });
+    assert.equal(firstError(progress, 1), 'clang exited with code 1 while analyzing filter_channel');
+    assert.equal(firstError(progress + ' : 5.0 ms\n', 0), undefined, 'a run that ended well');
+    assert.equal(functionInProgress(progress + ' : 5.0 ms\n'), undefined, 'every function it started is done');
+    // A CTU load in the middle of a function's line: the time still comes, on a line of its own.
+    assert.equal(functionInProgress(progress + 'CTU loaded AST file: /p/ast/libavutil/mem.c.ast\n : 5.0 ms\n'), undefined);
+    assert.equal(functionInProgress(progress.replace(/ : [\d.]+ ms/g, '')), undefined, 'a clang that prints no times does not tell');
+    // Errors clang prints still come first: with a location, then without one.
+    assert.deepEqual(runFailure({ stderr: progress + "\nlibavfilter/af_afftdn.c:3:5: error: use of undeclared identifier 'x'\n", code: 1 }), {
+      kind: 'compile',
+      message: "use of undeclared identifier 'x'",
+    });
+    assert.deepEqual(runFailure({ stderr: "clang: error: unknown argument: '-mfoo'\n", code: 1 }), { kind: 'error', message: "unknown argument: '-mfoo'" });
+    assert.deepEqual(runFailure({ stderr: 'Could not start clang at "/no/clang". Set csaInspector.clangPath.\n', code: 1 }), {
+      kind: 'error',
+      message: 'Could not start clang at "/no/clang". Set csaInspector.clangPath',
+    });
+    assert.equal(runFailure({ stderr: progress, code: 1, signal: 'SIGKILL' })?.message, 'clang was killed by SIGKILL while analyzing filter_channel: the system may have run out of memory');
+    assert.equal(
+      runFailure({ stderr: progress, code: 1, timedOut: { ms: 120_000, setting: 'csaInspector.timeoutSeconds' }, args: ['clang', '-Xclang', '-analyzer-constraints=z3'] })?.message,
+      'clang did not finish within 120 s (csaInspector.timeoutSeconds): it was still analyzing filter_channel. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
+    );
+  });
+
+  it('names the function and the statement of a crash', async () => {
+    const src = ['void clang_analyzer_crash(void);', 'static int g(int x) { if (x > 3) clang_analyzer_crash(); return x; }', 'int f(int x) { return g(x + 1); }', 'int h(int y) { return y * 2; }', ''].join('\n');
+    fs.writeFileSync(path.join(dir, 'crash.c'), src);
+    const r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], workspaceRoots: [dir], timeoutMs: 60_000 });
+    try {
+      // No reproducer files in the temp directory: the stack dump is all this needs.
+      const res = await r.analyzeTu(path.join(dir, 'crash.c'), { ...NO_OPTIONS, extraArgs: ['-fno-crash-diagnostics'] }, ['debug.ExprInspection']);
+      assert.notEqual(res.code, 0);
+      assert.equal(res.signal, undefined, 'clang caught its crash');
+      assert.deepEqual(crashReport(res.stderr), { entry: 'f', inner: 'g', at: 'crash.c:2:34', ctu: false });
+      const t = tuResultOf({ file: path.join(dir, 'crash.c'), run: res, reports: tuReports(res.stderr, res.plist), checkers: ['core'], key: 'k', timeMs: 1 });
+      assert.equal(t.error, 'clang crashed while analyzing f (in g, at crash.c:2:34)');
+    } finally {
+      r.dispose();
+    }
+  });
+
+  it('stops a whole TU at its own time limit and says where clang was', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('needs a shell script as clang');
+      return;
+    }
+    const r = standIn('slow-clang', 'exec sleep 30');
+    try {
+      const started = Date.now();
+      const res = await r.analyzeTu(path.join(dir, 'slow.c'), { ...NO_OPTIONS, cc1Args: ['-analyzer-constraints=z3'] });
+      assert.ok(Date.now() - started < 15_000, 'stopped at the limit, not at the end of the sleep');
+      assert.deepEqual(res.timedOut, { ms: 1000, setting: 'csaInspector.tuTimeoutSeconds' });
+      assert.equal(res.signal, 'SIGTERM');
+      assert.equal(res.aborted, undefined);
+      const tu = tuResultOf({ file: path.join(dir, 'slow.c'), run: res, reports: [], checkers: ['core'], key: 'k', timeMs: 1000 });
+      assert.equal(
+        tu.error,
+        'clang did not finish within 1 s (csaInspector.tuTimeoutSeconds): it was still analyzing filter_channel. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
+      );
+      // A run of one function keeps the limit of csaInspector.timeoutSeconds.
+      const one = new ClangRunner({ ...r.config, timeoutMs: 1000, tuTimeoutMs: 600_000 });
+      try {
+        const fn = await one.runExplodedGraph(path.join(dir, 'slow.c'), 'f', false, NO_OPTIONS, [], undefined, false);
+        assert.deepEqual(fn.timedOut, { ms: 1000, setting: 'csaInspector.timeoutSeconds' });
+      } finally {
+        one.dispose();
+      }
+    } finally {
+      r.dispose();
+    }
+  });
+
+  it('tells a kill by a signal from an exit code', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('needs a shell script as clang');
+      return;
+    }
+    for (const [sig, why] of [
+      ['KILL', 'the system may have run out of memory'],
+      ['SEGV', 'it crashed without a crash report, as a stack overflow does'],
+    ]) {
+      const r = standIn(`killed-${sig}`, `kill -${sig} $$`);
+      try {
+        const res = await r.analyzeTu(path.join(dir, 'slow.c'), NO_OPTIONS);
+        assert.equal(res.signal, `SIG${sig}`);
+        assert.equal(res.timedOut, undefined);
+        assert.equal(runFailure(res)?.message, `clang was killed by SIG${sig} while analyzing filter_channel: ${why}`);
+      } finally {
+        r.dispose();
+      }
+    }
+    const exit = standIn('exit-3', 'exit 3');
+    try {
+      const res = await exit.analyzeTu(path.join(dir, 'slow.c'), NO_OPTIONS);
+      assert.equal(res.signal, undefined);
+      assert.equal(firstError(res.stderr, res.code), 'clang exited with code 3 while analyzing filter_channel');
+    } finally {
+      exit.dispose();
     }
   });
 });

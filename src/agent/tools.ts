@@ -8,6 +8,7 @@ import { placeOf } from '../egraphCalls';
 import { fileKey } from '../options';
 import type { BugReport, CfgBlock, CfgFunction } from '../parsers';
 import type { CallTarget, IndexedFunction, ProjectIndex } from '../projectIndex';
+import { runFailure } from '../runFailure';
 import type { TaintStep, TaintStepKind } from '../taint';
 import { isTaintConfigOption, readRulesFile, ruleProblem, splitQualified, taintConfigChecker, type TaintRule } from '../taintConfig';
 import { reportsPath, sourceChanged, summarizeStore, type ReportStore, type TuResult } from '../tuReports';
@@ -553,8 +554,9 @@ function runText(d: Extract<StepData, { kind: 'run' }>, a: AgentAnalysis): strin
   const out = [`${d.fn} in ${d.file}; checkers: ${d.checkers.join(', ')}; CTU ${d.ctu ? 'on' : 'off'}.`];
   const failedRun = a.egraphRun && a.egraphRun.code !== 0 && !a.reports.length ? a.egraphRun : undefined;
   if (failedRun) {
-    const errs = failedRun.stderr.split('\n').filter((l) => /error:/.test(l)).slice(0, 6);
-    out.push(`clang failed (exit ${failedRun.code})${errs.length ? ':\n' + errs.join('\n') : ''}`);
+    const why = runFailure(failedRun);
+    const errs = why?.kind === 'compile' || why?.kind === 'error' ? failedRun.stderr.split('\n').filter((l) => /error:/.test(l)).slice(0, 6) : [];
+    out.push(`No result: ${why?.message ?? `clang exited with ${failedRun.code}`}${errs.length ? ':\n' + errs.join('\n') : ''}`);
   }
   if (a.egraphUnavailable) {
     out.push(`No exploded graph: ${a.egraphUnavailable}`);

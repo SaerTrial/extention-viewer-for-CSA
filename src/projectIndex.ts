@@ -23,6 +23,7 @@ import { ClangRunner, CompileEntry, RunResult, readCompileCommands } from './cla
 import { usrName } from './ctu';
 import { dumpText } from './analysis';
 import { CallGraphEdge, analyzedFunctionFiles, compileErrors, parseAnalyzedFunctions, parseCallGraphDump, parseClangDiagnostics } from './parsers';
+import { runFailure } from './runFailure';
 
 /** Bumped when what a cached part holds changes: older parts are built again. */
 const INDEX_VERSION = 1;
@@ -146,7 +147,7 @@ export function arity(analyzerName: string): { count: number; variadic: boolean 
 }
 
 /** The part of a TU from the output of its clang run (call graph and function list together). */
-export function parseUnitRun(r: Pick<RunResult, 'stdout' | 'stderr' | 'cwd' | 'code'>, unit: string): Omit<UnitIndex, 'key' | 'cxx' | 'directory'> {
+export function parseUnitRun(r: Pick<RunResult, 'stdout' | 'stderr' | 'cwd' | 'code' | 'signal' | 'timedOut'>, unit: string): Omit<UnitIndex, 'key' | 'cxx' | 'directory'> {
   const text = r.stdout + '\n' + r.stderr;
   const files = analyzedFunctionFiles(text);
   const functions: UnitFunction[] = parseAnalyzedFunctions(text).map((analyzerName) => ({
@@ -157,7 +158,12 @@ export function parseUnitRun(r: Pick<RunResult, 'stdout' | 'stderr' | 'cwd' | 'c
   const cg = parseCallGraphDump(dumpText({ ...r, args: [] }));
   const edges = cg.edges.filter((e) => e.caller !== ROOT);
   const errors = compileErrors(parseClangDiagnostics(r.stderr));
-  const error = errors.length ? `${path.basename(errors[0].file)}:${errors[0].line}: ${errors[0].message}` : r.code !== 0 && !functions.length ? firstLine(r.stderr) : undefined;
+  const stopped = r.code !== 0 && !functions.length ? runFailure(r) : undefined;
+  const error = errors.length
+    ? `${path.basename(errors[0].file)}:${errors[0].line}: ${errors[0].message}`
+    : stopped
+      ? stopped.kind === 'exit' ? firstLine(r.stderr) : stopped.message
+      : undefined;
   return { unit, functions, edges, ...(error ? { error } : {}) };
 }
 

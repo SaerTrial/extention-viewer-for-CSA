@@ -41,9 +41,10 @@ binary.
 | `src/extension.ts` | Activation, commands, `inspect()` (an analysis turned into the panel's model by `panelModel()`), webview message handling, Problems view, caches; *Analyze Project* (`analyzeProjectCmd()`) and the commands of the CSA Reports view |
 | `src/analysis.ts` | `analyze()`: the clang runs of one inspection and every fact derived from them, without the panel and without `vscode`. `inspect()` shows its result; anything else that needs the same facts (the agent's tools) calls it too |
 | `src/tuReports.ts` | Reports of a whole TU: `parsePlist()` and `plistReports()` read the plist the TU run writes (each report's function and the [function its analysis starts in](#reports-of-a-whole-tu)), `tuReports()` joins them to the text warnings; `checkerPresets()`, the Checkers tab's one-click sets; the reports file (`loadReports()`, `saveReports()`, `runKey()`, `upToDate()`) and `eachParallel()` for a project run |
+| `src/runFailure.ts` | Why a clang run gave no result: `runFailure()` goes by how clang ended (`RunResult.signal`, `timedOut`) and what it printed, see [A run that ends early](#a-run-that-ends-early) |
 | `src/reportsView.ts` | The CSA Reports view in the Explorer: a `TreeDataProvider` over `.vscode/csa-inspector-reports.json`, by file or by checker, filtered by checker |
 | `src/projectIndex.ts` | The project call graph: clang's call graph of every TU in `compile_commands.json`, joined, with a part per TU cached on disk; `resolveCall()` says which definition a call refers to, see [The project call graph](#the-project-call-graph) |
-| `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang, collects stdout/stderr |
+| `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang within the run's time limit, collects stdout/stderr and how clang ended |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
@@ -197,13 +198,56 @@ checkers and the file's options) are those of its last run without an error.
 The CSA Reports view (`reportsView.ts`) reads the file.
 
 Each run is kept by `tuResultOf()` and `storeTuResult()` (the store is read
-again just before it is written): its reports, the first error when it found
-none, and, with `debug.Stats` among the checkers, how many functions it
+again just before it is written): its reports, why it gave none when it gave
+none ([`runFailure()`](#a-run-that-ends-early)), and, with `debug.Stats` among the checkers, how many functions it
 analyzed on their own and which a budget cut short. The agent reads the same
 file: `reports` lists it, filtered by file or folder, checker or package and
 function, and `analyze_tu` runs `analyzeTu()` with the run key the extension
 computes, saving the run when it had the file's own checkers (so *Analyze
 Project* takes it as up to date, and the CSA Reports view shows it).
+
+### A run that ends early
+
+clang writes the reports of a TU when it is done with every function, so a run
+that stops early has none, and how it stopped is not always in its output.
+`run()` keeps what Node knows of the process: `timedOut` when the run's time
+limit stopped it (`RunLimit`: the limit and the setting behind it, for the
+message), and `signal` when a signal ended it, since Node then gives no exit
+code (the runner reports 1). `analyzeTu()` runs with the limit of a whole TU
+(`RunnerConfig.tuTimeoutMs`, `csaInspector.tuTimeoutSeconds`, 600 s); the other
+runs with `timeoutMs` (`csaInspector.timeoutSeconds`). Output past 256 MB stops
+clang too, with a line of its own in stderr.
+
+`runFailure()` turns a run into one sentence, in this order:
+
+1. an error at a location (`compileErrors()`: the file does not compile here,
+   CTU import errors aside), whatever the exit code;
+2. the time limit: *clang did not finish within 120 s
+   (csaInspector.timeoutSeconds): it was still analyzing filter_channel*, and
+   what makes the run slow, from its command line (Z3 as the solver, CTU);
+3. a crash report (`crashReport()`): the entry function of *While analyzing
+   stack*, the inlined function it crashed in, the statement of *Error
+   evaluating statement*, and whether the stack has the ASTImporter in it
+   (CTU); `LLVM ERROR:` lines too;
+4. a signal without a report: `SIGKILL` (the system, often out of memory),
+   `SIGSEGV` or `SIGBUS` (a crash that prints nothing, as a stack overflow does);
+5. an error without a location (`unlocatedErrors()`);
+6. the exit code.
+
+The function a run was on is `functionInProgress()`: the last
+`-analyzer-display-progress` line without its time (clang prints the time when
+it is done with a function; `progressLines()` puts back a time that a CTU load
+pushed onto a line of its own). The progress lines are never taken for an
+error: one of FFmpeg's reads `ANALYZE (Syntax): ./libavutil/error.h
+av_make_error_string : 0.1 ms`.
+
+In the panel `fileAlerts()` adds `stoppedAlert()` for a slow run that stopped
+early (time limit, crash, kill, exit code), and leaves out the driver's
+*clang frontend command failed* that a crash also prints. For a TU without
+reports `panelModel()` sets `tuFailure`: the header says *TU analysis failed*
+and the Reports tab gives the reason instead of *no reports with these
+checkers*. The agent's run steps and `cfg()` take their reason from
+`runFailure()` too.
 
 ### The agent's runs of a function
 

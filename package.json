@@ -331,7 +331,13 @@
         "csaInspector.timeoutSeconds": {
           "type": "number",
           "default": 120,
-          "description": "Timeout for each clang run."
+          "description": "Time limit of each clang run of a function (and of the quick runs of a file). A whole TU has its own: csaInspector.tuTimeoutSeconds."
+        },
+        "csaInspector.tuTimeoutSeconds": {
+          "type": "number",
+          "default": 600,
+          "minimum": 0,
+          "description": "Time limit for analyzing a whole TU, every function of a file: the TU view, Analyze project and the agent's analyze_tu. clang writes a TU's reports at the end, so a run stopped at the limit has none. 0: no limit."
         },
         "csaInspector.ctuDir": {
           "type": "string",

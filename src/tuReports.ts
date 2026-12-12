@@ -17,6 +17,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileKey } from './options';
 import { BugReport, Diagnostic, parseClangDiagnostics, parseStats, groupReports } from './parsers';
+import { RunEnd, runFailure } from './runFailure';
 
 // ---------------------------------------------------------------------------
 // plist
@@ -318,8 +319,8 @@ export function mtimeOf(file: string): number | undefined {
  * their own and which of them a budget cut short. `checkers` are the file's own,
  * without the debug ones every run adds.
  */
-export function tuResultOf(input: { file: string; run: { stderr: string; code: number | null; cwd: string }; reports: BugReport[]; checkers: string[]; key: string; timeMs: number }): TuResult {
-  const error = firstError(input.run.stderr, input.run.code);
+export function tuResultOf(input: { file: string; run: RunEnd & { cwd: string }; reports: BugReport[]; checkers: string[]; key: string; timeMs: number }): TuResult {
+  const error = runFailure(input.run)?.message;
   const stats = parseStats(parseClangDiagnostics(input.run.stderr));
   return {
     analyzedAt: Date.now(),
@@ -353,14 +354,9 @@ export function upToDate(r: TuResult | undefined, mtimeMs: number | undefined, k
   return !!r && r.key === key && mtimeMs !== undefined && r.mtimeMs === mtimeMs && r.error === undefined;
 }
 
-/** The first error clang printed, without its location. */
+/** Why a run gave no reports: the first error clang printed (without its location), or how it ended (runFailure()). */
 export function firstError(stderr: string, code: number | null): string | undefined {
-  const d = parseClangDiagnostics(stderr).find((x) => x.severity === 'error' && !/cannot import unsupported AST node/.test(x.message));
-  if (d) {
-    return d.message;
-  }
-  const line = stderr.split(/\r?\n/).find((l) => /\berror\b/i.test(l));
-  return code !== 0 ? (line?.trim() || `clang exited with ${code}`) : undefined;
+  return runFailure({ stderr, code })?.message;
 }
 
 export interface ReportSummary {
