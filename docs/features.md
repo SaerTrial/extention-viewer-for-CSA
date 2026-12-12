@@ -109,8 +109,12 @@ runs clang.
 
 Drag the bar between a graph and its side panel, or above the exploded graph's
 node list, to resize them; double-click the bar to hide or show the panel. ⤢ in
-the graph's toolbar shows the graph alone. Sizes are kept per tab, across
-windows.
+the graph's toolbar shows the graph alone. The mirror of it is the expand button
+at the top right of the side panel, on every tab with one (Call graph, CFG,
+Dominators, Exploded graph, Reports, Checkers, Debug checkers): the side panel
+takes the whole tab, so long function and checker names show in full, and a
+second click brings the left pane back. Sizes, and which pane has the tab, are
+kept per tab, across windows.
 
 ### While clang runs
 
