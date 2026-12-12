@@ -591,7 +591,12 @@
     S.notesRefresh = null;
     if (!m) {
       add(app, el('header', { class: 'with-mode' }, el('div', { class: 'title' }, 'CSA Inspector'), modeToggle()), busyBar(),
-        S.busy ? null : el('div', { class: 'empty' }, 'Run "CSA Inspector: Inspect Function at Cursor" or "CSA Inspector: Show Call Graph of File". Or ask the ', link('Agent', () => setMode('agent')), ' about your code.'));
+        S.busy ? null : el('div', { class: 'empty' },
+          el('p', {}, 'Start from the reports: analyze the file in the editor (every function, with its checkers), or every TU of compile_commands.json.'),
+          el('div', { class: 'toolbar' },
+            btn('Analyze this file (TU)', () => post({ type: 'analyzeFile' }), 'primary', 'CSA Inspector: Analyze This File (whole TU: reports)'),
+            btn('Analyze project', () => post({ type: 'analyzeProject' }), '', 'CSA Inspector: Analyze Project: every TU, into the CSA Reports view of the Explorer')),
+          el('p', { class: 'note' }, 'Or run "CSA Inspector: Inspect Function at Cursor" for one function, or ask the ', link('Agent', () => setMode('agent')), ' about your code.')));
       return;
     }
     const header = el('header', { class: 'with-mode' },
@@ -646,7 +651,8 @@
     }
     add(header,
       btn('Pick function…', () => post({ type: 'pickFunction' })),
-      m.functionName ? btn('Whole TU', () => post({ type: 'openTu' }), '', 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports') : null,
+      m.functionName ? btn('Analyze TU', () => post({ type: 'openTu' }), '', 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports') : null,
+      btn('Analyze project', () => post({ type: 'analyzeProject' }), '', 'Analyze every TU of compile_commands.json with each file\'s checkers: the reports go to the CSA Reports view of the Explorer'),
       btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json: its reports first'),
       rerunButton(),
     );
@@ -3495,6 +3501,8 @@
       links.push(el('span', { class: 'link', onclick: () => selectStep(n) }, `${s.title}, ${s.subtitle.split(' · ')[0]}`));
       const d = s.data;
       if (d && d.kind === 'run') for (const w of d.warnings.slice(0, 2)) links.push(el('span', {}, 'Warning, ', locLink(w.loc)));
+      const tuReps = d && d.kind === 'tu' ? d.tu.reports : d && d.kind === 'reports' ? d.tus.flatMap((t) => t.reports) : [];
+      for (const w of tuReps.slice(0, 2)) links.push(el('span', {}, 'Report, ', locLink(w.loc)));
     }
     return links.length ? el('div', { class: 'ag-evidence-links note' }, 'Evidence: ', links.map((l, i) => [i ? ' · ' : '', l])) : null;
   }
@@ -3542,7 +3550,7 @@
     const sc = (st && st.scope) || {};
     const out = [];
     if (sc.fn) out.push(['function', `Function: ${sc.fn}`, { file: sc.file, fn: sc.fn }]);
-    if (sc.file) out.push(['file', `File: ${sc.fileName || sc.file}`, { file: sc.file }]);
+    if (sc.file) out.push(['file', `Whole TU: ${sc.fileName || sc.file}`, { file: sc.file }]);
     out.push(['project', 'Project', {}]);
     return out;
   }
@@ -3825,6 +3833,7 @@
       d.warnings.length ? d.warnings.map((w) => el('div', { class: 'ag-warning' }, el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)), w.checker ? el('div', { class: 'note' }, w.checker) : null, notes(w))) : el('p', { class: 'note' }, 'None.'),
       el('h4', {}, 'How far it got'),
       el('p', {}, d.nodes !== undefined ? `${d.nodes} exploded graph nodes` : 'No exploded graph', d.blocks ? ` · ${d.blocks.total - d.blocks.unreachable} of ${d.blocks.total} CFG blocks reached` : '', d.budgetHit ? ' · a budget ran out: some paths were not explored' : ' · every path within budget'),
+      d.noGraph ? el('p', { class: 'note' }, `Not dumped: ${d.noGraph}. The calls not inlined and the taint steps come from it. Open in the Inspector, or ask for it, to have it anyway.`) : null,
       d.notInlined.length ? [el('h4', {}, `Calls not inlined (${d.notInlined.length})`),
         el('table', {}, d.notInlined.map((c) => el('tr', { class: c.info || c.library ? 'ag-quiet' : '' },
           el('td', { class: 'mono' }, c.call, c.loc ? el('div', {}, locLink(c.loc, d.file)) : null),
@@ -3921,6 +3930,68 @@
       el('h4', {}, `Calls with several candidates (${d.ambiguous.length})`),
       d.ambiguous.length ? el('table', {}, d.ambiguous.map((c) => el('tr', {}, el('td', {}, fileLink(c.from)), el('td', { class: 'mono' }, `${c.caller} → ${c.callee}`), el('td', { class: 'note' }, c.why)))) : el('p', { class: 'note' }, 'None.'));
   }
+  /** A report of a whole-TU run: where, what, the function it is in and the one its analysis started in (open that one: `tuFile` is the TU), its path. */
+  function tuReportView(w, tuFile) {
+    const file = (w.loc || '').replace(/:\d+:\d+$/, '');
+    const fn = w.entry || w.function;
+    return el('div', { class: 'ag-warning' },
+      el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)),
+      el('div', { class: 'note' }, w.checker || 'warning',
+        w.function ? [' · in ', el('span', { class: 'mono' }, w.function), w.entry ? [', analyzed from ', el('span', { class: 'mono' }, w.entry)] : null] : null,
+        fn ? [' · ', link('Inspect ' + fn.replace(/\(.*$/, ''), () => inspectFn(tuFile, fn))] : null),
+      w.path.length ? el('details', {}, el('summary', {}, `Path, ${w.path.length} notes`), el('ol', { class: 'ag-path' }, w.path.map((p) => el('li', {}, locLink(p.loc, file), ' ', p.message)))) : null);
+  }
+  const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+  const sameList = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+  /** The checkers most of these runs had: shown once, and a run with others shows its own. */
+  function commonList(tus) {
+    const n = new Map();
+    for (const t of tus) { const k = t.checkers.slice().sort().join(','); n.set(k, { list: t.checkers, n: ((n.get(k) || {}).n || 0) + 1 }); }
+    const top = [...n.values()].sort((a, b) => b.n - a.n)[0];
+    return top ? top.list : null;
+  }
+  /** A whole-TU run: the file, what it found, when and how it ran (its checkers unless they are `common`), the functions a budget cut short. */
+  function tuHeadView(t, common) {
+    const cut = (t.budgetHit || []).length;
+    return [
+      el('h4', {}, fileLink(t.file), el('span', { class: 'note' }, t.error ? ' · failed' : ` · ${plural(t.total, 'report')}`)),
+      el('p', { class: 'note' }, `Analyzed ${new Date(t.analyzedAt).toLocaleString()} in ${(t.ms / 1000).toFixed(1)} s`,
+        common && sameList(t.checkers, common) ? '' : ` · ${t.checkers.join(', ')}`,
+        t.functions !== undefined ? ` · ${plural(t.functions, 'function')}` : '',
+        cut ? ` · ${cut} cut short by a budget` : ''),
+      cut ? el('details', { class: 'note' }, el('summary', {}, 'Cut short by a budget: some of their paths were not explored'),
+        t.budgetHit.map((f, i) => [i ? ', ' : '', link(f, () => inspectFn(t.file, f))])) : null,
+      t.stale ? el('p', { class: 'warn' }, 'The file changed since this run: its reports may be out of date.') : null,
+      t.error ? el('div', { class: 'alert warning' }, t.error) : null,
+    ];
+  }
+  function reportsEvidence(s) {
+    const d = s.data;
+    const tt = d.totals;
+    const f = d.filter || {};
+    const asked = [f.file && `file ${f.file}`, f.checker && `checker ${f.checker}`, f.function && `function ${f.function}`].filter(Boolean).join(', ');
+    const common = d.tus.length > 1 ? commonList(d.tus) : null;
+    return el('div', { class: 'ag-ev-body scroll' },
+      el('p', {}, `Saved whole-TU runs: ${plural(tt.files, 'file')} · ${plural(tt.reports, 'report')}`, tt.failed ? el('span', { class: 'warn' }, ` · ${tt.failed} failed`) : null, tt.stale ? el('span', { class: 'warn' }, ` · ${tt.stale} changed since`) : null),
+      asked ? el('p', { class: 'note' }, 'Asked for ', asked) : null,
+      d.byChecker.length ? el('p', { class: 'note' }, 'By checker: ', d.byChecker.map(([c, n], i) => [i ? ', ' : '', el('span', { class: 'mono' }, c), ` ${n}`])) : null,
+      common ? el('p', { class: 'note' }, 'Checkers: ', common.join(', ')) : null,
+      tt.files ? el('div', { class: 'actions' }, btn('Show in CSA Reports', () => post({ type: 'showReports' }), '', 'The CSA Reports view in the Explorer: every saved run, by file or by checker')) : null,
+      d.tus.length ? d.tus.map((t) => [tuHeadView(t, common), t.reports.map((w) => tuReportView(w, t.file))])
+        : el('p', { class: 'note' }, tt.files ? 'Nothing matches.' : 'No whole-TU run is saved yet: Analyze This File and Analyze Project keep one for each file they analyze.'),
+      d.more ? el('p', { class: 'note' }, `${plural(d.more, 'more report')} not listed.`) : null,
+      d.quiet ? el('p', { class: 'note' }, `${plural(d.quiet, 'other file')} without ${f.checker || f.function ? 'matching ' : ''}reports.`) : null);
+  }
+  function tuEvidence(s) {
+    const d = s.data;
+    const t = d.tu;
+    return el('div', { class: 'ag-ev-body scroll' },
+      tuHeadView(t),
+      el('p', { class: 'note' }, d.saved ? 'Saved with the other whole-TU runs: the CSA Reports view shows it.' : `Not saved: it ran with other checkers than the file's own (${(d.own || []).join(', ')}).`),
+      el('div', { class: 'actions' }, btn('Open the TU in the Inspector', () => inspectFn(t.file), '', 'Its reports, call graph and functions, with the file\'s own options')),
+      el('h4', {}, `Reports (${t.reports.length})`),
+      t.reports.length ? t.reports.map((w) => tuReportView(w, t.file)) : el('p', { class: 'note' }, t.error ? 'None: clang could not analyze the file.' : 'None.'));
+  }
   function fillEvidence(pane, st) {
     pane.innerHTML = '';
     const s = S.agent.sel !== null ? findStep(st, S.agent.sel) : defaultStep(st);
@@ -3934,7 +4005,7 @@
       pane.append(el('div', { class: 'ag-ev-body' }, el('div', { class: 'alert warning' }, s.summary || 'The step gave nothing to show.'), el('p', { class: 'note' }, 'The model was told why, and could try again.')));
       return;
     }
-    const body = { call_graph: callGraphEvidence, cross_cfg: crossCfgEvidence, run: runEvidence, definition: definitionEvidence, project: projectEvidence, taint_graph: taintGraphEvidence, taint_rule: taintRuleEvidence }[d.kind];
+    const body = { call_graph: callGraphEvidence, cross_cfg: crossCfgEvidence, run: runEvidence, definition: definitionEvidence, project: projectEvidence, taint_graph: taintGraphEvidence, taint_rule: taintRuleEvidence, reports: reportsEvidence, tu: tuEvidence }[d.kind];
     if (body) add(pane, body(s));
   }
 
@@ -3943,7 +4014,7 @@
   function agentTitle(st) {
     const sc = st && st.scope;
     return el('div', { class: 'title', title: 'What a question is about: the function at the cursor, or the one the Inspector opened last' },
-      sc && sc.fileName ? [sc.fileName, sc.fn ? [' :: ', el('span', { class: 'fn', title: 'Open in the Inspector', onclick: () => inspectFn(sc.file, sc.fn) }, sc.fn)] : null] : 'CSA Inspector');
+      sc && sc.fileName ? [sc.fileName, sc.fn ? [' :: ', el('span', { class: 'fn', title: 'Open in the Inspector', onclick: () => inspectFn(sc.file, sc.fn) }, sc.fn)] : el('span', { class: 'note' }, ' · whole TU')] : 'CSA Inspector');
   }
   /** The cursor moved to another function: the title and the Scope menu follow, and nothing else is redrawn. */
   function refreshScope() {

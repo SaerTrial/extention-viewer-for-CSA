@@ -49,12 +49,12 @@ binary.
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
 | `src/cli/compilerCmdTransformer.ts` | Its command line, run by `tools/compile-db/compiler_cmd_transformer.sh` |
 | `src/agent/provider.ts` | The agent's model API: one OpenAI-compatible chat completion with tools, over node's `http`/`https` (VS Code's proxy settings apply); errors with the provider's words and what to check |
-| `src/agent/tools.ts` | The agent's seven tools (`call_graph`, `find_definition`, `run_checkers`, `cross_procedure_cfg`, `taint_graph`, `add_taint_rule`, `project_index`): each gives the model a text and the user a step, from `analyze()` and the project call graph; `AgentToolContext` is what they need |
-| `src/agent/loop.ts` | `runAgent()`: the model asks for tools, they run, the model answers; steps numbered and cited, a step limit, stopping, follow-ups |
-| `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index, the taint rules a file's runs read and the writing of them) |
+| `src/agent/tools.ts` | The agent's nine tools (`call_graph`, `find_definition`, `run_checkers`, `cross_procedure_cfg`, `taint_graph`, `add_taint_rule`, `project_index`, `reports`, `analyze_tu`): each gives the model a text and the user a step, from `analyze()`, the project call graph and the saved whole-TU runs; `AgentToolContext` is what they need |
+| `src/agent/loop.ts` | `runAgent()`: the model asks for tools, they run, the model answers; steps numbered and cited, a step limit, stopping, follow-ups; `scopeText()` tells the model what the user looks at (a function, a whole TU, the project) and what the saved whole-TU runs have of it |
+| `src/agent/workspace.ts` | `workspaceContext()`: an `AgentToolContext` over one workspace (the runner, file options, the project call graph built on first use, the CTU index, the taint rules a file's runs read and the writing of them, the saved whole-TU runs and a new one); `egraphTooBig()` keeps a function's run from dumping an exploded graph it could not read |
 | `src/agent/sessions.ts`, `src/agent/transcript.ts` | Sessions in `.vscode/csa-agent/sessions/`, without the key; a run as text |
 | `src/agent/evidence.ts` | What Agent mode draws for a step: a CFG's blocks as source (`compactCfg`), the cross-procedure CFG, the taint graph and the call graph as dot |
-| `src/agentCommands.ts` | The agent in VS Code: the key in `SecretStorage` per origin, the state of Agent mode (`agentViewState`), a question with its steps sent to the page as they end (and to an output channel), the default scope (the function at the cursor or the one the Inspector opened, whichever was last) |
+| `src/agentCommands.ts` | The agent in VS Code: the key in `SecretStorage` per origin, the state of Agent mode (`agentViewState`), a question with its steps sent to the page as they end (and to an output channel), the default scope (the function at the cursor, or the function or whole TU the Inspector opened, whichever was last; the project after *Analyze Project*) |
 | `src/cli/agent.ts` | The agent's command line, run by `tools/agent/csa-agent.sh` |
 | `src/options.ts` | Reads and writes `.vscode/csa-inspector.json`, merges project defaults with per-file options, parses `-analyzer-config-help` and `-analyzer-checker-option-help*` (types, defaults, listed values); option setups: `makeSetup()` for export, `parseSetup()` and `fitSetup()` for import; `FLAG_OPTIONS`, the `-cc1` flags listed as options (`-analyzer-max-loop`, `-analyzer-inline-max-stack-depth`): under the flag's name in `analyzerConfig` while in memory (`liftFlagOptions()` on load), in `cc1Args` on disk and in a setup file (`lowerFlagOptions()` on save), passed as the flag and its value (`analyzerConfigFlags()`) |
 | `src/parsers.ts` | Parsers for the text each `debug.*` checker prints, clang diagnostics, the exploded graph dot file, `debug.Stats`, `debug.ConfigDumper`, traces, checker help |
@@ -195,6 +195,28 @@ each save, so a TU the panel analyzed meanwhile stays. A TU is up to date
 (`upToDate()`) when its source mtime and `runKey()` (a hash of the clang, the
 checkers and the file's options) are those of its last run without an error.
 The CSA Reports view (`reportsView.ts`) reads the file.
+
+Each run is kept by `tuResultOf()` and `storeTuResult()` (the store is read
+again just before it is written): its reports, the first error when it found
+none, and, with `debug.Stats` among the checkers, how many functions it
+analyzed on their own and which a budget cut short. The agent reads the same
+file: `reports` lists it, filtered by file or folder, checker or package and
+function, and `analyze_tu` runs `analyzeTu()` with the run key the extension
+computes, saving the run when it had the file's own checkers (so *Analyze
+Project* takes it as up to date, and the CSA Reports view shows it).
+
+### The agent's runs of a function
+
+`run_checkers` reads the calls not inlined, the functions CTU brought in and
+the taint steps from the exploded graph. A large function's graph is too big to
+read (more than `EGRAPH_MAX_BYTES`): on FFmpeg a node of the dump takes 10 to
+30 KB, and `filter_channel` of `af_afftdn.c`, whose node budget runs out, dumps
+4.6 GB in 89 s for a node count. So unless the model asks (`exploded_graph`),
+`workspaceContext().analyze()` first explores the function without a dump
+(`-analyzer-display-progress` and `debug.Stats`), and `egraphTooBig()` skips the
+dump when the node budget ran out (`Empty WorkList: no`) or the exploration took
+more than `AGENT_EGRAPH_MAX_MS` (150 ms, about 15,000 nodes). The step says so,
+and the warnings keep their path notes: `filter_channel` takes 2.6 s.
 
 ### Compare values
 
@@ -712,7 +734,7 @@ opens the definition's file. With no index yet, it offers to build one.
 | --- | --- | --- |
 | `.vscode/csa-inspector.json` | Options tab, *Build CTU Index* | project defaults and per-file options, see [features](features.md#analyzer-options-per-file) |
 | `.vscode/csa-inspector-notes.json` | side panels, Notes tab | notes on nodes, see [features](features.md#notes-on-nodes) |
-| `.vscode/csa-inspector-reports.json` | the TU view, *Analyze Project* | per workspace-relative file: the reports of its last whole-TU run (each with its function, entry and path), the checkers, source mtime, run key, time and error; the CSA Reports view shows it, see [Reports of a whole TU](#reports-of-a-whole-tu) |
+| `.vscode/csa-inspector-reports.json` | the TU view, *Analyze Project*, the agent's `analyze_tu` | per workspace-relative file: the reports of its last whole-TU run (each with its function, entry and path), the checkers, source mtime, run key, time, error, and the functions a budget cut short; the CSA Reports view and the agent's `reports` read it, see [Reports of a whole TU](#reports-of-a-whole-tu) |
 | `.vscode/csa-agent/sessions/*.json` | Agent mode, `csa-agent.sh` | agent sessions: questions, steps, answers, and the conversation to continue it; never the key, see [agent.md](agent.md#sessions) |
 | `.vscode/compile_commands.json` | *Use an Existing compile_commands.json…* | a database from another machine with its paths moved to the workspace folder |
 | `<csaInspector.ctuDir>/ast/…`, `db/compile_commands.json`, `externalDefMap.txt` | *Build CTU Index* | CTU index, and the adapted commands it was built from |
@@ -754,7 +776,8 @@ Host → webview:
 Webview → host: `ready` (flushes queued messages), `reveal` (jump to a source
 location), `refresh`, `cancel` (stop the run in progress), `pickFunction`, `drill` (open a function, optionally on a
 tab and with `focusReport`; a callee with no body in this TU opens in the file the project call graph says has it), `openTu` (the
-whole TU of the file on screen), `egraphOnce` (re-run the function on screen with its exploded graph, kept for its re-runs),
+whole TU of the file on screen), `analyzeFile` (the whole TU of the active editor's file), `analyzeProject`, `showReports` (focus the
+CSA Reports view), `egraphOnce` (re-run the function on screen with its exploded graph, kept for its re-runs),
 `setEgraphDefault` (turn `csaInspector.generateExplodedGraph` on or off), `gotoFunction`, `openFromCompileDb`, `importCompileDb`, `saveOptions`,
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,

@@ -15,7 +15,8 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { BugReport, Diagnostic, parseClangDiagnostics, groupReports } from './parsers';
+import { fileKey } from './options';
+import { BugReport, Diagnostic, parseClangDiagnostics, parseStats, groupReports } from './parsers';
 
 // ---------------------------------------------------------------------------
 // plist
@@ -266,6 +267,10 @@ export interface TuResult {
   reports: BugReport[];
   /** The compile command's directory: report files are relative to it. */
   cwd: string;
+  /** The functions analyzed on their own (top level), when debug.Stats ran. */
+  functions?: number;
+  /** Of those, the ones whose exploration a budget cut short (debug.Stats). */
+  budgetHit?: string[];
 }
 
 export interface ReportStore {
@@ -297,6 +302,50 @@ export function saveReports(root: string, store: ReportStore) {
 /** What a TU run depends on besides the source: the clang, the checkers, the options. */
 export function runKey(input: { clang: string; checkers: string[]; options: unknown }): string {
   return crypto.createHash('sha1').update(JSON.stringify([input.clang, [...input.checkers].sort(), input.options])).digest('hex').slice(0, 16);
+}
+
+export function mtimeOf(file: string): number | undefined {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A TU run as the store keeps it: its reports, the first error when it found none,
+ * and (with debug.Stats among the checkers) how many functions it analyzed on
+ * their own and which of them a budget cut short. `checkers` are the file's own,
+ * without the debug ones every run adds.
+ */
+export function tuResultOf(input: { file: string; run: { stderr: string; code: number | null; cwd: string }; reports: BugReport[]; checkers: string[]; key: string; timeMs: number }): TuResult {
+  const error = firstError(input.run.stderr, input.run.code);
+  const stats = parseStats(parseClangDiagnostics(input.run.stderr));
+  return {
+    analyzedAt: Date.now(),
+    mtimeMs: mtimeOf(input.file) ?? 0,
+    key: input.key,
+    checkers: [...new Set(input.checkers)],
+    timeMs: input.timeMs,
+    code: input.run.code,
+    ...(error && !input.reports.length ? { error } : {}),
+    reports: input.reports,
+    cwd: input.run.cwd,
+    ...(stats.length ? { functions: stats.length, budgetHit: stats.filter((s) => s.budgetHit).map((s) => s.function) } : {}),
+  };
+}
+
+/** Keeps one file's TU run: the store is read again first, since a project run or the panel may have written to it meanwhile. */
+export function storeTuResult(root: string, file: string, result: TuResult): void {
+  const store = loadReports(root);
+  store.files[fileKey(root, file)] = result;
+  saveReports(root, store);
+}
+
+/** The source changed since its run: the reports may be out of date. */
+export function sourceChanged(root: string, key: string, r: TuResult): boolean {
+  const m = mtimeOf(path.resolve(root, key));
+  return m !== undefined && m !== r.mtimeMs;
 }
 
 /** A run that is still good for the file: same checkers and options, and the source did not change since. */

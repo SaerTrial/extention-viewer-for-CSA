@@ -69,7 +69,7 @@ import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
 import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
 import { Solver, withSolver } from './solverDiff';
 import { ReportsNode, ReportsProvider, reportFile } from './reportsView';
-import { TuResult, checkerPresets, eachParallel, firstError, loadReports, runKey, saveReports, summarizeStore, tuReports, upToDate } from './tuReports';
+import { TuResult, checkerPresets, eachParallel, loadReports, mtimeOf as sourceMtime, runKey, saveReports, storeTuResult, summarizeStore, tuReports, tuResultOf, upToDate } from './tuReports';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -1200,32 +1200,13 @@ async function panelModel(
 
 let reportsProvider: ReportsProvider | undefined;
 
-function mtimeOrUndefined(file: string): number | undefined {
-  try {
-    return fs.statSync(file).mtimeMs;
-  } catch {
-    return undefined;
-  }
-}
-
 /** What a TU run of `file` depends on besides the source (tuReports.ts runKey()). */
 function tuRunKey(file: string, checkers: { base: string[]; extra: string[] }, fo: FileOptions): string {
   return runKey({ clang: readConfig(file).clangPath, checkers: [...checkers.base, ...checkers.extra], options: fo });
 }
 
 function tuResult(file: string, res: RunResult, reports: BugReport[], checkers: { base: string[]; extra: string[] }, fo: FileOptions, timeMs: number): TuResult {
-  const error = firstError(res.stderr, res.code);
-  return {
-    analyzedAt: Date.now(),
-    mtimeMs: mtimeOrUndefined(file) ?? 0,
-    key: tuRunKey(file, checkers, fo),
-    checkers: [...new Set(checkers.base)],
-    timeMs,
-    code: res.code,
-    ...(error && !reports.length ? { error } : {}),
-    reports,
-    cwd: res.cwd,
-  };
+  return tuResultOf({ file, run: res, reports, checkers: checkers.base, key: tuRunKey(file, checkers, fo), timeMs });
 }
 
 /** Keep the TU run of the panel in the reports file, and show it in the CSA Reports view. */
@@ -1235,9 +1216,7 @@ function recordTu(file: string, res: RunResult, reports: BugReport[], checkers: 
     return;
   }
   try {
-    const store = loadReports(root);
-    store.files[fileKey(root, file)] = tuResult(file, res, reports, checkers, fo, timeMs);
-    saveReports(root, store);
+    storeTuResult(root, file, tuResult(file, res, reports, checkers, fo, timeMs));
     reportsProvider?.refresh();
   } catch (e) {
     output.appendLine(`Could not save the TU's reports: ${(e as Error).message}`);
@@ -1268,7 +1247,7 @@ async function analyzeProjectCmd() {
   const store = loadReports(root);
   const changed = sources.filter((f) => {
     const fo = fileOptionsFor(f);
-    return !upToDate(store.files[fileKey(root, f)], mtimeOrUndefined(f), tuRunKey(f, { base: fo.checkers ?? cfg.pathCheckers, extra }, fo));
+    return !upToDate(store.files[fileKey(root, f)], sourceMtime(f), tuRunKey(f, { base: fo.checkers ?? cfg.pathCheckers, extra }, fo));
   });
   const folder = active ? path.dirname(active) : undefined;
   const under = folder ? sources.filter((f) => f.startsWith(folder + path.sep)) : [];
@@ -1336,6 +1315,7 @@ async function analyzeProjectCmd() {
     },
   );
   save();
+  noteAgentScope(); // what the next question is about: the project, until the cursor moves
   const secs = Math.round((Date.now() - t0) / 1000);
   const text = `CSA Inspector: ${abort.signal.aborted ? 'stopped after' : 'analyzed'} ${done} of ${files.length} TU${files.length === 1 ? '' : 's'} in ${secs} s: ${found} report${found === 1 ? '' : 's'}${failed ? `, ${failed} TU(s) failed (see the CSA Inspector output)` : ''}.`;
   const choice = await vscode.window.showInformationMessage(text, 'Show reports');
@@ -2601,6 +2581,24 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
         await inspect(last.uri, undefined, { tab: 'reports' });
       }
       break;
+    case 'analyzeFile': {
+      // From the empty panel, which has the focus: the C file in an editor beside it, as a whole TU.
+      const isSource = (e: vscode.TextEditor) => e.document.uri.scheme === 'file' && SUPPORTED.has(e.document.languageId);
+      const active = vscode.window.activeTextEditor;
+      const ed = active && isSource(active) ? active : vscode.window.visibleTextEditors.find(isSource);
+      if (ed) {
+        await inspect(ed.document.uri, undefined, { tab: 'reports' });
+      } else {
+        vscode.window.showInformationMessage('CSA Inspector: open a C, C++ or Objective-C file to analyze it as a whole TU.');
+      }
+      break;
+    }
+    case 'analyzeProject':
+      await analyzeProjectCmd();
+      break;
+    case 'showReports':
+      await vscode.commands.executeCommand('csaInspector.reports.focus');
+      break;
     case 'egraphOnce':
       // Generate the exploded graph of the function on screen, and keep it on for its re-runs.
       if (last?.fn) {
@@ -2954,6 +2952,7 @@ export function activate(context: vscode.ExtensionContext) {
         await inspect(vscode.Uri.file(file), fn);
       },
       taintRulesChanged: (file) => void taintRulesChangedByAgent(file),
+      tuSaved: () => reportsProvider?.refresh(),
     }),
   );
 }

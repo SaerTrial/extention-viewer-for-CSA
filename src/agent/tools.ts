@@ -5,10 +5,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { Analysis } from '../analysis';
 import { placeOf } from '../egraphCalls';
-import type { CfgBlock, CfgFunction } from '../parsers';
+import { fileKey } from '../options';
+import type { BugReport, CfgBlock, CfgFunction } from '../parsers';
 import type { CallTarget, IndexedFunction, ProjectIndex } from '../projectIndex';
 import type { TaintStep, TaintStepKind } from '../taint';
 import { isTaintConfigOption, readRulesFile, ruleProblem, splitQualified, taintConfigChecker, type TaintRule } from '../taintConfig';
+import { reportsPath, sourceChanged, summarizeStore, type ReportStore, type TuResult } from '../tuReports';
 import type { ToolSpec } from './provider';
 
 /** What the tools need from the extension, or from the command line. */
@@ -17,8 +19,12 @@ export interface AgentToolContext {
   root: string;
   /** The project call graph index, brought up to date on first use; a note says how it was made. */
   index(signal?: AbortSignal): Promise<{ index?: ProjectIndex; note: string }>;
-  /** analyze() of a function: its file's options, with these checkers and CTU on or off when given. */
-  analyze(file: string, fn: string, opts: { checkers?: string[]; ctu?: boolean }, signal?: AbortSignal): Promise<Analysis | undefined>;
+  /**
+   * analyze() of a function: its file's options, with these checkers and CTU on or off when
+   * given. `egraph`: dump the exploded graph (true), or not (false); left out, only when it
+   * can be read (egraphSkipped then says why it was not).
+   */
+  analyze(file: string, fn: string, opts: { checkers?: string[]; ctu?: boolean; egraph?: boolean }, signal?: AbortSignal): Promise<AgentAnalysis | undefined>;
   /** debug.DumpCFG of one function. */
   cfg(file: string, fn: string, signal?: AbortSignal): Promise<{ cfg?: CfgFunction; error?: string }>;
   /** The names -analyze-function takes in a file (C++: with parameter types). */
@@ -33,6 +39,32 @@ export interface AgentToolContext {
   taintRules(file: string): Promise<TaintRulesInfo>;
   /** Writes the rules, and points the file's taint checker at them: its next run uses them. */
   saveTaintRules(file: string, rules: TaintRule[]): Promise<TaintRulesInfo>;
+  /**
+   * The whole-TU runs kept in .vscode/csa-inspector-reports.json: Analyze This File,
+   * Analyze Project, and the agent's own analyze_tu.
+   */
+  savedReports(): ReportStore;
+  /**
+   * A whole-TU run of a file: every function, with the file's checkers or these, no
+   * exploded graph. With the file's own checkers it is kept with the saved runs.
+   * Undefined when stopped.
+   */
+  analyzeTu(file: string, opts: { checkers?: string[] }, signal?: AbortSignal): Promise<TuRun | undefined>;
+}
+
+/** An analysis of a function for the agent. */
+export type AgentAnalysis = Analysis & {
+  /** Why its exploded graph was not dumped: too big to read. */
+  egraphSkipped?: string;
+};
+
+/** A whole-TU run the agent made. */
+export interface TuRun {
+  result: TuResult;
+  /** Kept with the saved runs (it ran with the file's own checkers). */
+  saved: boolean;
+  /** The file's own checkers, when it ran with others. */
+  own?: string[];
 }
 
 /** A file's taint rules: the YAML its taint checker's Config option names, or the project's own. */
@@ -69,10 +101,12 @@ export interface AgentStep {
 export type StepData =
   | { kind: 'call_graph'; fn: { name: string; file: string }; callees: CallRow[]; callers: CallRow[] }
   | { kind: 'definition'; name: string; from?: string; target: TargetRow }
-  | { kind: 'run'; file: string; fn: string; checkers: string[]; ctu: boolean; warnings: WarningRow[]; nodes?: number; blocks?: { total: number; unreachable: number }; budgetHit?: boolean; notInlined: NotInlinedRow[]; inlinedFrom: { callee: string; file: string; nodes: number }[]; taint: { kind: string; stmt: string; loc?: string; values: string[] }[]; taintRules?: RulesRow }
+  | { kind: 'run'; file: string; fn: string; checkers: string[]; ctu: boolean; warnings: WarningRow[]; nodes?: number; blocks?: { total: number; unreachable: number }; budgetHit?: boolean; notInlined: NotInlinedRow[]; inlinedFrom: { callee: string; file: string; nodes: number }[]; taint: { kind: string; stmt: string; loc?: string; values: string[] }[]; taintRules?: RulesRow; noGraph?: string }
   | { kind: 'project'; summary: ReturnType<ProjectIndex['summary']>; crossFile: { from: string; caller: string; callee: string; to: string }[]; ambiguous: { from: string; caller: string; callee: string; why: string }[] }
   | { kind: 'cross_cfg'; caller: { name: string; file: string; cfg: CfgFunction }; callee: { name: string; file: string; cfg: CfgFunction }; callBlocks: number[] }
   | { kind: 'taint_rule'; file: string; rulesFile: string; option: string; rule: TaintRule; change: 'added' | 'replaced' | 'unchanged'; applied: 'now' | 'already'; rules: TaintRule[]; others?: TaintRule['kind'][]; inEffect?: TaintRule['kind'] }
+  | { kind: 'reports'; filter: ReportFilter; totals: { files: number; failed: number; reports: number; stale: number }; byChecker: [string, number][]; tus: TuRow[]; quiet: number; more: number }
+  | { kind: 'tu'; tu: TuRow; saved: boolean; own?: string[] }
   | {
       kind: 'taint_graph';
       file: string;
@@ -85,6 +119,40 @@ export type StepData =
       warnings: WarningRow[];
       budgetHit?: boolean;
     };
+
+/** What the reports tool was asked for. */
+export interface ReportFilter {
+  file?: string;
+  checker?: string;
+  function?: string;
+}
+
+/** A report of a whole-TU run. */
+export interface TuReportRow extends WarningRow {
+  /** The function the bug is in. */
+  function?: string;
+  /** The top-level function the analysis started in, when it is another one (the bug is in a callee inlined there): the function to run on its own to see the report. */
+  entry?: string;
+}
+
+/** A whole-TU run of a file, kept or made now. */
+export interface TuRow {
+  file: string;
+  analyzedAt: number;
+  ms: number;
+  checkers: string[];
+  error?: string;
+  /** The source changed since the run: its reports may be out of date. */
+  stale?: boolean;
+  /** Functions analyzed on their own (debug.Stats). */
+  functions?: number;
+  /** Of those, the ones a budget cut short. */
+  budgetHit?: string[];
+  /** Its reports: those the filter keeps. */
+  reports: TuReportRow[];
+  /** All of its reports. */
+  total: number;
+}
 
 /** The taint rules a run read. */
 export interface RulesRow {
@@ -398,7 +466,7 @@ function loc(ctx: AgentToolContext, base: string, l: { file?: string; line?: num
   return `${f && f !== same ? f + ':' : ''}${l.line}:${l.column ?? 0}`;
 }
 
-function runData(ctx: AgentToolContext, a: Analysis, fn: string, checkers: string[], ctu: boolean): Extract<StepData, { kind: 'run' }> {
+function runData(ctx: AgentToolContext, a: AgentAnalysis, fn: string, checkers: string[], ctu: boolean): Extract<StepData, { kind: 'run' }> {
   const same = relPath(ctx.root, a.file);
   const st = a.stats.find((s) => s.function === fn || s.function === plain(fn)) ?? a.stats[0];
   const eg = a.egraph;
@@ -439,6 +507,7 @@ function runData(ctx: AgentToolContext, a: Analysis, fn: string, checkers: strin
     inlinedFrom,
     taint,
     taintRules: rulesRead(ctx, a, checkers),
+    ...(a.egraphSkipped ? { noGraph: a.egraphSkipped } : {}),
   };
 }
 
@@ -480,7 +549,7 @@ function rulesRead(ctx: AgentToolContext, a: Analysis, checkers: string[]): Rule
 
 const rulesLine = (r: RulesRow) => `Taint rules: ${r.file} (${r.error ? `not read: ${r.error}` : `${r.rules} rule${r.rules === 1 ? '' : 's'}`}).`;
 
-function runText(d: Extract<StepData, { kind: 'run' }>, a: Analysis): string {
+function runText(d: Extract<StepData, { kind: 'run' }>, a: AgentAnalysis): string {
   const out = [`${d.fn} in ${d.file}; checkers: ${d.checkers.join(', ')}; CTU ${d.ctu ? 'on' : 'off'}.`];
   const failedRun = a.egraphRun && a.egraphRun.code !== 0 && !a.reports.length ? a.egraphRun : undefined;
   if (failedRun) {
@@ -489,6 +558,13 @@ function runText(d: Extract<StepData, { kind: 'run' }>, a: Analysis): string {
   }
   if (a.egraphUnavailable) {
     out.push(`No exploded graph: ${a.egraphUnavailable}`);
+  }
+  if (d.noGraph) {
+    out.push(
+      `No exploded graph: ${d.noGraph}. So the calls the analyzer did not inline, the functions CTU brought in and the taint steps are not known` +
+        (d.blocks ? `; ${d.blocks.total - d.blocks.unreachable} of ${d.blocks.total} CFG blocks reached${d.budgetHit ? ', and a budget ran out: some paths were not explored' : ''}` : '') +
+        '. exploded_graph: true dumps it anyway (slow).',
+    );
   }
   out.push(`Warnings: ${d.warnings.length}`);
   d.warnings.forEach((w, i) => {
@@ -532,6 +608,22 @@ function runText(d: Extract<StepData, { kind: 'run' }>, a: Analysis): string {
   return out.join('\n');
 }
 
+/** The checkers a tool was asked for, if any. */
+function checkerList(v: unknown): string[] | undefined {
+  const list = Array.isArray(v) ? v.filter((c): c is string => typeof c === 'string' && !!c.trim()).map((c) => c.trim()) : [];
+  return list.length ? list : undefined;
+}
+
+/** Of these, the names that are neither a checker nor a package of this clang. */
+async function unknownCheckers(ctx: AgentToolContext, asked: string[] | undefined): Promise<string[]> {
+  if (!asked?.length) {
+    return [];
+  }
+  const known = new Set(await ctx.checkerNames());
+  const packages = [...known].map((k) => k.split('.').slice(0, -1).join('.'));
+  return known.size ? asked.filter((c) => !known.has(c) && !packages.some((p) => p === c || p.startsWith(c + '.'))) : [];
+}
+
 const runCheckers: AgentTool = {
   spec: {
     type: 'function',
@@ -544,8 +636,13 @@ const runCheckers: AgentTool = {
         properties: {
           function: { type: 'string', description: 'The function to analyze' },
           file: { type: 'string', description: 'Its source file, relative to the workspace. Optional when the name is unique in the project.' },
-          checkers: { type: 'array', items: { type: 'string' }, description: "Checkers to turn on, e.g. [\"core\", \"alpha.security.taint.TaintPropagation\"]. Default: the file's own." },
+          checkers: { type: 'array', items: { type: 'string' }, description: "Checkers to turn on, e.g. [\"core\", \"alpha.security.taint.TaintPropagation\"]. Default: the file's own. clang's default checkers (core, unix, deadcode…) run too, whatever is asked." },
           ctu: { type: 'boolean', description: "Turn CTU on (true) or off (false). Default: as the file's options have it." },
+          exploded_graph: {
+            type: 'boolean',
+            description:
+              'Dump the exploded graph, which tells the calls not inlined, the functions CTU brought in and the taint steps: true always, false never. Default: only when it can be read; a function that ran out of budget has a graph of gigabytes that takes minutes.',
+          },
         },
         required: ['function'],
       },
@@ -560,14 +657,10 @@ const runCheckers: AgentTool = {
     if ('error' in where) {
       return failed('Checker run', fnArg, where.error);
     }
-    const asked = Array.isArray(args.checkers) ? args.checkers.filter((c): c is string => typeof c === 'string' && !!c.trim()).map((c) => c.trim()) : undefined;
-    if (asked?.length) {
-      const known = new Set(await ctx.checkerNames());
-      const packages = [...known].map((k) => k.split('.').slice(0, -1).join('.'));
-      const unknown = known.size ? asked.filter((c) => !known.has(c) && !packages.some((p) => p === c || p.startsWith(c + '.'))) : [];
-      if (unknown.length) {
-        return failed('Checker run', fnArg, `this clang has no checker or package ${unknown.join(', ')}`);
-      }
+    const asked = checkerList(args.checkers);
+    const unknown = await unknownCheckers(ctx, asked);
+    if (unknown.length) {
+      return failed('Checker run', fnArg, `this clang has no checker or package ${unknown.join(', ')}`);
     }
     const ctuArg = typeof args.ctu === 'boolean' ? args.ctu : undefined;
     const c = ctx.ctu();
@@ -575,7 +668,8 @@ const runCheckers: AgentTool = {
       return failed('Checker run', fnArg, `CTU needs the CTU index, and ${relPath(ctx.root, c.dir)} has none. Ask the user to run "CSA Inspector: Build CTU Index"`);
     }
     const checkers = asked?.length ? asked : ctx.fileCheckers(where.file);
-    const a = await ctx.analyze(where.file, where.fn, { checkers: asked?.length ? asked : undefined, ctu: ctuArg }, signal);
+    const egraphArg = typeof args.exploded_graph === 'boolean' ? args.exploded_graph : undefined;
+    const a = await ctx.analyze(where.file, where.fn, { checkers: asked?.length ? asked : undefined, ctu: ctuArg, egraph: egraphArg }, signal);
     if (!a) {
       return failed('Checker run', fnArg, 'the run was stopped');
     }
@@ -588,7 +682,8 @@ const runCheckers: AgentTool = {
       (w.length === 0 ? '0 warnings.' : w.length === 1 ? `1 warning at ${w[0].loc}: ${w[0].message}.` : `${w.length} warnings; the first at ${w[0].loc}: ${w[0].message}.`) +
       (d.inlinedFrom.length ? ` Inlined from other files: ${d.inlinedFrom.map((f) => `${f.callee} (${f.file})`).join(', ')}.` : '') +
       (gaps.length ? ` Not inlined: ${gaps.map((g) => g.call + (g.bodyIn ? ` (body in ${g.bodyIn})` : '')).join(', ')}.` : '') +
-      (d.budgetHit ? ' A budget ran out: some paths were not explored.' : '');
+      (d.budgetHit ? ' A budget ran out: some paths were not explored.' : '') +
+      (d.noGraph ? ' No exploded graph: too big to read.' : '');
     return {
       ok: true,
       text: clip(runText(d, a)),
@@ -954,7 +1049,17 @@ const taintGraph: AgentTool = {
     const sub = `${plain(where.fn)} · CTU ${ctu ? 'on' : 'off'}`;
     const eg = a.egraph;
     if (!eg?.calls) {
-      return failed('Taint graph', sub, a.egraphUnavailable ?? (eg?.unloadedBytes ? `the exploded graph is too large to read (${Math.round(eg.unloadedBytes / 1e6)} MB)` : 'clang gave no exploded graph'));
+      const why = a.egraphSkipped ?? a.egraphUnavailable ?? (eg?.unloadedBytes ? `the exploded graph is too large to read (${Math.round(eg.unloadedBytes / 1e6)} MB)` : 'clang gave no exploded graph');
+      // The taint is in the exploded graph; the reports of the run still have their path notes.
+      const w = runData(ctx, a, where.fn, checkers, ctu).warnings;
+      const notes = w.map((x, i) => `${i + 1}. ${x.checker ?? 'warning'} at ${x.loc}: ${x.message}${x.path.length ? '\n   path: ' + x.path.map((p) => `${p.loc} ${p.message}`).join('; ') : ''}`);
+      return {
+        ok: false,
+        text: clip(`Error: no taint graph: ${why}.` + (w.length ? `\nThe run's warnings, with their path notes:\n${notes.join('\n')}` : ' The run has no warnings.')),
+        title: 'Taint graph',
+        subtitle: sub,
+        summary: why,
+      };
     }
     const calls = eg.calls;
     const steps = eg.taint?.steps ?? [];
@@ -1078,7 +1183,315 @@ const taintGraph: AgentTool = {
 };
 
 /** Every tool, in the order the model sees them. */
-export const AGENT_TOOLS: AgentTool[] = [callGraph, findDefinition, runCheckers, crossCfg, taintGraph, addTaintRule, projectIndexTool];
+// ---------------------------------------------------------------------------
+// Reports of whole TUs: the saved runs (Analyze This File, Analyze Project), and a new one
+// ---------------------------------------------------------------------------
+
+/** Lists in full, path notes included, up to this many reports; past it, a line each. */
+const REPORTS_WITH_PATHS = 12;
+/** The reports one answer of the reports tool lists. */
+const MAX_REPORTS_LISTED = 60;
+const MAX_PATH_NOTES = 12;
+
+function tuReportRow(ctx: AgentToolContext, cwd: string, r: BugReport): TuReportRow {
+  const at = loc(ctx, cwd, r, '') ?? '';
+  const file = at.replace(/:\d+:\d+$/, '');
+  return {
+    checker: r.checker,
+    message: r.message,
+    loc: at,
+    path: r.path.map((p) => ({ loc: loc(ctx, cwd, p, file) ?? '', message: p.message })),
+    ...(r.function ? { function: r.function } : {}),
+    ...(r.entry && r.entry !== r.function ? { entry: r.entry } : {}),
+  };
+}
+
+function tuRow(ctx: AgentToolContext, key: string, r: TuResult, keep: (rep: BugReport) => boolean = () => true): TuRow {
+  return {
+    file: key,
+    analyzedAt: r.analyzedAt,
+    ms: r.timeMs,
+    checkers: r.checkers,
+    ...(r.error ? { error: r.error } : {}),
+    ...(sourceChanged(ctx.root, key, r) ? { stale: true } : {}),
+    ...(r.functions !== undefined ? { functions: r.functions } : {}),
+    ...(r.budgetHit?.length ? { budgetHit: r.budgetHit } : {}),
+    reports: r.reports.filter(keep).map((rep) => tuReportRow(ctx, r.cwd, rep)),
+    total: r.reports.length,
+  };
+}
+
+const when = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+const seconds = (ms: number) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
+const count = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+/** Where a report is, and in which function: "in gz_read, analyzed from gzgetc_". */
+function reportLine(w: TuReportRow, n: number): string {
+  const where = w.function ? `; in ${w.function}${w.entry ? `, analyzed from ${w.entry} (inlined there)` : ''}` : '';
+  return `${n}. ${w.loc} [${w.checker ?? 'warning'}] ${w.message}${where}`;
+}
+
+function pathLine(w: TuReportRow): string | undefined {
+  if (!w.path.length) {
+    return undefined;
+  }
+  const notes = w.path.slice(0, MAX_PATH_NOTES).map((p) => `${p.loc} ${p.message}`);
+  return '   path: ' + notes.join('; ') + (w.path.length > MAX_PATH_NOTES ? `; … ${w.path.length - MAX_PATH_NOTES} more notes` : '');
+}
+
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+
+/** The checkers most of these runs had: said once, so that only a run with others names its own. */
+function commonCheckers(rows: TuRow[]): string[] | undefined {
+  const seen = new Map<string, { list: string[]; n: number }>();
+  for (const t of rows) {
+    const k = [...t.checkers].sort().join(',');
+    const e = seen.get(k) ?? { list: t.checkers, n: 0 };
+    e.n++;
+    seen.set(k, e);
+  }
+  return [...seen.values()].sort((a, b) => b.n - a.n)[0]?.list;
+}
+
+/**
+ * A TU run's head line. In full (one file): when, how long, the checkers unless they are
+ * `common`, what it found, and the functions a budget cut short. Brief (a list of
+ * files): what it found and how many functions a budget cut short.
+ */
+function tuHead(t: TuRow, full: boolean, common?: string[]): string {
+  const found = t.error ? `failed: ${t.error}` : count(t.total, 'report');
+  const own = common && sameSet(t.checkers, common) ? '' : ` with ${t.checkers.join(', ')}`;
+  const cut = t.budgetHit?.length ?? 0;
+  if (!full) {
+    const fns = t.functions !== undefined ? ` (${count(t.functions, 'function')}${cut ? `, ${cut} cut short by a budget` : ''})` : '';
+    return `${t.file}: ${found}${fns}${own ? `; ran${own}` : ''}.${t.stale ? ' Changed since its run.' : ''}`;
+  }
+  const fns =
+    t.functions !== undefined
+      ? `; ${count(t.functions, 'function')} analyzed on ${t.functions === 1 ? 'its' : 'their'} own` +
+        (cut ? `, a budget cut ${cut} short (some of their paths were not explored): ${t.budgetHit!.join(', ')}` : '')
+      : '';
+  return `${t.file}: analyzed ${when(t.analyzedAt)} in ${seconds(t.ms)}${own}; ${found}${fns}.${t.stale ? ' The file changed since: the reports may be out of date.' : ''}`;
+}
+
+/** A file named the way the model may name it: as the store keys it, a folder of it, or its end (gzread.c, src/gzread.c). */
+function fileMatches(root: string, key: string, asked: string): boolean {
+  const a = (path.isAbsolute(asked) ? fileKey(root, asked) : asked.replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
+  return !a || a === '.' || key === a || key.startsWith(a + '/') || key.endsWith('/' + a);
+}
+
+const checkerMatches = (c: string | undefined, asked: string) => !!c && (c === asked || c.startsWith(asked + '.'));
+const nameMatches = (n: string | undefined, asked: string) => !!n && (plain(n) === plain(asked) || plain(n).endsWith('::' + plain(asked)));
+
+const reportsTool: AgentTool = {
+  spec: {
+    type: 'function',
+    function: {
+      name: 'reports',
+      description:
+        "The saved whole-TU runs: what the checkers reported in every function of a file, for each file the user analyzed (Analyze This File) and for the whole project (Analyze Project), from .vscode/csa-inspector-reports.json. Each report with its location, checker, path notes, the function it is in and the function its analysis started in (the bug may be in a callee inlined there); each file with when it was analyzed, its checkers, whether it changed since, and the functions a budget cut short. Reads a file: cheap. Filter by file or folder, checker or package, and function.",
+      parameters: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', description: 'A file or folder, relative to the workspace. Default: every saved file.' },
+          checker: { type: 'string', description: 'A checker or package, e.g. "core.NullDereference" or "unix".' },
+          function: { type: 'string', description: 'Reports in this function, or whose analysis started in it.' },
+        },
+      },
+    },
+  },
+  async run(args, ctx) {
+    const filter: ReportFilter = { file: str(args.file), checker: str(args.checker), function: str(args.function) };
+    const where = [filter.file && `file ${filter.file}`, filter.checker && `checker ${filter.checker}`, filter.function && `function ${filter.function}`].filter(Boolean).join(', ');
+    let store: ReportStore;
+    try {
+      store = ctx.savedReports();
+    } catch (e) {
+      return failed('Reports', where, `the saved reports could not be read: ${(e as Error).message}`);
+    }
+    const saved = relPath(ctx.root, reportsPath(ctx.root));
+    const keys = Object.keys(store.files).sort();
+    const sum = summarizeStore(store);
+    const stale = keys.filter((k) => sourceChanged(ctx.root, k, store.files[k]));
+    const totals = { files: sum.files, failed: sum.failed, reports: sum.reports, stale: stale.length };
+    const empty = (summary: string, text: string): ToolOutcome => ({
+      ok: true,
+      text,
+      title: 'Reports',
+      subtitle: where || 'saved runs',
+      summary,
+      data: { kind: 'reports', filter, totals, byChecker: sum.byChecker, tus: [], quiet: 0, more: 0 },
+    });
+    if (!keys.length) {
+      return empty(
+        'No whole-TU run is saved yet.',
+        `No whole-TU run is saved in this workspace yet (${saved}): the user has not run Analyze This File or Analyze Project. analyze_tu analyzes one file now; for every file of the project, ask the user to run "CSA Inspector: Analyze Project".`,
+      );
+    }
+    const inFile = keys.filter((k) => !filter.file || fileMatches(ctx.root, k, filter.file));
+    if (!inFile.length) {
+      return empty(`No saved run of ${filter.file}.`, `No saved whole-TU run of ${filter.file} (${keys.length} files are saved in ${saved}). analyze_tu analyzes it now.`);
+    }
+    const keep = (rep: BugReport) =>
+      (!filter.checker || checkerMatches(rep.checker, filter.checker)) && (!filter.function || nameMatches(rep.function, filter.function) || nameMatches(rep.entry, filter.function));
+    const rows = inFile.map((k) => tuRow(ctx, k, store.files[k], keep));
+    const matching = rows.reduce((n, t) => n + t.reports.length, 0);
+    // A file of its own, or a few: each one, reports or not. Else the ones with reports, and the failures.
+    const everyReport = !filter.checker && !filter.function;
+    const narrow = !!filter.file && inFile.length <= 20 && everyReport;
+    const shown = rows.filter((t) => t.reports.length > 0 || narrow || (everyReport && !!t.error));
+    const quiet = rows.length - shown.length;
+    // The files with the most reports first, then by name.
+    shown.sort((a, b) => b.reports.length - a.reports.length || a.file.localeCompare(b.file));
+    const full = matching <= REPORTS_WITH_PATHS;
+    // One file, or a few: each in full. A list: a line each, and the checkers said once.
+    const detail = !!filter.file && shown.length <= 3;
+    const common = commonCheckers(rows);
+    const others = common ? rows.filter((t) => !sameSet(t.checkers, common)).length : 0;
+    const newest = Math.max(...rows.map((t) => t.analyzedAt));
+    const lines = [
+      `Saved whole-TU runs (${saved}): ${count(sum.files, 'file')}, ${count(sum.reports, 'report')}, ${sum.failed} failed; the last analyzed ${when(newest)}.` +
+        (stale.length ? ` ${count(stale.length, 'file')} changed since ${stale.length === 1 ? 'its' : 'their'} run (the reports may be out of date): ${stale.slice(0, 10).join(', ')}${stale.length > 10 ? ' …' : ''}.` : ''),
+    ];
+    if (common && !detail) {
+      lines.push(`Checkers: ${common.join(', ')}${others ? ` (${count(others, 'file')} ran with others, named below)` : ''}.`);
+    }
+    if (sum.byChecker.length) {
+      lines.push(`By checker: ${sum.byChecker.map(([c, n]) => `${c} ${n}`).join(', ')}.`);
+    }
+    if (where) {
+      lines.push(`Matching ${where}: ${count(matching, 'report')} in ${count(rows.filter((t) => t.reports.length).length, 'file')}.`);
+    }
+    let listed = 0;
+    let more = 0;
+    const tus: TuRow[] = [];
+    for (const t of shown) {
+      const room = Math.max(0, MAX_REPORTS_LISTED - listed);
+      const part = t.reports.slice(0, room);
+      more += t.reports.length - part.length;
+      if (!part.length && t.reports.length) {
+        continue;
+      }
+      tus.push({ ...t, reports: part });
+      lines.push('', tuHead(t, detail, detail ? undefined : common));
+      part.forEach((w, i) => {
+        lines.push(reportLine(w, i + 1));
+        const p = full ? pathLine(w) : undefined;
+        if (p) {
+          lines.push(p);
+        }
+      });
+      listed += part.length;
+    }
+    if (quiet) {
+      lines.push('', `${count(quiet, 'other file')} ${filter.checker || filter.function ? 'with no matching report' : 'without reports'}${quiet <= 15 ? `: ${rows.filter((t) => !shown.includes(t)).map((t) => t.file).join(', ')}` : ''}.`);
+    }
+    if (more) {
+      lines.push('', `… ${count(more, 'more report')} not listed: narrow it with file, checker or function.`);
+    } else if (!full && matching) {
+      lines.push('', 'Path notes are left out of a list this long: ask for one file, checker or function to get them.');
+    }
+    if (matching) {
+      lines.push('To see how a report comes about, run run_checkers (or taint_graph) on the function its analysis started in: after "analyzed from", else the function it is in.');
+    }
+    const top = shown.find((t) => t.reports.length)?.reports[0];
+    return {
+      ok: true,
+      text: clip(lines.join('\n')),
+      title: 'Reports',
+      subtitle: where || `${count(sum.files, 'file')} saved`,
+      summary:
+        `${count(matching, 'report')}${where ? ' matching' : ''} in ${count(rows.filter((t) => t.reports.length).length, 'file')}` +
+        (top ? `; the first at ${top.loc}: ${top.message}.` : '.') +
+        (stale.length ? ` ${count(stale.length, 'file')} changed since ${stale.length === 1 ? 'its' : 'their'} run.` : ''),
+      data: { kind: 'reports', filter, totals, byChecker: sum.byChecker, tus, quiet, more },
+    };
+  },
+};
+
+const analyzeTuTool: AgentTool = {
+  spec: {
+    type: 'function',
+    function: {
+      name: 'analyze_tu',
+      description:
+        "Run the Clang Static Analyzer on a whole file (translation unit): every function, with the file's checkers or the ones given, no exploded graph. Gives each report with its path notes, the function it is in and the function its analysis started in, and the functions a budget cut short. With the file's own checkers the run is saved, for the reports tool and the user's CSA Reports view. Takes seconds to a minute on a large file: use reports first.",
+      parameters: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', description: 'The source file, relative to the workspace.' },
+          checkers: { type: 'array', items: { type: 'string' }, description: "Checkers to turn on, e.g. [\"core\", \"security\", \"optin.taint\"]. Default: the file's own (the run is then saved). clang's default checkers (core, unix, deadcode…) run too, whatever is asked." },
+        },
+        required: ['file'],
+      },
+    },
+  },
+  async run(args, ctx, signal) {
+    const fileArg = str(args.file);
+    if (!fileArg) {
+      return failed('Whole TU', '', 'analyze_tu needs "file"');
+    }
+    const file = path.resolve(ctx.root, fileArg);
+    const rel = relPath(ctx.root, file);
+    if (!fs.existsSync(file)) {
+      return failed('Whole TU', rel, `there is no file ${rel}`);
+    }
+    const asked = checkerList(args.checkers);
+    const unknown = await unknownCheckers(ctx, asked);
+    if (unknown.length) {
+      return failed('Whole TU', rel, `this clang has no checker or package ${unknown.join(', ')}`);
+    }
+    const run = await ctx.analyzeTu(file, { checkers: asked }, signal);
+    if (!run) {
+      return failed('Whole TU', rel, 'the run was stopped');
+    }
+    const key = fileKey(ctx.root, file);
+    const t = tuRow(ctx, key.startsWith('..') ? rel : key, run.result);
+    const data: StepData = { kind: 'tu', tu: t, saved: run.saved, ...(run.own ? { own: run.own } : {}) };
+    const subtitle = `${path.basename(file)} · ${t.checkers.filter((x) => x !== 'core').map((x) => x.split('.').pop()).join(', ') || 'core'}`;
+    if (t.error) {
+      return {
+        ok: false,
+        text: `Error: clang could not analyze ${rel}: ${t.error}`,
+        title: 'Whole TU',
+        subtitle,
+        summary: `clang could not analyze it: ${t.error}`,
+        data,
+      };
+    }
+    const lines = [
+      tuHead(t, true),
+      run.saved
+        ? `Saved with the other whole-TU runs (${relPath(ctx.root, reportsPath(ctx.root))}): the reports tool and the user's CSA Reports view have it.`
+        : `Not saved: it ran with other checkers than the file's own (${(run.own ?? []).join(', ')}).`,
+    ];
+    t.reports.forEach((w, i) => {
+      lines.push(reportLine(w, i + 1));
+      const p = t.reports.length <= 30 ? pathLine(w) : undefined;
+      if (p) {
+        lines.push(p);
+      }
+    });
+    if (t.reports.length) {
+      lines.push('To see how a report comes about, run run_checkers (or taint_graph) on the function its analysis started in: after "analyzed from", else the function it is in.');
+    }
+    const first = t.reports[0];
+    return {
+      ok: true,
+      text: clip(lines.join('\n')),
+      title: 'Whole TU',
+      subtitle,
+      summary:
+        (t.total === 0 ? '0 reports' : t.total === 1 ? `1 report at ${first.loc}: ${first.message}` : `${t.total} reports; the first at ${first.loc}: ${first.message}`) +
+        (t.functions !== undefined ? ` · ${count(t.functions, 'function')}` : '') +
+        (t.budgetHit?.length ? `, ${t.budgetHit.length} cut short by a budget` : '') +
+        `. ${run.saved ? 'Saved.' : 'Not saved (other checkers).'}`,
+      data,
+    };
+  },
+};
+
+export const AGENT_TOOLS: AgentTool[] = [callGraph, findDefinition, runCheckers, crossCfg, taintGraph, addTaintRule, projectIndexTool, reportsTool, analyzeTuTool];
 
 export function toolByName(name: string): AgentTool | undefined {
   return AGENT_TOOLS.find((t) => t.spec.function.name === name);

@@ -47,12 +47,14 @@
       {
         "command": "csaInspector.analyzeFile",
         "title": "Analyze This File (whole TU: reports)",
-        "category": "CSA Inspector"
+        "category": "CSA Inspector",
+        "icon": "$(checklist)"
       },
       {
         "command": "csaInspector.analyzeProject",
         "title": "Analyze Project (every TU in compile_commands.json)",
-        "category": "CSA Inspector"
+        "category": "CSA Inspector",
+        "icon": "$(run-all)"
       },
       {
         "command": "csaInspector.openFromCompileDb",
@@ -251,6 +253,13 @@
           "command": "csaInspector.reports.reveal",
           "when": "false"
         }
+      ],
+      "editor/title": [
+        {
+          "command": "csaInspector.analyzeFile",
+          "when": "resourceLangId =~ /^(c|cpp|objective-c|objective-cpp)$/",
+          "group": "navigation@90"
+        }
       ]
     },
     "keybindings": [
@@ -381,7 +390,13 @@
           "name": "CSA Reports"
         }
       ]
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "csaInspector.reports",
+        "contents": "No translation unit analyzed yet. Analyze every TU of compile_commands.json with each file's checkers, or only the file in the editor:\n[Analyze Project](command:csaInspector.analyzeProject)\n[Analyze This File](command:csaInspector.analyzeFile)\nThe reports show here, and stay after a reload."
+      }
+    ]
   },
   "scripts": {
     "copy-media": "node -e \"require('fs').copyFileSync('node_modules/@hpcc-js/wasm-graphviz/dist/index.js','media/graphviz.js')\"",

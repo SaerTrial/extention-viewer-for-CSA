@@ -61,12 +61,13 @@ own rules, cross builds.
    compile_commands.json…** from the Command Palette and pick
    `new_compile_commands.json`.
 
-2. Start from the reports. Open `gzread.c` and run **CSA Inspector: Analyze
-   This File (whole TU: reports)**: clang runs every function with the file's
-   checkers, and the panel opens on the **Reports** tab. Pick a preset in the
-   **Checkers** tab (here *Security*), save, and *Inspect* a report to open its
-   function. **Analyze Project** does every TU and lists the reports in the
-   *CSA Reports* view of the Explorer: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
+2. Start from the reports. Open `gzread.c` and click the checklist button in
+   the editor's title bar, **Analyze This File (whole TU: reports)**: clang runs
+   every function with the file's checkers, and the panel opens on the
+   **Reports** tab. Pick a preset in the **Checkers** tab (here *Security*),
+   save, and *Inspect* a report to open its function. **Analyze Project**, in
+   the *CSA Reports* view of the Explorer or the panel's header, does every TU
+   and lists the reports in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
 
    ![Reports of gzread.c: three reports, each with its function and checker, and the bug path of the first](docs/images/tu-reports.png)
 
@@ -132,9 +133,9 @@ More in [Compare values](docs/features.md#compare-values).
 
 * [Features](docs/features.md): every view, per-file options and sharing them,
   notes, CTU, the project call graph, Remote-SSH, settings
-* [The agent](docs/agent.md): questions answered from the call graph and
-  analyzer runs, with the model API of your choice; its tools, sessions and
-  command line
+* [The agent](docs/agent.md): questions answered from the call graph, the
+  saved reports of a TU or the project, and analyzer runs, with the model API
+  of your choice; its tools, sessions and command line
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,

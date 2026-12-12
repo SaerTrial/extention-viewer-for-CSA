@@ -52,7 +52,7 @@ export class ReportsProvider implements vscode.TreeDataProvider<ReportsNode> {
     this.view.description = files
       ? `${reports} report${reports === 1 ? '' : 's'} in ${files} TU${files === 1 ? '' : 's'}${failed ? `, ${failed} failed` : ''}${this.checkerFilter.length ? ' (filtered)' : ''}`
       : '';
-    this.view.message = files ? undefined : 'No TU analyzed yet. Run "CSA Inspector: Analyze Project" or "Analyze This File (whole TU)".';
+    // Without a TU the view's welcome (package.json viewsWelcome) has the buttons.
   }
 
   getTreeItem(n: ReportsNode): vscode.TreeItem {

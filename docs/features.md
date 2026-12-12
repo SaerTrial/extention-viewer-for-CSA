@@ -52,8 +52,10 @@ project, and a function comes after.
 
 ### A whole TU
 
-**Analyze This File (whole TU: reports)**, or *Whole TU* in the panel's header,
-runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
+**Analyze This File (whole TU: reports)**, the checklist button in the editor's
+title bar (also in the editor's context menu, the *CSA Reports* view and the
+panel before anything is open), or *Analyze TU* in the panel's header while it
+shows a function, runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
 every function, no exploded graph), and the panel opens on the **Reports** tab:
 each report with its location, its function, its checker and its bug path. The
 header counts them (*3 reports in 15 functions*), and the Problems view gets
@@ -79,7 +81,9 @@ clang's defaults).
 
 ### The project: the CSA Reports view
 
-**Analyze Project** runs the same on every TU of `compile_commands.json`, as
+**Analyze Project** (the run-all button of the *CSA Reports* view, its
+*Analyze Project* button while it is empty, or *Analyze project* in the panel's
+header) runs the same on every TU of `compile_commands.json`, as
 many at a time as the machine has CPUs (`csaInspector.projectJobs`), each with
 its own file's options and checkers. It asks which TUs: every file, the files
 that are new or changed since their last run (source, checkers or options), or
@@ -95,7 +99,10 @@ toolbar runs *Analyze Project*, groups the reports by file or by checker, and
 filters them by checker. Each TU the panel analyzes as a whole lands there too.
 
 The results are kept in `.vscode/csa-inspector-reports.json`, so they are there
-after a reload, and *New or changed files* skips what is up to date.
+after a reload, and *New or changed files* skips what is up to date. The
+[agent](agent.md#reports-of-a-whole-tu-and-of-the-project) reads them too: ask
+it about the TU on screen, or the project, and it starts from these reports
+(its own *analyze_tu* runs land here as well).
 
 ### Making compile_commands.json
 
