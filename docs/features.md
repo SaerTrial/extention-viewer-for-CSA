@@ -695,7 +695,9 @@ this clang puts it in). Each row is one function:
 | *sanitizer* | — | the arguments that are no longer tainted after the call (a `Filters` rule) |
 | *sink* | — | the arguments that are reported when tainted |
 
-A qualified name (`net::recv_packet`) is split into the rule's `Scope` and
+To add one, pick its kind in *+ Add rule…*, the last row of the Kind column;
+changing a row's kind later keeps its arguments where they still fit. A
+qualified name (`net::recv_packet`) is split into the rule's `Scope` and
 `Name`. The rules come on top of the checker's built-in ones.
 
 *Save rules & re-run* writes `.vscode/csa-taint-rules.yaml`, sets the checker's

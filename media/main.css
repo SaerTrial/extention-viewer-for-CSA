@@ -598,3 +598,5 @@ select.ag-field { color: var(--vscode-dropdown-foreground, var(--vscode-input-fo
 .taint-rule-table input.bad { outline: 1px solid var(--vscode-inputValidation-errorBorder, #c62828); }
 .taint-rule-table .x { cursor: pointer; opacity: .7; }
 .taint-fix { margin-top: 2px; font-family: var(--vscode-font-family); }
+.taint-rule-table tr.taint-rule-add select { opacity: .85; }
+.taint-rule-table tr.taint-rule-add td { border-bottom: none; }

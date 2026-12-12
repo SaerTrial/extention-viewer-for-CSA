@@ -2457,12 +2457,18 @@
           el('td', {}, el('span', { class: 'x', title: 'Remove', onclick: () => { draft.splice(i, 1); paint(); } }, '×'),
             problem ? el('span', { class: 'warn', title: problem }, ' ⚠') : null));
       };
-      const blank = (kind) => () => {
+      const blank = (kind) => {
         draft.push(kind === 'propagation' ? { kind, name: '', srcArgs: [0], dstArgs: [-1] } : kind === 'source' ? { kind, name: '', dstArgs: [-1] } : { kind, name: '', args: [0] });
         paint();
         const ins = box.querySelectorAll('input.fn');
         if (ins.length) ins[ins.length - 1].focus();
       };
+      // The last row adds a rule: pick its kind, and a blank row of that kind takes its place.
+      const adder = el('tr', { class: 'taint-rule-add' },
+        el('td', {}, el('select', { class: 'badge', title: 'Add a rule of this kind', onchange: (e) => { const k = e.currentTarget.value; if (k) blank(k); } },
+          el('option', { value: '', selected: true }, '+ Add rule…'),
+          Object.entries(RULE_KINDS).map(([k, [w, tip]]) => el('option', { value: k, title: tip }, w)))),
+        el('td', { colspan: 4, class: 'note' }, draft.length ? '' : 'No rules yet: pick a kind, or use the buttons on a "not propagated" step above.'));
       add(box,
         el('h4', {}, `Taint rules (${tr.rules.length})`),
         el('p', { class: 'note' },
@@ -2472,16 +2478,11 @@
           ' · ', el('span', { class: 'mono' }, tr.option)),
         tr.staleOption ? el('p', { class: 'eg-why' }, 'The rules are set under ', el('span', { class: 'mono' }, tr.staleOption), ', a name this clang does not have. Saving moves them to ', el('span', { class: 'mono' }, tr.option), '.') : null,
         tr.error ? el('p', { class: 'warn' }, 'Could not read the rules: ', tr.error, ' ', btn('Open YAML', () => post({ type: 'openTaintRules' }), 'small')) : null,
-        draft.length ? el('table', { class: 'taint-rule-table' },
+        el('table', { class: 'taint-rule-table' },
           el('tr', {}, el('th', {}, 'Kind'), el('th', {}, 'Function'), el('th', { title: 'Arguments whose taint a propagation takes' }, 'From'), el('th', { title: 'Tainted after the call (source, propagation), cleaned (sanitizer), or checked (sink)' }, 'To'), el('th', {}, '')),
-          draft.map(row))
-          : el('p', { class: 'note' }, 'No rules yet. Add one, or use the buttons on a "not propagated" step above.'),
+          draft.map(row),
+          adder),
         el('p', { class: 'note' }, 'Arguments count from 0; -1 (or "ret") is the return value. These come on top of the checker\'s built-in rules.'),
-        el('div', { class: 'toolbar' },
-          btn('+ Source', blank('source'), 'small', RULE_KINDS.source[1]),
-          btn('+ Propagation', blank('propagation'), 'small', RULE_KINDS.propagation[1]),
-          btn('+ Sanitizer', blank('filter'), 'small', RULE_KINDS.filter[1]),
-          btn('+ Sink', blank('sink'), 'small', RULE_KINDS.sink[1])),
         S.taintRulesBad ? el('p', { class: 'warn' }, 'Not saved: ', S.taintRulesBad) : null,
         el('div', { class: 'toolbar', style: 'margin-top:6px' },
           save,
