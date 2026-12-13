@@ -1096,12 +1096,13 @@ returns:
 
 ![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports and 19 more functions hit the budget; basic-inlining and inlining match the baseline dynamic-bifurcate](images/compare-tu.png)
 
-The checker presets on a sample of 16 TUs of FFmpeg's `libavfilter` and
-`libavcodec`, after *Analyze Project*: the 16 baselines come from the saved
-reports, so it is 32 runs, 34 s on 4 CPUs. *Clang defaults* matches the saved
-checkers; *Security* adds 21 reports and drops 3, mostly in `af_arnndn.c`:
+The checker presets *Clang defaults* and *Security* on *a sample of 50 TUs
+across the project* of FFmpeg 7.1 (2,119 TUs): no TU of the sample had a saved
+run, so each baseline is a run too, 150 runs in 48 s on 4 CPUs. *Clang
+defaults* gives the same reports as the TUs' own checkers; *Security* adds 6
+reports and drops 1, in three TUs:
 
-![Compare values on the project: checker presets on 16 TUs, Security gives 31 reports (+21 −3), and the three TUs that differ](images/compare-project.png)
+![Compare values on the project: the checker presets on a sample of 50 TUs of FFmpeg, Security gives 22 reports (+6 −1), and the three TUs that differ: atrac3plus.c, h264_cabac.c and asrc_sinc.c](images/compare-project.png)
 
 Each TU or project comparison is kept in `.vscode/csa-inspector-compare.json`
 (the last ten), and the [agent](agent.md#the-tools) reads it with its
