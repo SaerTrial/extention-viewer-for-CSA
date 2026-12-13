@@ -1502,6 +1502,9 @@ const comparisonsTool: AgentTool = {
       if (r.newlyCut.length || r.noLongerCut.length) {
         lines.push(`${r.value}: newly cut short by a budget: ${r.newlyCut.slice(0, 15).join(', ') || 'none'}; no longer cut short: ${r.noLongerCut.slice(0, 15).join(', ') || 'none'}.`);
       }
+      if (r.cutChanged?.length) {
+        lines.push(`${r.value}: cut short by another limit than in the baseline: ${r.cutChanged.slice(0, 15).join(', ')}.`);
+      }
     }
     if (c.scope === 'project') {
       lines.push('', c.diffs.length ? `TUs that differ (${c.diffs.length} of ${c.files.length}), most first:` : 'No TU differs between the values.');

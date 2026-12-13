@@ -10,7 +10,7 @@ import { FILE_RUN, analyze, dumpText, type Analysis, type AnalysisContext, type 
 import { ClangRunner, type FileOptions } from '../src/clangRunner';
 import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectIndex, ProjectIndex, type CallTarget, type UnitIndex } from '../src/projectIndex';
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
-import { checkerPresets, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
+import { checkerPresets, clangIdentity, forgetClangIdentities, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
 import { analyzerValue, crashReport, functionInProgress, progressAtEnd, runFailure } from '../src/runFailure';
 import { cleanValues, compareScope, reportDiff, describeRow, keepComparison, loadComparisons, planCompare, sampleFiles, MAX_KEPT } from '../src/scopeCompare';
 
@@ -196,6 +196,24 @@ describe('reports of a whole TU', () => {
     const key = runKey({ clang: 'clang', checkers: ['core', 'unix'], options: {} });
     assert.equal(key, runKey({ clang: 'clang', checkers: ['unix', 'core'], options: {} }), 'the order of the checkers does not matter');
     assert.notEqual(key, runKey({ clang: 'clang', checkers: ['core'], options: {} }));
+    // The same path to another clang (Homebrew's opt/llvm link after an upgrade) is another key.
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-clang-id-'));
+    try {
+      fs.writeFileSync(path.join(d, 'clang-19'), 'nineteen');
+      fs.writeFileSync(path.join(d, 'clang-23'), 'twenty-three, a larger binary');
+      const link = path.join(d, 'clang');
+      fs.symlinkSync(path.join(d, 'clang-19'), link);
+      const before = runKey({ clang: link, checkers: ['core'], options: {} });
+      assert.match(clangIdentity(link), /clang-19:8:/);
+      fs.unlinkSync(link);
+      fs.symlinkSync(path.join(d, 'clang-23'), link);
+      forgetClangIdentities();
+      assert.notEqual(runKey({ clang: link, checkers: ['core'], options: {} }), before, 'a run of the old clang is not up to date');
+      assert.equal(clangIdentity(path.join(d, 'missing')), path.join(d, 'missing'));
+    } finally {
+      fs.rmSync(d, { recursive: true, force: true });
+      forgetClangIdentities();
+    }
     const res: TuResult = { analyzedAt: 1, mtimeMs: 5, key, checkers: ['core'], timeMs: 10, code: 0, reports: [{ checker: 'core.X', severity: 'warning', message: 'm', file: 'a.c', line: 1, column: 1, path: [] }], cwd: dir };
     store.files['a.c'] = res;
     store.files['b.c'] = { ...res, error: 'boom', reports: [] };
@@ -494,7 +512,7 @@ describe('compare strategies on a TU and on the project', () => {
     assert.equal(nine.added[0].file, 'loop.c');
     assert.equal(nine.added[0].line, 5);
     assert.equal(nine.added[0].function, 'eight');
-    assert.deepEqual(nine.noLongerCut, ['loop.c: eight']);
+    assert.deepEqual(nine.noLongerCut, ['loop.c: eight (block visit limit)']);
     assert.equal(nine.budgetHit, 0);
     assert.ok(base.totalBlocks! > 0 && nine.unreachableBlocks! <= base.unreachableBlocks!, `${base.unreachableBlocks} → ${nine.unreachableBlocks}`);
     assert.equal(res.runs, 2);
@@ -555,6 +573,27 @@ describe('compare strategies on a TU and on the project', () => {
     const x = await runTu(at('decl.c'), undefined);
     assert.equal(x.error, undefined);
     assert.deepEqual([x.functions, x.budgetHit, x.blocks], [0, [], { total: 0, unreachable: 0 }]);
+  });
+
+  it('says which limit cuts a function short, and when that changes', async () => {
+    const tu = (cutBy: Record<string, 'loop' | 'nodes' | 'both'>): TuResult => ({
+      analyzedAt: 0, mtimeMs: 0, key: '', checkers: [], timeMs: 1, code: 0, reports: [], cwd: dir,
+      functions: 3, budgetHit: Object.keys(cutBy), cutBy, blocks: { total: 30, unreachable: 3 },
+    });
+    const runs: Record<string, TuResult> = { base: tu({ a: 'loop', b: 'loop' }), '8': tu({ a: 'nodes', b: 'loop', c: 'nodes' }) };
+    const res = await compareScope({
+      scope: 'tu', option: '-analyzer-max-loop', values: ['8'], files: [at('loop.c')], root: dir,
+      effective: () => '4', savedBaseline: () => undefined, runTu: async (_f, v) => runs[v ?? 'base'], jobs: 1,
+    });
+    const eight = res.rows[1];
+    assert.deepEqual(eight.newlyCut, ['loop.c: c (node budget)']);
+    assert.deepEqual(eight.cutChanged, ['loop.c: a: block visit limit → node budget']);
+    assert.equal(res.diffs.length, 1);
+  });
+
+  it('keeps what cut each function short in a TU run', async () => {
+    const x = await runTu(at('loop.c'), undefined);
+    assert.deepEqual(x.cutBy, { eight: 'loop' });
   });
 
   it('lines up only the TUs done with every value when stopped', async () => {
