@@ -494,7 +494,7 @@ describe('compare strategies on a TU and on the project', () => {
     assert.equal(nine.added[0].file, 'loop.c');
     assert.equal(nine.added[0].line, 5);
     assert.equal(nine.added[0].function, 'eight');
-    assert.deepEqual(nine.noLongerCut, ['loop.c: eight']);
+    assert.deepEqual(nine.noLongerCut, ['loop.c: eight (block visit limit)']);
     assert.equal(nine.budgetHit, 0);
     assert.ok(base.totalBlocks! > 0 && nine.unreachableBlocks! <= base.unreachableBlocks!, `${base.unreachableBlocks} → ${nine.unreachableBlocks}`);
     assert.equal(res.runs, 2);
@@ -555,6 +555,27 @@ describe('compare strategies on a TU and on the project', () => {
     const x = await runTu(at('decl.c'), undefined);
     assert.equal(x.error, undefined);
     assert.deepEqual([x.functions, x.budgetHit, x.blocks], [0, [], { total: 0, unreachable: 0 }]);
+  });
+
+  it('says which limit cuts a function short, and when that changes', async () => {
+    const tu = (cutBy: Record<string, 'loop' | 'nodes' | 'both'>): TuResult => ({
+      analyzedAt: 0, mtimeMs: 0, key: '', checkers: [], timeMs: 1, code: 0, reports: [], cwd: dir,
+      functions: 3, budgetHit: Object.keys(cutBy), cutBy, blocks: { total: 30, unreachable: 3 },
+    });
+    const runs: Record<string, TuResult> = { base: tu({ a: 'loop', b: 'loop' }), '8': tu({ a: 'nodes', b: 'loop', c: 'nodes' }) };
+    const res = await compareScope({
+      scope: 'tu', option: '-analyzer-max-loop', values: ['8'], files: [at('loop.c')], root: dir,
+      effective: () => '4', savedBaseline: () => undefined, runTu: async (_f, v) => runs[v ?? 'base'], jobs: 1,
+    });
+    const eight = res.rows[1];
+    assert.deepEqual(eight.newlyCut, ['loop.c: c (node budget)']);
+    assert.deepEqual(eight.cutChanged, ['loop.c: a: block visit limit → node budget']);
+    assert.equal(res.diffs.length, 1);
+  });
+
+  it('keeps what cut each function short in a TU run', async () => {
+    const x = await runTu(at('loop.c'), undefined);
+    assert.deepEqual(x.cutBy, { eight: 'loop' });
   });
 
   it('lines up only the TUs done with every value when stopped', async () => {

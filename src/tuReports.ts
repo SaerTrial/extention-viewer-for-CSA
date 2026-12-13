@@ -272,8 +272,17 @@ export interface TuResult {
   functions?: number;
   /** Of those, the ones whose exploration a budget cut short (debug.Stats). */
   budgetHit?: string[];
+  /** Of those, what cut each one short: the block visit limit (-analyzer-max-loop), the node budget (max-nodes), or both. */
+  cutBy?: Record<string, CutBy>;
   /** CFG blocks of those functions, and of them the ones the analysis never reached (debug.Stats). */
   blocks?: { total: number; unreachable: number };
+}
+
+export type CutBy = 'loop' | 'nodes' | 'both';
+
+/** What cut a function short, from its debug.Stats line: a block visited too often (Exhausted Block), or work left when the node budget ran out (Empty WorkList: no). */
+export function cutByOf(s: { exhausted: boolean; emptyWorkList: boolean }): CutBy | undefined {
+  return s.exhausted && !s.emptyWorkList ? 'both' : s.exhausted ? 'loop' : !s.emptyWorkList ? 'nodes' : undefined;
 }
 
 export interface ReportStore {
@@ -347,6 +356,7 @@ export function tuResultOf(input: {
       ? {
           functions: stats.length,
           budgetHit: stats.filter((s) => s.budgetHit).map((s) => s.function),
+          cutBy: Object.fromEntries(stats.filter((s) => s.budgetHit).map((s) => [s.function, cutByOf(s)!])),
           blocks: { total: stats.reduce((n, s) => n + s.totalBlocks, 0), unreachable: stats.reduce((n, s) => n + s.unreachableBlocks, 0) },
         }
       : statsRan

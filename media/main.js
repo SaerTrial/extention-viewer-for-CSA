@@ -3293,6 +3293,12 @@
       scope === 'function' && c.result ? compareTable(m, c.result) : null,
       scope !== 'function' && sr && (scope === sr.scope) ? scopeTable(m, sr) : null), { open: true, id: 'cmp' });
   }
+  /** The checkers of a TU comparison, folded behind their count (a comparison kept before they were a list has them as one line). */
+  function scopeCheckers(r) {
+    const old = !r.checkers && r.checkersNote && r.checkersNote.includes(': ') ? r.checkersNote.slice(r.checkersNote.indexOf(': ') + 2).split(', ') : null;
+    const list = r.checkers || old;
+    return list && list.length ? checkerList(list, 'the TU\'s own') : null;
+  }
   // A whole-TU or project comparison (src/scopeCompare.ts): a row per value, then the TUs that differ.
   function scopeTable(m, r) {
     const presets = (m.catalog && m.catalog.presets) || [];
@@ -3304,15 +3310,16 @@
     const delta = (v, b) => (v === undefined ? '?' : b === undefined || v === b ? String(v) : `${v} (${v > b ? '+' : '−'}${Math.abs(v - b)})`);
     const stale = r.scope === 'tu' && r.file && m.file && !m.file.endsWith(r.file);
     const where = r.scope === 'tu' ? (r.file || '') : `${r.files.length} TU${r.files.length === 1 ? '' : 's'}${r.planned > r.files.length ? ` of ${r.planned} planned` : ''}`;
-    const sameAll = r.rows.slice(1).every((x) => !x.addedCount && !x.removedCount && !x.newlyCut.length && !x.noLongerCut.length && x.failed === base.failed);
+    const sameAll = r.rows.slice(1).every((x) => !x.addedCount && !x.removedCount && !x.newlyCut.length && !x.noLongerCut.length && !(x.cutChanged || []).length && x.failed === base.failed);
     const reportLine = (x, sign, cls) => el('div', { class: cls + ' link', title: `${x.tu}${x.function ? ' · ' + x.function : ''}`,
       onclick: () => post({ type: 'openCompareTu', tu: x.tu, file: x.file, line: x.line, column: x.column }) },
       `${sign} ${x.checker ? '[' + x.checker + '] ' : ''}${x.label}`, r.scope === 'project' ? el('span', { class: 'note' }, ` · ${x.tu}`) : null);
     return el('div', {},
       el('p', { class: 'note' }, el('code', {}, name), ` on ${where}`, stale ? el('span', { class: 'warn' }, ' (another file; compare again for this one)') : null,
-        r.checkersNote ? ` · checkers: ${r.checkersNote}` : '',
+        r.scope === 'project' && r.option !== PRESET_OPTION ? " · each file's own checkers" : '',
         ` · ${r.runs} clang run${r.runs === 1 ? '' : 's'}${r.baselineSaved ? `, ${r.baselineSaved} baseline${r.baselineSaved === 1 ? '' : 's'} from the saved reports` : ''}, ${secs(r.wallMs)}`,
         r.stopped ? el('span', { class: 'warn' }, ' · stopped: only the TUs done with every value are lined up') : null),
+      scopeCheckers(r),
       el('table', { class: 'cmp-table' },
         el('tr', {}, ['Value', 'TUs', 'Reports', 'Cut short', 'Blocks reached', 'Failed', 'clang time', ''].map((h) => el('th', {}, h))),
         r.rows.map((x) => el('tr', { class: x.baseline ? 'cur' : '' },
@@ -3337,11 +3344,13 @@
                 x.added.map((t) => reportLine(t, '+', 'add')), x.removed.map((t) => reportLine(t, '−', 'del')),
                 x.added.length + x.removed.length < x.addedCount + x.removedCount ? el('div', { class: 'note' }, `… and ${x.addedCount + x.removedCount - x.added.length - x.removed.length} more`) : null))))
         : null,
-      r.rows.slice(1).some((x) => x.newlyCut.length || x.noLongerCut.length)
+      r.rows.slice(1).some((x) => x.newlyCut.length || x.noLongerCut.length || (x.cutChanged || []).length)
         ? el('details', {}, el('summary', {}, 'Functions the budget cuts short, against the baseline'),
-            el('div', { class: 'plain mono' }, r.rows.slice(1).filter((x) => x.newlyCut.length || x.noLongerCut.length).map((x) =>
+            el('p', { class: 'note' }, 'A function is cut short when the block visit limit (-analyzer-max-loop: a block entered that many times on one path, as a loop does) or the node budget (max-nodes) stops its exploration. A higher loop limit lets paths go further around loops, so they use more nodes: a function can then run out of the node budget instead.'),
+            el('div', { class: 'plain mono' }, r.rows.slice(1).filter((x) => x.newlyCut.length || x.noLongerCut.length || (x.cutChanged || []).length).map((x) =>
               el('div', { class: 'cmp-diff' }, el('b', {}, show(x.value) + ': '),
-                x.newlyCut.map((t) => el('div', { class: 'del' }, '+ ' + t)), x.noLongerCut.map((t) => el('div', { class: 'add' }, '− ' + t))))))
+                x.newlyCut.map((t) => el('div', { class: 'del' }, '+ ' + t)), x.noLongerCut.map((t) => el('div', { class: 'add' }, '− ' + t)),
+                (x.cutChanged || []).map((t) => el('div', { class: 'note' }, '~ ' + t))))))
         : null,
       r.scope === 'project' && r.diffs.length
         ? el('details', { open: true }, el('summary', {}, `TUs that differ (${r.diffs.length} of ${r.files.length})`),
@@ -3365,7 +3374,8 @@
     const stale = r.functionName !== m.functionName || r.file !== m.file;
     return el('div', {},
       el('p', { class: 'note' }, el('code', {}, r.option), ` on ${r.functionName}`, stale ? el('span', { class: 'warn' }, ' (another function; compare again for this one)') : null,
-        ` · checkers: ${r.checkers.join(', ')}`, r.effective !== undefined ? ` · current value: ${r.effective === '' ? '""' : r.effective}` : ''),
+        r.effective !== undefined ? ` · current value: ${r.effective === '' ? '""' : r.effective}` : ''),
+      checkerList(r.checkers, 'path-sensitive, with debug.Stats'),
       r.noEgraph ? el('p', { class: 'note' }, 'No node counts: ' + r.noEgraph) : null,
       el('table', { class: 'cmp-table' },
         el('tr', {}, ['Value', 'Nodes', 'Sinks', 'Calls', 'Reports', 'Not reached', 'Budget', 'Time', ''].map((h) => el('th', {}, h))),

@@ -2059,8 +2059,8 @@ async function compareOnScope(scope: 'tu' | 'project', option: string, rawValues
   scopeAbort = new AbortController();
   const abort = scopeAbort;
   const fresh: Record<string, TuResult> = {};
-  const checkersNote =
-    option === CHECKER_PRESET_OPTION ? undefined : `each file's own checkers${scope === 'tu' ? `: ${(fileOptionsFor(files[0]).checkers ?? cfg.pathCheckers).join(', ')}` : ''}`;
+  // The TU's checkers, for the panel to count (and list on request); the project's are each file's own.
+  const checkers = option !== CHECKER_PRESET_OPTION && scope === 'tu' ? (fileOptionsFor(files[0]).checkers ?? cfg.pathCheckers) : undefined;
   let result: ScopeCompareResult | undefined;
   try {
     panel.send({ type: 'scopeCompareProgress', done: 0, total: p.runs, label, plan: planText(p) });
@@ -2076,7 +2076,7 @@ async function compareOnScope(scope: 'tu' | 'project', option: string, rawValues
         savedBaseline,
         jobs,
         signal: abort.signal,
-        checkersNote,
+        checkers,
         onBaseline: (f, r) => {
           fresh[fileKey(root!, f)] = r;
         },

@@ -17,7 +17,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { reportKey } from './compare';
-import { eachParallel, type TuResult } from './tuReports';
+import { eachParallel, type CutBy, type TuResult } from './tuReports';
 import type { BugReport } from './parsers';
 
 /** The pseudo-option of a comparison of checker presets: its values are preset ids. */
@@ -54,6 +54,8 @@ export interface ScopeRow {
   /** Cut short here but not in the baseline, and the other way round. */
   newlyCut: string[];
   noLongerCut: string[];
+  /** Cut short in both, by another limit: "tu: fn: the block visit limit → the node budget". */
+  cutChanged?: string[];
   /** CFG blocks of the analyzed functions, and of those the ones never reached (debug.Stats). */
   totalBlocks?: number;
   unreachableBlocks?: number;
@@ -80,7 +82,10 @@ export interface ScopeCompareResult {
   files: string[];
   /** Of the project's TUs, how many the comparison was asked to cover (files is that or fewer when stopped). */
   planned: number;
+  /** Older comparisons only: the checkers as one line. */
   checkersNote?: string;
+  /** The checkers of a TU comparison; undefined for the project (each file's own) and for checker presets. */
+  checkers?: string[];
   rows: ScopeRow[];
   /** TUs where some value gives other reports, other budget hits or an error, most differences first. */
   diffs: FileDiff[];
@@ -92,6 +97,9 @@ export interface ScopeCompareResult {
   stopped?: boolean;
   finishedAt: number;
 }
+
+/** What a limit that cut a function short is called. */
+export const CUT_BY: Record<CutBy, string> = { loop: 'block visit limit', nodes: 'node budget', both: 'block visit limit and node budget' };
 
 /** Past this, the reports added or removed of a row are counted, not listed. */
 export const MAX_LISTED = 200;
@@ -126,7 +134,7 @@ export interface ScopeCompareInput {
   jobs: number;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number, file: string) => void;
-  checkersNote?: string;
+  checkers?: string[];
 }
 
 const rel = (root: string, f: string) => path.relative(root, f).split(path.sep).join('/') || path.basename(f);
@@ -295,6 +303,7 @@ export async function compareScope(input: ScopeCompareInput): Promise<ScopeCompa
     let removedCount = 0;
     const newlyCut: string[] = [];
     const noLongerCut: string[] = [];
+    const cutChanged: string[] = [];
     if (value !== undefined) {
       for (const f of complete) {
         const tu = rel(input.root, f);
@@ -312,8 +321,16 @@ export async function compareScope(input: ScopeCompareInput): Promise<ScopeCompa
         const bc = new Set(b.budgetHit ?? []);
         const rc = new Set(r.budgetHit ?? []);
         if (b.budgetHit && r.budgetHit) {
-          newlyCut.push(...[...rc].filter((x) => !bc.has(x)).map((x) => `${tu}: ${x}`));
-          noLongerCut.push(...[...bc].filter((x) => !rc.has(x)).map((x) => `${tu}: ${x}`));
+          const by = (run: TuResult, fn: string) => (run.cutBy?.[fn] ? ` (${CUT_BY[run.cutBy[fn]]})` : '');
+          newlyCut.push(...[...rc].filter((x) => !bc.has(x)).map((x) => `${tu}: ${x}${by(r, x)}`));
+          noLongerCut.push(...[...bc].filter((x) => !rc.has(x)).map((x) => `${tu}: ${x}${by(b, x)}`));
+          for (const x of [...rc].filter((fn) => bc.has(fn))) {
+            const was = b.cutBy?.[x];
+            const now = r.cutBy?.[x];
+            if (was && now && was !== now) {
+              cutChanged.push(`${tu}: ${x}: ${CUT_BY[was]} → ${CUT_BY[now]}`);
+            }
+          }
         }
       }
     }
@@ -332,6 +349,7 @@ export async function compareScope(input: ScopeCompareInput): Promise<ScopeCompa
       ...(stats ? { functions: rs.reduce((n, r) => n + (r.functions ?? 0), 0), budgetHit: rs.reduce((n, r) => n + (r.budgetHit?.length ?? 0), 0) } : {}),
       newlyCut: newlyCut.slice(0, MAX_LISTED),
       noLongerCut: noLongerCut.slice(0, MAX_LISTED),
+      ...(cutChanged.length ? { cutChanged: cutChanged.slice(0, MAX_LISTED) } : {}),
       ...(blocks && rs.length
         ? { totalBlocks: rs.reduce((n, r) => n + r.blocks!.total, 0), unreachableBlocks: rs.reduce((n, r) => n + r.blocks!.unreachable, 0) }
         : {}),
@@ -386,7 +404,7 @@ export async function compareScope(input: ScopeCompareInput): Promise<ScopeCompa
     ...(input.scope === 'tu' && files[0] ? { file: rel(input.root, files[0]) } : {}),
     files: complete.map((f) => rel(input.root, f)),
     planned: files.length,
-    ...(input.checkersNote ? { checkersNote: input.checkersNote } : {}),
+    ...(input.checkers ? { checkers: input.checkers } : {}),
     rows,
     diffs: diffs.map(({ weight: _w, ...d }) => d),
     baselineSaved,

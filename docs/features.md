@@ -1068,7 +1068,14 @@ baseline, counted so that *baseline + added − removed* is the total), the
 functions a budget cut short (`debug.Stats`), the CFG blocks reached, the TUs
 clang failed on, and clang's time summed over the TUs. *Reports that differ*
 lists each added or removed report, a click opens its line; *Functions the
-budget cuts short* lists the functions that start or stop hitting a budget; for
+budget cuts short* lists the functions that start or stop hitting a budget,
+with the limit that stops each one (the block visit limit, `-analyzer-max-loop`,
+or the node budget, `max-nodes`), and the functions cut short by another limit
+than in the baseline. A higher loop limit can cut *more* functions short: paths
+go further around loops and use more nodes, so the node budget runs out where
+the loop limit stopped them before (`config_input` of FFmpeg's `af_afftdn.c`
+at `-analyzer-max-loop 8`). The TU's checkers are folded behind their count
+above the table; for
 the project, *TUs that differ* lists the TUs where some value changes
 something, most changes first, a click opens the TU's reports. *Use for this
 file* (TU) or *Use for the project* (project, saved in the project defaults:
