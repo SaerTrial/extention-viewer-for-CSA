@@ -10,8 +10,9 @@ the code.
 ## Quickstart
 
 Run everything on the machine that has your sources and clang (under
-Remote-SSH: in a terminal of the Remote-SSH window). You need git, Node.js 20+,
-clang 15 or newer, and [Bear](https://github.com/rizsotto/Bear) for the example.
+Remote-SSH: in a terminal of the Remote-SSH window). You need git, Node.js 20+
+and clang 15 or newer. The example, FFmpeg, also needs gcc, make and
+[Bear](https://github.com/rizsotto/Bear).
 
 > **Use the newest clang you can.** The Options tab and the checker list show
 > what the clang in use offers, so an older clang has fewer analyzer options and
@@ -36,86 +37,100 @@ Install from VSIX…* in VS Code and pick `csa-inspector.vsix`.
 The extension finds clang on its own. To use another one, type its path into
 the Options tab's Toolchain section: see [Which clang](docs/features.md#which-clang).
 
-### 2. Get compile commands for zlib
+### 2. Get compile commands for FFmpeg
 
 ```sh
 export PATH=~/extention-viewer-for-CSA/tools/compile-db:$PATH
 
-git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib ~/zlib
-cd ~/zlib
-./configure
-bear --output raw_compile_commands.json -- make -B    # Bear 2.x: bear --cdb raw_compile_commands.json make -B
+git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg ~/FFmpeg
+cd ~/FFmpeg
+./configure --disable-x86asm
+bear --output raw_compile_commands.json -- make -j$(nproc)    # Bear 2.x: bear --cdb raw_compile_commands.json make -j$(nproc)
 compiler_cmd_transformer.sh --compiler gcc raw_compile_commands.json --out new_compile_commands.json --check
 ```
 
-Bear records the build's commands. The transformer rewrites them for clang with
-the rules of the compiler you name, and `--check` compiles every file:
+`--disable-x86asm` leaves out the assembly, so you don't need nasm. Bear
+records the build's commands. The transformer rewrites them for clang with the
+rules of the compiler you name, says which flags it changed and why, and
+`--check` compiles every file:
 
 ```
 clang: /usr/bin/clang (Ubuntu clang version 18.1.3 (1ubuntu1)), found on PATH
-15 entries in, 15 out; 15 transformed for /usr/bin/clang.
-Rules by toolchain: gcc for 15 (gcc)
+2119 entries in, 2119 out; 2119 transformed for /usr/bin/clang.
+Rules by toolchain: gcc for 2119 (gcc)
+Changed by the rules:
+  -Werror=format-security (2118): turns clang's own warnings into errors and stops the AST
+  -Werror=implicit-function-declaration (2118): turns clang's own warnings into errors and stops the AST
+  -Werror=missing-prototypes (2118): turns clang's own warnings into errors and stops the AST
+  -Werror=return-type (2118): turns clang's own warnings into errors and stops the AST
+  -Werror=vla (2118): turns clang's own warnings into errors and stops the AST
+  -fdiagnostics-color=auto (2118): colored diagnostics can't be parsed
+  -Wno-maybe-uninitialized (2118): gcc-only warning; clang warns that it doesn't know it (checked with clang 18)
 Wrote new_compile_commands.json.
---check: all 15 entries compile with /usr/bin/clang.
+--check: all 2119 entries compile with /usr/bin/clang.
 ```
 
 More in [tools/compile-db](tools/compile-db/README.md): other compilers, your
 own rules, cross builds.
 
-### 3. Use it on zlib
+### 3. Use it on FFmpeg
 
-1. Open `~/zlib` in VS Code. Run **CSA Inspector: Use an Existing
+1. Open `~/FFmpeg` in VS Code. Run **CSA Inspector: Use an Existing
    compile_commands.json…** from the Command Palette and pick
    `new_compile_commands.json`.
 
-2. Start from the reports. Open `gzread.c` and click the checklist button in
-   the editor's title bar, **Analyze This File (whole TU: reports)**: clang runs
-   every function with the file's checkers, and the panel opens on the
-   **Reports** tab. Pick a preset in the **Checkers** tab (here *Security*),
-   save, and *Inspect* a report to open its function. **Analyze Project**, in
-   the *CSA Reports* view of the Explorer or the panel's header, does every TU
-   and lists the reports in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
+2. Start from the reports. Open `libavutil/mem.c` and click the checklist
+   button in the editor's title bar, **Analyze This File (whole TU: reports)**:
+   clang runs every function with the file's checkers, and the panel opens on
+   the **Reports** tab. Pick a preset in the **Checkers** tab (here
+   *Security*), save, and *Inspect* a report to open its function. **Analyze
+   Project**, in the *CSA Reports* view of the Explorer or the panel's header,
+   does every TU (FFmpeg has 2,119, so it takes a while) and lists the reports
+   in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
 
-   ![VS Code with gzread.c open: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](docs/images/analyze-buttons.png)
+   ![VS Code with FFmpeg's libavutil/mem.c open at av_strndup: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](docs/images/analyze-buttons.png)
 
-   ![Reports of gzread.c: three reports, each with its function and checker, and the bug path of the first](docs/images/tu-reports.png)
+   ![Reports of mem.c with the Security preset: eight reports, each with its function and checker, the bug path of the memcpy overflow in av_strndup, and av_memcpy_backptr cut short by the block visit limit](docs/images/tu-reports.png)
 
-3. Open `inflate.c`, put the cursor in `updatewindow` (line 368) and press
-   `Ctrl+Alt+I` (`Cmd+Alt+I` on macOS). The panel opens on the file's call
-   graph, with `updatewindow` selected:
+3. Back in `mem.c`, put the cursor in `av_strndup` (line 284) and press
+   `Ctrl+Alt+I` (`Cmd+Alt+I` on macOS). Without a C/C++ language extension,
+   which tells VS Code where each function is, it asks which function to open.
+   The panel opens on the file's call graph, with `av_strndup` selected:
 
-   ![Call graph of inflate.c with updatewindow selected](docs/images/callgraph.png)
+   ![Call graph of mem.c with av_strndup selected: its callees memchr, av_realloc and memcpy](docs/images/callgraph.png)
 
 4. Open the **CFG** tab. Each block shows the variables live on entry (IN) and
    on exit (OUT). Click a block for its elements:
 
-   ![CFG of updatewindow with block B15 selected](docs/images/cfg-liveness.png)
+   ![CFG of av_strndup with block B3 selected: the call to av_realloc, and the variables live before and after it](docs/images/cfg-liveness.png)
 
 5. Open the **Dominators** tab for the dominator tree. The buttons above it
    switch to post-dominators, control dependencies and
    [data dependencies](docs/features.md#data-dependencies) with a backward
    slice per statement. Click a block for its elements:
 
-   ![Dominator tree of updatewindow with block B9 selected](docs/images/dominators.png)
+   ![Dominator tree of av_strndup with block B3 selected](docs/images/dominators.png)
 
 6. Open the **Exploded graph** tab. It is off by default (large functions make
    huge graphs): click *Generate for this function*. Type in the filter under
    the graph to find a node, and click it for its program points and program
-   state:
+   state. Here it is the node of the report: on the path the analyzer took,
+   `memchr` finds no zero byte and `len` is `SIZE_MAX`, so `len + 1` wraps to
+   0 and `memcpy` copies more than `av_realloc` allocated:
 
-   ![Exploded graph of updatewindow with node #1472 selected](docs/images/exploded-graph.png)
+   ![Exploded graph of av_strndup with report node #490 selected: its constraints hold len at SIZE_MAX (18446744073709551615)](docs/images/exploded-graph.png)
 
    A call the analyzer inlined is a green box, and a call it did not inline is
-   an amber node, with the reason under **Calls**. This one is
-   `delete_without_virtual_dtor` from the [C++ examples](examples/demo/README.md):
+   an amber node, with the reason under **Calls**. Here `av_realloc` is
+   inlined, while `memchr` and `realloc` have no body in this file:
 
-   ![Exploded graph of delete_without_virtual_dtor: Square::Square() is inlined, with Polygon::Polygon() inside it](docs/images/inlined-calls.png)
+   ![Exploded graph of av_strndup: av_realloc is inlined, a green box labelled av_realloc() · mem.c:157, with its CallEnter node selected; under Calls, memchr and realloc are not inlined and memcpy is modeled](docs/images/inlined-calls.png)
 
 7. The **Options** tab shows the `compile_commands.json` in use and sets
    analyzer options for the file or the project. *Export setup…* and *Import
    setup…* carry them to another project:
 
-   ![Options tab for inflate.c](docs/images/options.png)
+   ![Options tab of av_strndup: the scope, the compile_commands.json in use, and the Inlining options](docs/images/options.png)
 
 If a view is empty or an error shows above the tabs, run **CSA Inspector: Check
 Toolchain**.
@@ -127,21 +142,20 @@ a bug in a blind spot without clang saying so. **Compare values** in the
 Options tab runs a function once for each value of an option and puts the runs
 side by side: exploded graph nodes, calls stepped into, reports.
 
-`ctu_limit` in the [examples](examples/demo/README.md) calls into nine other
-files, and for one C++ file CTU loads at most eight by default
-(`ctu-import-cpp-threshold`). With 1, 4 or 8 the analyzer reports nothing. With
-9 it steps into the ninth file and finds the division by zero behind it:
+`ipa` decides which calls the analyzer steps into. On `av_strndup`, `none`
+steps into no call: the analyzer no longer knows how much `av_realloc`
+allocated, and the `memcpy` overflow is gone. Every other value finds it:
 
-![Compare values of ctu-import-cpp-threshold on ctu_limit: no report with 1, 4 and 8, a division by zero with 9](docs/images/compare-values.png)
+![Compare values of ipa on av_strndup: none has 194 fewer nodes, steps into no call and loses the memcpy overflow; basic-inlining, inlining, dynamic and dynamic-bifurcate, the current value, all report it](docs/images/compare-values.png)
 
 The **Exploded graph** tab names the call that was left out and the option that
 changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
 The same comparison runs on a whole TU, or, opt-in and bounded, on TUs of the
 project, to see what a strategy (CTU, inlining, budgets, a checker preset) does
-to the reports. `ipa=none` on FFmpeg's `af_arnndn.c` loses five of its six
-reports:
+to the reports. `ipa=none` on `libavfilter/af_arnndn.c` loses five of its six
+reports, and the budget cuts 19 more functions short:
 
-![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports](docs/images/compare-tu.png)
+![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports and 19 more functions are cut short by the budget; basic-inlining and inlining match the baseline dynamic-bifurcate](docs/images/compare-tu.png)
 
 More in [Compare values](docs/features.md#compare-values).
 
@@ -154,6 +168,9 @@ More in [Compare values](docs/features.md#compare-values).
   of your choice; its tools, sessions and command line
 * [tools/compile-db](tools/compile-db/README.md): the compile command
   transformer and its rules
+* [The demo project](examples/demo/README.md): small C and C++ files with known
+  analyzer findings: CTU, loops, Z3, taint and the C++ the analyzer stops
+  short on
 * [What the analyzer misses on C++](docs/cxx-gaps.md): exceptions, loops,
   containers, CTU imports and dropped reports, and how each one shows
 * [Debug checker coverage](docs/debug-checkers.md): how each `debug.*` checker is

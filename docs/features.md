@@ -64,21 +64,21 @@ panel before anything is open), or *Analyze ▾ → Analyze TU* in the panel's h
 while it shows a function, runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
 every function, no exploded graph), and the panel opens on the **Reports** tab:
 each report with its location, its function, its checker and its bug path. The
-header counts them (*3 reports in 15 functions*), and the Problems view gets
+header counts them (*8 reports in 44 functions*), and the Problems view gets
 them too. *Open Translation Unit from compile_commands.json…* opens a TU this
 way.
 
-![VS Code with gzread.c open: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](images/analyze-buttons.png)
+![VS Code with FFmpeg's libavutil/mem.c open at av_strndup: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](images/analyze-buttons.png)
 
-![Reports of gzread.c with the Security preset: an overflow in gz_read, inlined into gzgetc_, a division by zero in gzfread and an out of bound access in gzungetc; the side pane has the bug path and Inspect gzgetc_](images/tu-reports.png)
+![Reports of FFmpeg's mem.c with the Security preset: eight, among them a memcpy overflow in av_strndup and out of bound accesses in fill16, fill24 and fill32, inlined into av_memcpy_backptr; the side pane has the bug path of the overflow and Inspect av_strndup; under the table, av_memcpy_backptr is cut short by the block visit limit](images/tu-reports.png)
 
 *Inspect* (or a double-click on the row) opens the function in the Inspector
 with that report selected: its CFG, liveness and dominators, and the exploded
 graph [on request](#exploded-graph). It opens the function the analysis
 *starts* in. A bug inside a function clang inlined is reported in the callee,
 but the callee is not analyzed again on its own, so its own analysis would not
-find the path: *gz_read ← gzgetc_* says the bug is in `gz_read`, reached from
-`gzgetc_`, and *Inspect* opens `gzgetc_`.
+find the path: *fill16 ← av_memcpy_backptr* says the bug is in `fill16`,
+reached from `av_memcpy_backptr`, and *Inspect* opens `av_memcpy_backptr`.
 
 A message over 40 words or 300 characters is folded to its first sentence, with
 *more* to show the rest and *less* to fold it again: in the table, in the side
@@ -353,7 +353,7 @@ The side panel has a legend for the view on screen:
 If clang crashes while it prints a tree (clang 18 does on the dominators of
 zlib's `inflate`), the tab shows what was printed and says it is incomplete.
 
-![Dominator tree of updatewindow with block B9 selected](images/dominators.png)
+![Dominator tree of av_strndup in FFmpeg's mem.c with block B3 selected, its elements in the side pane](images/dominators.png)
 
 #### Data dependencies
 
@@ -477,7 +477,7 @@ analyzer inlined:
   checker or the engine evaluated it). The filter keeps the inlined ones, the
   ones that were not, or the ones CTU brought in.
 
-![Exploded graph of delete_without_virtual_dtor: operator new is not inlined, Square::Square() is, with Polygon::Polygon() inside it](images/inlined-calls.png)
+![Exploded graph of av_strndup in FFmpeg's mem.c: av_realloc is inlined, a green box labelled av_realloc() · mem.c:157, with its CallEnter node selected and the call stack in the side pane; under Calls, memchr and realloc are not inlined, with the reason, and memcpy is modeled](images/inlined-calls.png)
 
 One call can be both. With CTU, a callee in another file that is larger than
 `ipa-always-inline-size` is evaluated conservatively in the first phase and
@@ -1025,13 +1025,19 @@ value, else clang's default) is marked *current*. A value clang rejects shows
 its error. *Use for this file* saves a value and re-runs.
 Nothing is saved until then.
 
+`ipa` on `av_strndup` of FFmpeg's `libavutil/mem.c` (clang 18, the *Security*
+preset), with every value: `none` steps into no call, so the analyzer no
+longer knows how much `av_realloc` allocated, and the `memcpy` overflow is
+gone; every other value finds it. The checkers of the runs are folded behind
+their count above the table. *Reports that differ from the current value*
+names the report each value adds or loses.
+
+![Compare values of ipa on av_strndup: none has 194 fewer nodes, steps into no call and loses the memcpy overflow; basic-inlining, inlining, dynamic and dynamic-bifurcate, the current value, all report it](images/compare-values.png)
+
 `ctu-import-cpp-threshold` on `ctu_limit` of the demo (`src/ctu_limit.cpp`),
 with the values 1, 4, 8 and 9: the function calls into nine other files, the
 default is 8, and only 9 gets the analyzer into the ninth file and to the
-division by zero behind it. *Reports that differ from the current value* names
-the report each value adds or loses.
-
-![Compare values of ctu-import-cpp-threshold on ctu_limit: no report with 1, 4 and 8, a division by zero with 9](images/compare-values.png)
+division by zero behind it.
 
 `-analyzer-max-loop` on `after_loop` of the demo (`src/gaps.cpp`), with 4, 8
 and 11: the loop head is entered 11 times, so 4 and 8 drop the path there, and
@@ -1075,8 +1081,8 @@ or the node budget, `max-nodes`), and the functions cut short by another limit
 than in the baseline. A higher loop limit can cut *more* functions short: paths
 go further around loops and use more nodes, so the node budget runs out where
 the loop limit stopped them before (`config_input` of FFmpeg's `af_afftdn.c`
-at `-analyzer-max-loop 8`). The TU's checkers are folded behind their count
-above the table; for
+at `-analyzer-max-loop 8`). The TU's checkers are above the table, folded
+behind their count when there are more than six; for
 the project, *TUs that differ* lists the TUs where some value changes
 something, most changes first, a click opens the TU's reports. *Use for this
 file* (TU) or *Use for the project* (project, saved in the project defaults:
@@ -1090,12 +1096,13 @@ returns:
 
 ![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports and 19 more functions hit the budget; basic-inlining and inlining match the baseline dynamic-bifurcate](images/compare-tu.png)
 
-The checker presets on a sample of 16 TUs of FFmpeg's `libavfilter` and
-`libavcodec`, after *Analyze Project*: the 16 baselines come from the saved
-reports, so it is 32 runs, 34 s on 4 CPUs. *Clang defaults* matches the saved
-checkers; *Security* adds 21 reports and drops 3, mostly in `af_arnndn.c`:
+The checker presets *Clang defaults* and *Security* on *a sample of 50 TUs
+across the project* of FFmpeg 7.1 (2,119 TUs): no TU of the sample had a saved
+run, so each baseline is a run too, 150 runs in 48 s on 4 CPUs. *Clang
+defaults* gives the same reports as the TUs' own checkers; *Security* adds 6
+reports and drops 1, in three TUs:
 
-![Compare values on the project: checker presets on 16 TUs, Security gives 31 reports (+21 −3), and the three TUs that differ](images/compare-project.png)
+![Compare values on the project: the checker presets on a sample of 50 TUs of FFmpeg, Security gives 22 reports (+6 −1), and the three TUs that differ: atrac3plus.c, h264_cabac.c and asrc_sinc.c](images/compare-project.png)
 
 Each TU or project comparison is kept in `.vscode/csa-inspector-compare.json`
 (the last ten), and the [agent](agent.md#the-tools) reads it with its
