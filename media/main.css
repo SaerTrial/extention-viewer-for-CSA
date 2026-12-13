@@ -308,6 +308,10 @@ button.icon { padding: 2px 6px; }
 .cmp-table tr.cur td { font-weight: 600; }
 .cmp .add { color: #4caf50; }
 .cmp .del { color: #ef5350; }
+.cmp-scope { display: inline-flex; gap: 4px; align-items: center; }
+.cmp-scope button.on { box-shadow: inset 0 0 0 1px var(--vscode-focusBorder, #1e6fd9); color: var(--vscode-textLink-foreground); font-weight: 600; }
+.cmp-diff { margin: 4px 0; }
+.cmp-diff .link { cursor: pointer; }
 
 /* ---- Notes ---- */
 .graph-wrap g.note-badge circle { fill: #00897b; stroke: #fff; stroke-width: 1.5px; }

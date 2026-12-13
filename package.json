@@ -360,6 +360,12 @@
           "default": 0,
           "description": "How many clang processes Analyze Project runs at once. 0: one per CPU of the machine that runs the analysis (the SSH host under Remote-SSH)."
         },
+        "csaInspector.compareMaxRuns": {
+          "type": "number",
+          "default": 200,
+          "minimum": 1,
+          "description": "The most clang runs a comparison of option values on the project (Options tab, Compare values, Project) may take: each value is a whole-TU run of each file chosen, and a file's baseline is one more unless its saved run is up to date. Past it, the comparison asks for fewer TUs or values."
+        },
         "csaInspector.agent.baseUrl": {
           "type": "string",
           "default": "",

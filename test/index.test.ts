@@ -12,6 +12,7 @@ import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectI
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
 import { checkerPresets, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
 import { crashReport, functionInProgress, runFailure } from '../src/runFailure';
+import { cleanValues, compareScope, reportDiff, describeRow, keepComparison, loadComparisons, planCompare, sampleFiles, MAX_KEPT } from '../src/scopeCompare';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
 const EXTDEF = process.env.CSA_EXTDEF || 'clang-extdef-mapping';
@@ -373,6 +374,186 @@ describe('a whole-TU run that ends early', () => {
     } finally {
       exit.dispose();
     }
+  });
+});
+
+describe('compare strategies on a TU and on the project', () => {
+  let dir: string;
+  let r: ClangRunner;
+  // With the default -analyzer-max-loop 4 the loop drops the path before the division by zero.
+  const loop = [
+    'int eight(void) {',
+    '  int sum = 0;',
+    '  for (int i = 0; i < 8; ++i)',
+    '    sum += i;',
+    '  return 100 / (sum - 28);',
+    '}',
+    'int quiet(int x) { return x + 1; }',
+    '',
+  ].join('\n');
+  const plain = 'int divide(int x) { return x / 0; }\n';
+  const at = (f: string) => path.join(dir, f);
+  let runs: string[];
+  const runTu = async (file: string, value: string | undefined) => {
+    runs.push(`${path.basename(file)}:${value ?? 'base'}`);
+    const fo = value === undefined ? NO_OPTIONS : { ...NO_OPTIONS, analyzerConfig: { '-analyzer-max-loop': value } };
+    const t0 = Date.now();
+    const res = await r.analyzeTu(file, fo, ['debug.Stats']);
+    const reports = tuReports(res.stderr, res.plist);
+    return tuResultOf({ file, run: res, reports, checkers: ['core'], key: value ?? 'base', timeMs: Date.now() - t0 });
+  };
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-cmp-test-'));
+    fs.writeFileSync(at('loop.c'), loop);
+    fs.writeFileSync(at('plain.c'), plain);
+    fs.writeFileSync(
+      at('compile_commands.json'),
+      JSON.stringify(['loop.c', 'plain.c'].map((f) => ({ directory: dir, file: f, arguments: ['cc', '-c', f] }))),
+    );
+    r = new ClangRunner({ clangPath: CLANG, extraArgs: [], pathCheckers: ['core'], compileCommands: at('compile_commands.json'), workspaceRoots: [dir], timeoutMs: 60_000 });
+  });
+  after(() => {
+    r.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('lines up a whole TU per value against its baseline', async () => {
+    runs = [];
+    const res = await compareScope({
+      scope: 'tu',
+      option: '-analyzer-max-loop',
+      values: ['4', '9', ' 9 '],
+      files: [at('loop.c')],
+      root: dir,
+      effective: () => '4',
+      savedBaseline: () => undefined,
+      runTu,
+      jobs: 2,
+    });
+    // 4 is what the file runs with: the baseline, not a run of its own.
+    assert.deepEqual(runs.sort(), ['loop.c:9', 'loop.c:base']);
+    assert.equal(res.file, 'loop.c');
+    assert.deepEqual(res.rows.map((x) => [x.value, x.baseline]), [['4', true], ['9', false]]);
+    const [base, nine] = res.rows;
+    assert.equal(base.reports, 0);
+    assert.equal(base.functions, 2);
+    assert.equal(base.budgetHit, 1, 'the loop is cut short');
+    assert.equal(nine.reports, 1);
+    assert.equal(nine.addedCount, 1);
+    assert.equal(nine.added[0].checker, 'core.DivideZero');
+    assert.equal(nine.added[0].file, 'loop.c');
+    assert.equal(nine.added[0].line, 5);
+    assert.equal(nine.added[0].function, 'eight');
+    assert.deepEqual(nine.noLongerCut, ['loop.c: eight']);
+    assert.equal(nine.budgetHit, 0);
+    assert.ok(base.totalBlocks! > 0 && nine.unreachableBlocks! <= base.unreachableBlocks!, `${base.unreachableBlocks} → ${nine.unreachableBlocks}`);
+    assert.equal(res.runs, 2);
+    assert.match(describeRow(nine), /^9: 1 report\(s\) \(\+1 −0\), 0 cut short \(\+0 −1\)/);
+  });
+
+  it('compares the project, reuses saved baselines, and lists the TUs that differ', async () => {
+    runs = [];
+    const files = [at('loop.c'), at('plain.c')];
+    const saved = new Map<string, TuResult>();
+    const first = await compareScope({
+      scope: 'project',
+      option: '-analyzer-max-loop',
+      values: ['9'],
+      files,
+      root: dir,
+      effective: () => '4',
+      savedBaseline: () => undefined,
+      onBaseline: (f, x) => saved.set(f, x),
+      runTu,
+      jobs: 4,
+    });
+    assert.equal(first.runs, 4);
+    assert.equal(saved.size, 2, 'the baselines that ran are handed back to be saved');
+    assert.deepEqual(first.files.sort(), ['loop.c', 'plain.c']);
+    assert.equal(first.rows[0].reports, 1, 'the division in plain.c');
+    assert.equal(first.rows[1].reports, 2);
+    // Only loop.c changes; plain.c reports the same either way.
+    assert.deepEqual(first.diffs.map((d) => [d.tu, d.baseline.reports, d.values[0].reports, d.values[0].added]), [['loop.c', 0, 1, 1]]);
+
+    // The plan before a run: saved baselines cost nothing, a value a file already has neither.
+    const plan = planCompare({ option: '-analyzer-max-loop', values: ['9', '4'], files, effective: () => '4', savedBaseline: (f) => saved.get(f), jobs: 2 });
+    assert.deepEqual([plan.baselineRuns, plan.valueRuns, plan.runs], [0, 2, 2]);
+    assert.ok(plan.estimateMs !== undefined);
+
+    runs = [];
+    const second = await compareScope({
+      scope: 'project',
+      option: '-analyzer-max-loop',
+      values: ['9'],
+      files,
+      root: dir,
+      effective: (f) => (f.endsWith('plain.c') ? '9' : '4'),
+      savedBaseline: (f) => saved.get(f),
+      runTu,
+      jobs: 4,
+    });
+    // plain.c runs with 9 already: its baseline is its row for 9.
+    assert.deepEqual(runs, ['loop.c:9']);
+    assert.equal(second.baselineSaved, 2);
+    assert.equal(second.rows[0].value, 'saved', 'the files run with different values');
+    assert.equal(second.rows[1].reused, 1);
+    assert.equal(second.rows[1].addedCount, 1);
+  });
+
+  it('counts a TU without functions as none analyzed, not unknown', async () => {
+    fs.writeFileSync(at('decl.c'), 'int only_declared(int);\n');
+    const x = await runTu(at('decl.c'), undefined);
+    assert.equal(x.error, undefined);
+    assert.deepEqual([x.functions, x.budgetHit, x.blocks], [0, [], { total: 0, unreachable: 0 }]);
+  });
+
+  it('lines up only the TUs done with every value when stopped', async () => {
+    const abort = new AbortController();
+    runs = [];
+    const res = await compareScope({
+      scope: 'project',
+      option: '-analyzer-max-loop',
+      values: ['9'],
+      files: [at('loop.c'), at('plain.c')],
+      root: dir,
+      effective: () => '4',
+      savedBaseline: () => undefined,
+      runTu: async (f, v) => {
+        const x = await runTu(f, v);
+        abort.abort();
+        return x;
+      },
+      jobs: 1,
+      signal: abort.signal,
+    });
+    assert.equal(res.stopped, true);
+    assert.deepEqual(res.files, []);
+    assert.equal(res.planned, 2);
+  });
+
+  it('keeps the last comparisons', async () => {
+    const res = await compareScope({ scope: 'tu', option: 'x', values: [], files: [], root: dir, effective: () => undefined, savedBaseline: () => undefined, runTu, jobs: 1 });
+    for (let i = 0; i < MAX_KEPT + 2; i++) {
+      keepComparison(dir, { ...res, option: `o${i}` });
+    }
+    const kept = loadComparisons(dir).comparisons;
+    assert.equal(kept.length, MAX_KEPT);
+    assert.equal(kept[0].option, `o${MAX_KEPT + 1}`, 'newest first');
+  });
+
+  it('diffs reports as multisets, so the counts add up', () => {
+    const rep = (line: number, column = 1) => ({ checker: 'c', file: 'a.c', line, column, message: 'm', severity: 'warning' as const, path: [] });
+    const d = reportDiff([rep(1), rep(1), rep(2)], [rep(1), rep(1), rep(1), rep(3), rep(2, 5)]);
+    assert.deepEqual(d.added.map((x) => `${x.line}:${x.column}`), ['1:1', '3:1', '2:5']);
+    assert.deepEqual(d.removed.map((x) => `${x.line}:${x.column}`), ['2:1']);
+  });
+
+  it('samples TUs evenly and cleans values', () => {
+    const files = Array.from({ length: 10 }, (_, i) => `d${i}/f.c`);
+    assert.deepEqual(sampleFiles(files, 3), ['d1/f.c', 'd5/f.c', 'd8/f.c']);
+    assert.equal(sampleFiles(files, 20).length, 10);
+    assert.deepEqual(sampleFiles(files, 0), []);
+    assert.deepEqual(cleanValues([' a', 'a', '', 'b ']), ['a', 'b']);
   });
 });
 

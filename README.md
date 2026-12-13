@@ -129,6 +129,13 @@ files, and for one C++ file CTU loads at most eight by default
 
 The **Exploded graph** tab names the call that was left out and the option that
 changes it: [Calls that were not inlined](docs/features.md#calls-that-were-not-inlined).
+The same comparison runs on a whole TU, or, opt-in and bounded, on TUs of the
+project, to see what a strategy (CTU, inlining, budgets, a checker preset) does
+to the reports. `ipa=none` on FFmpeg's `af_arnndn.c` loses five of its six
+reports:
+
+![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports](docs/images/compare-tu.png)
+
 More in [Compare values](docs/features.md#compare-values).
 
 ## Documentation

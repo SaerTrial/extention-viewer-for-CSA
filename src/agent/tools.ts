@@ -11,6 +11,7 @@ import type { CallTarget, IndexedFunction, ProjectIndex } from '../projectIndex'
 import { runFailure } from '../runFailure';
 import type { TaintStep, TaintStepKind } from '../taint';
 import { isTaintConfigOption, readRulesFile, ruleProblem, splitQualified, taintConfigChecker, type TaintRule } from '../taintConfig';
+import { CHECKER_PRESET_OPTION, comparePath, coverageText, describeRow, loadComparisons, type ScopeCompareResult } from '../scopeCompare';
 import { reportsPath, sourceChanged, summarizeStore, type ReportStore, type TuResult } from '../tuReports';
 import type { ToolSpec } from './provider';
 
@@ -108,6 +109,7 @@ export type StepData =
   | { kind: 'taint_rule'; file: string; rulesFile: string; option: string; rule: TaintRule; change: 'added' | 'replaced' | 'unchanged'; applied: 'now' | 'already'; rules: TaintRule[]; others?: TaintRule['kind'][]; inEffect?: TaintRule['kind'] }
   | { kind: 'reports'; filter: ReportFilter; totals: { files: number; failed: number; reports: number; stale: number }; byChecker: [string, number][]; tus: TuRow[]; quiet: number; more: number }
   | { kind: 'tu'; tu: TuRow; saved: boolean; own?: string[] }
+  | { kind: 'comparison'; comparison: ScopeCompareResult; others: { option: string; scope: string; values: string[]; finishedAt: number }[] }
   | {
       kind: 'taint_graph';
       file: string;
@@ -1417,6 +1419,87 @@ const reportsTool: AgentTool = {
   },
 };
 
+/** How many reports added or removed the comparisons tool lists per value. */
+const COMPARE_REPORTS_LISTED = 25;
+
+const comparisonsTool: AgentTool = {
+  spec: {
+    type: 'function',
+    function: {
+      name: 'comparisons',
+      description:
+        "The comparisons of analysis strategies the user ran (Options tab, Compare values, on a whole TU or on the project), from .vscode/csa-inspector-compare.json, newest first: for each value of one option (or checker preset), whole-TU runs lined up against the files' saved options: reports added and removed (with location, checker, function), functions a budget cut short, CFG blocks reached, failures, clang time, and the TUs that differ most. Reads a file: cheap; runs nothing. Use it when the user asks what an option, CTU, inlining mode, node budget or checker preset changes, or which strategy to keep.",
+      parameters: {
+        type: 'object',
+        properties: {
+          option: { type: 'string', description: 'The newest comparison of this option ("max-nodes", "ipa", "-analyzer-max-loop", "checker preset"). Default: the newest comparison.' },
+        },
+      },
+    },
+  },
+  async run(args, ctx) {
+    const asked = str(args.option);
+    const all = loadComparisons(ctx.root).comparisons;
+    const saved = relPath(ctx.root, comparePath(ctx.root));
+    const name = (o: string) => (o === CHECKER_PRESET_OPTION ? 'checker preset' : o);
+    const c = asked ? all.find((x) => x.option === asked || name(x.option) === asked) : all[0];
+    if (!c) {
+      return failed(
+        'Comparisons',
+        asked ?? 'newest',
+        all.length
+          ? `no comparison of ${asked} is saved; there are comparisons of ${[...new Set(all.map((x) => name(x.option)))].join(', ')}.`
+          : `no comparison is saved yet (${saved}). Ask the user to run one: Options tab, Compare values, Whole TU or Project.`,
+      );
+    }
+    const where = c.scope === 'tu' ? `the whole TU of ${c.file}` : `${count(c.files.length, 'TU')} of the project${c.planned > c.files.length ? ` (of ${c.planned} planned)` : ''}`;
+    const lines = [
+      `Comparison of ${name(c.option)} on ${where}, finished ${when(c.finishedAt)}: ${count(c.runs, 'clang run')}, ${c.baselineSaved} baseline(s) from the saved reports${c.stopped ? '; stopped early, only TUs done with every value are counted' : ''}.`,
+      'The baseline is each TU with its own saved options; each other value overrides that option for every TU. Whole-TU runs: every function, no exploded graph.',
+      ...c.rows.map((r) => describeRow(r)),
+    ];
+    for (const r of c.rows.slice(1)) {
+      if (r.added.length || r.removed.length) {
+        lines.push('', `${r.value}: reports the baseline lacks (${r.addedCount}) and baseline reports gone (${r.removedCount}):`);
+        for (const x of r.added.slice(0, COMPARE_REPORTS_LISTED)) {
+          lines.push(`+ ${x.file}:${x.line}:${x.column} [${x.checker ?? '?'}] ${x.label.replace(/ \([^)]*\)$/, '')}${x.function ? ` (analyzed from ${x.function})` : ''}`);
+        }
+        for (const x of r.removed.slice(0, COMPARE_REPORTS_LISTED)) {
+          lines.push(`- ${x.file}:${x.line}:${x.column} [${x.checker ?? '?'}] ${x.label.replace(/ \([^)]*\)$/, '')}${x.function ? ` (analyzed from ${x.function})` : ''}`);
+        }
+        const more = r.addedCount + r.removedCount - Math.min(r.added.length, COMPARE_REPORTS_LISTED) - Math.min(r.removed.length, COMPARE_REPORTS_LISTED);
+        if (more > 0) {
+          lines.push(`… ${count(more, 'more')} not listed.`);
+        }
+      }
+      if (r.newlyCut.length || r.noLongerCut.length) {
+        lines.push(`${r.value}: newly cut short by a budget: ${r.newlyCut.slice(0, 15).join(', ') || 'none'}; no longer cut short: ${r.noLongerCut.slice(0, 15).join(', ') || 'none'}.`);
+      }
+    }
+    if (c.scope === 'project') {
+      lines.push('', c.diffs.length ? `TUs that differ (${c.diffs.length} of ${c.files.length}), most first:` : 'No TU differs between the values.');
+      for (const d of c.diffs.slice(0, 15)) {
+        lines.push(`${d.tu}: baseline ${d.baseline.reports}${d.baseline.error ? ' (failed)' : ''}; ` + d.values.map((v) => `${v.value} ${v.error ? 'failed' : `${v.reports} (+${v.added} −${v.removed})`}`).join('; '));
+      }
+    }
+    const others = all.filter((x) => x !== c).map((x) => ({ option: name(x.option), scope: x.scope, values: x.rows.map((r) => r.value), finishedAt: x.finishedAt }));
+    if (others.length) {
+      lines.push('', `Other saved comparisons: ${others.map((o) => `${o.option} on ${o.scope === 'tu' ? 'a TU' : 'the project'} (${when(o.finishedAt)})`).join(', ')}.`);
+    }
+    const best = c.rows.slice(1).sort((a, b) => b.addedCount - b.removedCount - (a.addedCount - a.removedCount))[0];
+    return {
+      ok: true,
+      text: clip(lines.join('\n')),
+      title: 'Comparison',
+      subtitle: `${name(c.option)} · ${c.scope === 'tu' ? c.file : count(c.files.length, 'TU')}`,
+      summary:
+        `${name(c.option)} on ${where}: baseline ${c.rows[0].value} ${count(c.rows[0].reports, 'report')}` +
+        (best ? `; ${best.value} gives ${best.reports} (+${best.addedCount} −${best.removedCount})${coverageText(best)}.` : '.'),
+      data: { kind: 'comparison', comparison: c, others },
+    };
+  },
+};
+
 const analyzeTuTool: AgentTool = {
   spec: {
     type: 'function',
@@ -1499,7 +1582,7 @@ const analyzeTuTool: AgentTool = {
   },
 };
 
-export const AGENT_TOOLS: AgentTool[] = [callGraph, findDefinition, runCheckers, crossCfg, taintGraph, addTaintRule, projectIndexTool, reportsTool, analyzeTuTool];
+export const AGENT_TOOLS: AgentTool[] = [callGraph, findDefinition, runCheckers, crossCfg, taintGraph, addTaintRule, projectIndexTool, reportsTool, analyzeTuTool, comparisonsTool];
 
 export function toolByName(name: string): AgentTool | undefined {
   return AGENT_TOOLS.find((t) => t.spec.function.name === name);

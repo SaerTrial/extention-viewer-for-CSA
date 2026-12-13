@@ -272,6 +272,8 @@ export interface TuResult {
   functions?: number;
   /** Of those, the ones whose exploration a budget cut short (debug.Stats). */
   budgetHit?: string[];
+  /** CFG blocks of those functions, and of them the ones the analysis never reached (debug.Stats). */
+  blocks?: { total: number; unreachable: number };
 }
 
 export interface ReportStore {
@@ -319,9 +321,18 @@ export function mtimeOf(file: string): number | undefined {
  * their own and which of them a budget cut short. `checkers` are the file's own,
  * without the debug ones every run adds.
  */
-export function tuResultOf(input: { file: string; run: RunEnd & { cwd: string }; reports: BugReport[]; checkers: string[]; key: string; timeMs: number }): TuResult {
+export function tuResultOf(input: {
+  file: string;
+  run: RunEnd & { cwd: string };
+  reports: BugReport[];
+  checkers: string[];
+  key: string;
+  timeMs: number;
+}): TuResult {
   const error = runFailure(input.run)?.message;
   const stats = parseStats(parseClangDiagnostics(input.run.stderr));
+  // debug.Stats ran and said nothing: the TU has no function of its own to analyze (zero, not unknown).
+  const statsRan = !error && !stats.length && !!input.run.args?.some((a) => a.startsWith('-analyzer-checker=') && a.split(/[=,]/).includes('debug.Stats'));
   return {
     analyzedAt: Date.now(),
     mtimeMs: mtimeOf(input.file) ?? 0,
@@ -332,7 +343,15 @@ export function tuResultOf(input: { file: string; run: RunEnd & { cwd: string };
     ...(error && !input.reports.length ? { error } : {}),
     reports: input.reports,
     cwd: input.run.cwd,
-    ...(stats.length ? { functions: stats.length, budgetHit: stats.filter((s) => s.budgetHit).map((s) => s.function) } : {}),
+    ...(stats.length
+      ? {
+          functions: stats.length,
+          budgetHit: stats.filter((s) => s.budgetHit).map((s) => s.function),
+          blocks: { total: stats.reduce((n, s) => n + s.totalBlocks, 0), unreachable: stats.reduce((n, s) => n + s.unreachableBlocks, 0) },
+        }
+      : statsRan
+        ? { functions: 0, budgetHit: [], blocks: { total: 0, unreachable: 0 } }
+        : {}),
   };
 }
 

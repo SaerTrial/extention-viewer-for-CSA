@@ -157,6 +157,7 @@ for the model and a step for you.
 | `add_taint_rule` | adds a source, propagation, sanitizer or sink to the rules the file's taint checker reads, and points it at them. Only when you ask for it | writes the rules file and `.vscode/csa-inspector.json` |
 | `project_index` | the project in numbers, the calls that go into another file, the calls with several candidates, the files clang could not index | the project call graph |
 | `reports` | the saved whole-TU runs of the files you analyzed (*Analyze This File*) or of the whole project (*Analyze Project*): each report with its location, checker, path notes, the function it is in and the function its analysis started in; each file with when it ran, whether it changed since, and the functions a budget cut short. Filtered by file or folder, checker or package, and function | reads `.vscode/csa-inspector-reports.json` |
+| `comparisons` | the comparisons of option values or checker presets you ran on a whole TU or on the project (Options tab, *Compare values*): each value against the baseline, the reports it adds and removes, the functions a budget cuts short, blocks reached, time, and the TUs that differ most. Runs nothing | reads `.vscode/csa-inspector-compare.json` |
 | `analyze_tu` | the analyzer on a whole file: every function, with the file's checkers or the ones given, no exploded graph. With the file's own checkers the run is saved, as *Analyze This File* saves it | `analyzeTu()` |
 
 The project call graph is brought up to date on the first tool that needs it:

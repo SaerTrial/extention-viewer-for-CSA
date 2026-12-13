@@ -63,6 +63,7 @@ binary.
 | `src/dataDeps.ts` | Data dependencies of a function: reaching definitions over the CFG, an edge from each definition to the statements that read it, and the statements that make an alias |
 | `src/runDiff.ts` | Summarizes a run and diffs it against the previous run of the same function (the change bar) |
 | `src/compare.ts` | *Compare values*: runs one function once per value of an option and lines the results up |
+| `src/scopeCompare.ts` | *Compare values* on a whole TU or on the project: plans the runs, runs every value on every TU (baselines from the saved reports when up to date), diffs reports as multisets, keeps the last comparisons in `.vscode/csa-inspector-compare.json` |
 | `src/notes.ts` | Notes on nodes: reads and writes `.vscode/csa-inspector-notes.json`, fingerprints CFG blocks and exploded graph nodes, places each note on the views on screen |
 | `src/egraphCalls.ts` | Calls in an exploded graph: the stack frame of every node, the call that entered each frame, which calls were not inlined, which bodies CTU imported |
 | `src/callGaps.ts` | Why a call was not inlined, and the option that changes it: names the callee from the call graph, looks it up in the CTU index, compares the two compile commands, reads CTU's import errors |
@@ -273,6 +274,19 @@ number of CPUs, at most 8), with the same checkers plus `debug.Stats` and
 labels, and the dot file is deleted; `debug.Stats` gives the budget and blocks not
 reached; `analysisTimeMs()` reads the path exploration time from clang's timer
 table. Nothing is saved until the user picks *Use for this file*.
+
+On a whole TU or on the project, `compareOnScope()` (extension.ts) hands
+`compareScope()` how to run a TU (`analyzeTu()` with `debug.Stats`, the option
+set in `analyzerConfig`, or a preset's checkers), the value each file has now
+(its saved one, else clang's default from one `debug.ConfigDumper` run), and
+the saved run of each file when `upToDate()` and it has block counts. For the
+project, `planCompare()` counts the runs of each choice of TUs first, and
+`sampleFiles()` spreads a sample over the sorted list. Runs go through
+`eachParallel()`; a TU is lined up only when its baseline and every value are
+done, so a stopped comparison never counts half a TU as a change.
+`reportDiff()` compares reports by checker, file, line, column and message, as
+multisets. `TuResult.blocks` (new) keeps the CFG blocks `debug.Stats` counted;
+a TU whose `debug.Stats` printed nothing has none, not unknown.
 
 ### Notes
 
@@ -804,6 +818,7 @@ Host → webview:
 | `debugRunning`, `debugResult` | a one-off debug checker run from the Debug checkers tab |
 | `configDump` | `debug.ConfigDumper` output |
 | `compareProgress`, `compareResult` | a *Compare values* run: runs done so far, then the `CompareResult` |
+| `scopeCompareProgress`, `scopeCompareResult` | a comparison on a whole TU or on the project: runs done (with the plan), then the `ScopeCompareResult` or an `error` |
 | `z3Running`, `z3Result` | *Check with Z3* on a report node: clang is running, then the `Z3Check` (verdict, and the warning in each run) |
 | `solverRunning`, `solverResult` | *Compare* in the *Constraint solver* panel: clang is running with the other solver, then the `SolverComparison`, or `error`, or `cancelled` |
 | `notes` | every note, placed on the views on screen, after a change |
@@ -826,7 +841,7 @@ CSA Reports view), `egraphOnce` (re-run the function on screen with its exploded
 `exportSetup` (scope and the form's set), `importSetup`, `openOptionsJson`, `buildCtu`, `runDebugChecker`, `configDump`,
 `setClang` (a clang or LLVM folder to check and save; the one in use: check it again; empty: find one again), `browseClang`, `reloadWindow`,
 `setTrim`, `setPathCheckers` (`scope: 'defaults'`: the project defaults, and the file's own list goes), `copyExprInspectionSnippet`,
-`compareOption` (option and values to compare), `z3check` (the report node to ask clang's Z3 about),
+`compareOption` (option, values, and `scope`: function, tu or project), `stopCompare`, `useCompareValue` (a value of a TU or project comparison, for the file or the project), `openCompareTu` (a TU or report of a comparison), `z3check` (the report node to ask clang's Z3 about),
 `compareSolvers` (explore the function on screen with the other solver), `cancelSolvers`, `setSolver` (the solver to save for this file
 and re-run with; `compare`: compare again after it), `setFileOption` (save one value
 for this file and re-run), `setFileOptions` (several values at once), `addNote` (view, node, text), `editNote` (an empty

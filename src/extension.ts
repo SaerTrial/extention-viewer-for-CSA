@@ -20,6 +20,7 @@ import { noteAgentScope, onAgentMessage, registerAgent } from './agentCommands';
 import { Analysis, AnalysisContext, EGRAPH_MAX_BYTES, analyze, solverOfRun, statsFor } from './analysis';
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
+import { CHECKER_PRESET_OPTION, cleanValues, compareScope, describeRow, keepComparison, planCompare, sampleFiles, type ScopeCompareResult } from './scopeCompare';
 import { buildCtuIndex } from './ctu';
 import { IndexedFunction, ProjectIndex, buildProjectIndex, readProjectIndex } from './projectIndex';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
@@ -42,6 +43,7 @@ import {
   loadOptions,
   makeSetup,
   mergeOptionSets,
+  flagOption,
   optionText,
   optionsPath,
   parseAnalyzerConfigHelp,
@@ -1785,6 +1787,254 @@ async function compareOption(option: string, values: string[]) {
   }
 }
 
+/** A whole-TU or project comparison running now: Cancel in the panel stops it. */
+let scopeAbort: AbortController | undefined;
+
+/** The checkers of a preset of this clang, with the debug checkers the file has chosen. */
+async function presetCheckers(id: string, fo: FileOptions, file: string): Promise<string[] | undefined> {
+  const preset = (await getCheckerCatalog()).presets.find((p) => p.id === id);
+  if (!preset) {
+    return undefined;
+  }
+  const own = (fo.checkers ?? readConfig(file).pathCheckers).filter((c) => c.startsWith('debug.'));
+  return [...new Set([...preset.checkers, ...own])];
+}
+
+/** A file's options with `option` set to `value` (a checker preset: its checkers). */
+async function withValue(fo: FileOptions, file: string, option: string, value: string): Promise<FileOptions> {
+  if (option === CHECKER_PRESET_OPTION) {
+    return { ...fo, checkers: (await presetCheckers(value, fo, file)) ?? fo.checkers };
+  }
+  return { ...fo, analyzerConfig: { ...fo.analyzerConfig, [option]: value } };
+}
+
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+
+/**
+ * Options tab, "Compare values" on a whole TU or on the project: each value is a
+ * whole-TU run (every function, no exploded graph) of each file, lined up with the
+ * files' runs with their saved options. A project comparison asks which TUs, says
+ * how many runs that is, and refuses past csaInspector.compareMaxRuns.
+ */
+async function compareOnScope(scope: 'tu' | 'project', option: string, rawValues: string[]) {
+  const panel = InspectorPanel.current;
+  if (!panel || compareRunning) {
+    return;
+  }
+  const fail = (error: string) => panel.send({ type: 'scopeCompareResult', error });
+  const values = cleanValues(rawValues);
+  if (!values.length) {
+    fail('Choose at least one value.');
+    return;
+  }
+  const active = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const cfg = readConfig(active);
+  let files: string[];
+  let root: string | undefined;
+  if (scope === 'tu') {
+    if (!last) {
+      fail('Open a file first: a TU comparison runs every function of it.');
+      return;
+    }
+    files = [last.uri.fsPath];
+    root = rootFor(files[0]) ?? path.dirname(files[0]);
+  } else {
+    const cc = findCompileCommands(cfg);
+    if (!cc) {
+      fail('No compile_commands.json: a project comparison runs the TUs listed there.');
+      await noCompileDb();
+      return;
+    }
+    root = rootFor(cc) ?? path.dirname(cc);
+    files = [...new Set(readCompileCommands(cc).map((e) => path.resolve(e.directory, e.file)))].filter((f) => SOURCE_FILE.test(f));
+    if (!files.length) {
+      fail(`${cc} lists no C, C++ or Objective-C source.`);
+      return;
+    }
+  }
+  const extra = ['debug.Stats'];
+  const store = loadReports(root);
+  const keyOf = (f: string) => {
+    const fo = fileOptionsFor(f);
+    return tuRunKey(f, { base: fo.checkers ?? readConfig(f).pathCheckers, extra }, fo);
+  };
+  // A saved run is the baseline only with its CFG block counts: the values' runs have them.
+  const savedBaseline = (f: string) => {
+    const r = store.files[fileKey(root!, f)];
+    return r && r.blocks && upToDate(r, sourceMtime(f), keyOf(f)) ? r : undefined;
+  };
+
+  // What each file runs with now: its saved value, else clang's default (debug.ConfigDumper, once).
+  let clangDefault: string | undefined;
+  if (option !== CHECKER_PRESET_OPTION) {
+    const fo0 = fileOptionsFor(files[0]);
+    const { [option]: _own, ...others } = fo0.analyzerConfig;
+    const dump = await getRunner(files[0]).runDebugChecker(files[0], 'debug.ConfigDumper', undefined, { ...fo0, analyzerConfig: others });
+    clangDefault = parseConfigDump(dump.stdout + '\n' + dump.stderr)[option] ?? flagOption(option)?.defaultValue;
+  }
+  const presets = option === CHECKER_PRESET_OPTION ? (await getCheckerCatalog()).presets : [];
+  const effective = (f: string): string | undefined => {
+    const fo = fileOptionsFor(f);
+    if (option === CHECKER_PRESET_OPTION) {
+      const mine = (fo.checkers ?? readConfig(f).pathCheckers).filter((c) => !c.startsWith('debug.'));
+      return presets.find((p) => sameSet(p.checkers, mine))?.id;
+    }
+    return fo.analyzerConfig[option] ?? clangDefault;
+  };
+
+  const jobs = jobsFor();
+  const maxRuns = Math.max(1, settings().get<number>('compareMaxRuns', 200));
+  const plan = (fs2: string[]) => planCompare({ option, values, files: fs2, effective, savedBaseline, jobs });
+  const minutes = (ms?: number) => (ms === undefined ? 'time unknown' : ms < 60_000 ? `about ${Math.max(1, Math.round(ms / 1000))} s` : `about ${Math.round(ms / 60_000)} min`);
+  const planText = (p: ReturnType<typeof plan>) =>
+    `${p.runs} clang run${p.runs === 1 ? '' : 's'}${p.baselineRuns < p.files ? ` (${p.files - p.baselineRuns} baseline${p.files - p.baselineRuns === 1 ? '' : 's'} saved)` : ''}, ${minutes(p.estimateMs)}`;
+
+  if (scope === 'project') {
+    const folder = active ? path.dirname(active) : undefined;
+    const under = folder ? files.filter((f) => f.startsWith(folder + path.sep)) : [];
+    const saved = files.filter((f) => store.files[fileKey(root!, f)]);
+    // As many TUs as fit the limit with every value, spread over the project.
+    const perFile = values.length + 1;
+    const sampleN = Math.max(1, Math.min(files.length, Math.floor(maxRuns / perFile), 50));
+    const sample = sampleFiles(files, sampleN);
+    type Pick = vscode.QuickPickItem & { files: string[] };
+    const cands: Omit<Pick, 'description'>[] = [
+      ...(under.length && under.length < files.length ? [{ label: `TUs under ${path.relative(root, folder!) || '.'} (${under.length})`, files: under }] : []),
+      ...(sample.length < files.length ? [{ label: `A sample of ${sample.length} TUs across the project`, files: sample }] : []),
+      ...(saved.length && saved.length < files.length ? [{ label: `TUs with saved reports (${saved.length})`, files: saved }] : []),
+      { label: `Every TU (${files.length})`, files },
+    ];
+    const items: Pick[] = cands.map((c) => {
+      const p = plan(c.files);
+      return { ...c, description: planText(p) + (p.runs > maxRuns ? ` · over the limit of ${maxRuns}` : '') };
+    });
+    const pick = await vscode.window.showQuickPick(items, {
+      placeHolder: `Compare ${optionLabel(option)} = ${values.join(', ')} on which TUs? Each value is a whole-TU run of each file, ${jobs} at a time.`,
+    });
+    if (!pick) {
+      fail('');
+      return;
+    }
+    const p = plan(pick.files);
+    if (p.runs > maxRuns) {
+      fail(`${pick.label}: ${planText(p)}, more than csaInspector.compareMaxRuns (${maxRuns}). Pick fewer TUs, fewer values, or raise the setting.`);
+      return;
+    }
+    files = pick.files;
+  }
+
+  const p = plan(files);
+  const label = scope === 'tu' ? path.basename(files[0]) : `${files.length} TU${files.length === 1 ? '' : 's'}`;
+  compareRunning = true;
+  scopeAbort = new AbortController();
+  const abort = scopeAbort;
+  const fresh: Record<string, TuResult> = {};
+  const checkersNote =
+    option === CHECKER_PRESET_OPTION ? undefined : `each file's own checkers${scope === 'tu' ? `: ${(fileOptionsFor(files[0]).checkers ?? cfg.pathCheckers).join(', ')}` : ''}`;
+  let result: ScopeCompareResult | undefined;
+  try {
+    panel.send({ type: 'scopeCompareProgress', done: 0, total: p.runs, label, plan: planText(p) });
+    output.appendLine(`[compare ${label}] ${optionLabel(option)}: ${values.join(', ')}; ${planText(p)}`);
+    const run = () =>
+      compareScope({
+        scope,
+        option,
+        values,
+        files,
+        root: root!,
+        effective,
+        savedBaseline,
+        jobs,
+        signal: abort.signal,
+        checkersNote,
+        onBaseline: (f, r) => {
+          fresh[fileKey(root!, f)] = r;
+        },
+        runTu: async (f, value, signal) => {
+          const fo = fileOptionsFor(f);
+          const runFo = value === undefined ? fo : await withValue(fo, f, option, value);
+          const start = Date.now();
+          const res = await getRunner(f).analyzeTu(f, runFo, extra, signal);
+          if (res.aborted || signal?.aborted) {
+            return undefined;
+          }
+          const reports = tuReports(res.stderr, res.plist);
+          const checkers = { base: runFo.checkers ?? readConfig(f).pathCheckers, extra };
+          const r = tuResult(f, res, reports, checkers, runFo, Date.now() - start);
+          output.appendLine(
+            `[compare ${path.relative(root!, f)}] ${value === undefined ? 'baseline' : optionLabel(option) + '=' + value}: ${r.error ? 'failed: ' + r.error : `${reports.length} report(s)`}, ${((Date.now() - start) / 1000).toFixed(1)} s`,
+          );
+          return r;
+        },
+        onProgress: (done, total, f) => panel.send({ type: 'scopeCompareProgress', done, total, label, file: path.relative(root!, f) }),
+      });
+    result =
+      scope === 'project'
+        ? await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: `CSA Inspector: comparing ${optionLabel(option)} on ${label}`, cancellable: true },
+            async (_progress, token) => {
+              token.onCancellationRequested(() => abort.abort());
+              return run();
+            },
+          )
+        : await run();
+    for (const row of result.rows) {
+      output.appendLine(`[compare ${label}] ${describeRow(row)}`);
+    }
+    try {
+      keepComparison(root, result);
+    } catch (e) {
+      output.appendLine(`Could not keep the comparison: ${(e as Error).message}`);
+    }
+    panel.send({ type: 'scopeCompareResult', result });
+  } catch (e) {
+    fail((e as Error).message);
+  } finally {
+    // Baselines that were run are the files' saved runs now: Analyze Project and the next comparison skip them.
+    if (Object.keys(fresh).length) {
+      const now = loadReports(root);
+      Object.assign(now.files, fresh);
+      saveReports(root, now);
+      reportsProvider?.refresh();
+    }
+    compareRunning = false;
+    scopeAbort = undefined;
+  }
+}
+
+/** The name of an option as the panel shows it. */
+function optionLabel(option: string): string {
+  return option === CHECKER_PRESET_OPTION ? 'checker preset' : option;
+}
+
+/** "Use for the project": save a value of a comparison in the project defaults (a preset: its checkers). */
+async function setDefaultOption(option: string, value: string) {
+  const file = last?.uri.fsPath;
+  const root = file ? rootFor(file) : undefined;
+  if (!file || !root) {
+    vscode.window.showWarningMessage('CSA Inspector: open a folder to save analyzer options.');
+    return;
+  }
+  const opts = safeLoadOptions(root);
+  const d: OptionSet = { ...(opts.defaults ?? {}) };
+  if (option === CHECKER_PRESET_OPTION) {
+    const checkers = await presetCheckers(value, fileOptionsFor(file), file);
+    if (!checkers) {
+      return;
+    }
+    d.checkers = checkers;
+  } else {
+    d.analyzerConfig = { ...(d.analyzerConfig ?? {}), [option]: value };
+  }
+  const cleaned = cleanOptionSet(d);
+  if (cleaned) {
+    opts.defaults = cleaned;
+  }
+  saveOptions(root, opts);
+  vscode.window.showInformationMessage(`CSA Inspector: ${option === CHECKER_PRESET_OPTION ? `checker preset ${value}` : optionText(option, value)} saved in the project defaults. A file's own options still win.`);
+  InspectorPanel.current?.setOptions(await optionsModel(file));
+}
+
 /** Set one analyzer-config option for the current file and re-run. */
 async function setFileOptions(values: Record<string, string>, tab?: string) {
   if (!last) {
@@ -2523,7 +2773,12 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     cancelInspection();
     if (msg.type === 'closed') {
       solverRun?.abort();
+      scopeAbort?.abort();
     }
+    return;
+  }
+  if (msg.type === 'stopCompare') {
+    scopeAbort?.abort();
     return;
   }
   if (msg.type.startsWith('agent')) {
@@ -2728,9 +2983,46 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       break;
     case 'compareOption':
       if (typeof msg.option === 'string' && Array.isArray(msg.values)) {
-        await compareOption(msg.option, (msg.values as unknown[]).map(String));
+        const values = (msg.values as unknown[]).map(String);
+        if (msg.scope === 'tu' || msg.scope === 'project') {
+          await compareOnScope(msg.scope, msg.option, values);
+        } else {
+          await compareOption(msg.option, values);
+        }
       }
       break;
+    case 'useCompareValue':
+      // A value of a TU or project comparison: for this file, or for the project.
+      if (typeof msg.option === 'string' && typeof msg.value === 'string' && last) {
+        if (msg.target === 'project') {
+          await setDefaultOption(msg.option, msg.value);
+        } else if (msg.option === CHECKER_PRESET_OPTION) {
+          const checkers = await presetCheckers(msg.value, fileOptionsFor(last.uri.fsPath), last.uri.fsPath);
+          if (checkers) {
+            await patchFileOptions(last.uri.fsPath, { checkers });
+            await inspect(last.uri, last.fn, { rerun: true, tab: 'options' });
+          }
+        } else {
+          await setFileOptions({ [msg.option]: msg.value }, 'options');
+        }
+      }
+      break;
+    case 'openCompareTu': {
+      // A TU of a project comparison: its reports in the panel.
+      const root = last ? rootFor(last.uri.fsPath) : undefined;
+      const tu = typeof msg.tu === 'string' && root ? path.resolve(root, msg.tu) : undefined;
+      if (tu && fs.existsSync(tu)) {
+        if (typeof msg.line === 'number' && typeof msg.file === 'string') {
+          const at = path.resolve(root!, msg.file);
+          const doc = await vscode.workspace.openTextDocument(fs.existsSync(at) ? at : tu);
+          const pos = new vscode.Position(Math.max(0, msg.line - 1), Math.max(0, Number(msg.column ?? 1) - 1));
+          await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, selection: new vscode.Range(pos, pos), preserveFocus: true });
+        } else {
+          await inspect(vscode.Uri.file(tu), undefined, { tab: 'reports' });
+        }
+      }
+      break;
+    }
     case 'z3check':
       if (typeof msg.node === 'string') {
         await z3Check(msg.node);
