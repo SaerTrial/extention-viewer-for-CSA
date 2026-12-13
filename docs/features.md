@@ -1058,8 +1058,9 @@ on:* above the option picks where the values run:
 
 The baseline is each TU with its own saved options, and each value overrides
 the option for every TU. A TU's baseline costs no run when its saved run in
-`.vscode/csa-inspector-reports.json` is up to date (same source, checkers and
-options): after *Analyze Project*, a project comparison is one run per TU and
+`.vscode/csa-inspector-reports.json` is up to date (same source, checkers,
+options and clang: the binary the clang path resolves to, so a run of the clang
+before an upgrade in place, such as Homebrew's `opt/llvm`, is run again): after *Analyze Project*, a project comparison is one run per TU and
 value. A baseline that did run is saved there, like *Analyze Project* saves it.
 A value a TU already uses is its baseline, not another run.
 

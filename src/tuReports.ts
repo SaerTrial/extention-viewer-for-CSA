@@ -311,9 +311,45 @@ export function saveReports(root: string, store: ReportStore) {
   fs.writeFileSync(p, JSON.stringify(store) + '\n');
 }
 
-/** What a TU run depends on besides the source: the clang, the checkers, the options. */
+/** What a TU run depends on besides the source: the clang (the binary itself, see clangIdentity()), the checkers, the options. */
 export function runKey(input: { clang: string; checkers: string[]; options: unknown }): string {
-  return crypto.createHash('sha1').update(JSON.stringify([input.clang, [...input.checkers].sort(), input.options])).digest('hex').slice(0, 16);
+  return crypto.createHash('sha1').update(JSON.stringify([clangIdentity(input.clang), [...input.checkers].sort(), input.options])).digest('hex').slice(0, 16);
+}
+
+const identities = new Map<string, { at: number; id: string }>();
+
+/** Forget the cached identities: the next runKey() looks at the binaries again. */
+export function forgetClangIdentities(): void {
+  identities.clear();
+}
+
+/**
+ * The clang a path names, so that a run of another clang is not taken for this one's:
+ * the binary the path resolves to (PATH, symlinks) with its size and mtime. An upgrade
+ * in place changes it: Homebrew's /opt/homebrew/opt/llvm/bin/clang is a link into
+ * Cellar/llvm/<version>, and a package upgrade replaces the file. Cached for a few
+ * seconds, since a project run asks for every file. The path itself when it can't be found.
+ */
+export function clangIdentity(clang: string): string {
+  const hit = identities.get(clang);
+  if (hit && Date.now() - hit.at < 5000) {
+    return hit.id;
+  }
+  let id = clang;
+  try {
+    const found = path.isAbsolute(clang) || clang.includes(path.sep)
+      ? clang
+      : (process.env.PATH ?? '').split(path.delimiter).map((d) => path.join(d, clang)).find((p) => fs.existsSync(p));
+    if (found) {
+      const real = fs.realpathSync(found);
+      const st = fs.statSync(real);
+      id = `${clang}=${real}:${st.size}:${Math.round(st.mtimeMs)}`;
+    }
+  } catch {
+    // not found: the path is all there is
+  }
+  identities.set(clang, { at: Date.now(), id });
+  return id;
 }
 
 export function mtimeOf(file: string): number | undefined {

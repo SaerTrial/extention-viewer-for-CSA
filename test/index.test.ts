@@ -10,7 +10,7 @@ import { FILE_RUN, analyze, dumpText, type Analysis, type AnalysisContext, type 
 import { ClangRunner, type FileOptions } from '../src/clangRunner';
 import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectIndex, ProjectIndex, type CallTarget, type UnitIndex } from '../src/projectIndex';
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
-import { checkerPresets, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
+import { checkerPresets, clangIdentity, forgetClangIdentities, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
 import { analyzerValue, crashReport, functionInProgress, progressAtEnd, runFailure } from '../src/runFailure';
 import { cleanValues, compareScope, reportDiff, describeRow, keepComparison, loadComparisons, planCompare, sampleFiles, MAX_KEPT } from '../src/scopeCompare';
 
@@ -196,6 +196,24 @@ describe('reports of a whole TU', () => {
     const key = runKey({ clang: 'clang', checkers: ['core', 'unix'], options: {} });
     assert.equal(key, runKey({ clang: 'clang', checkers: ['unix', 'core'], options: {} }), 'the order of the checkers does not matter');
     assert.notEqual(key, runKey({ clang: 'clang', checkers: ['core'], options: {} }));
+    // The same path to another clang (Homebrew's opt/llvm link after an upgrade) is another key.
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-clang-id-'));
+    try {
+      fs.writeFileSync(path.join(d, 'clang-19'), 'nineteen');
+      fs.writeFileSync(path.join(d, 'clang-23'), 'twenty-three, a larger binary');
+      const link = path.join(d, 'clang');
+      fs.symlinkSync(path.join(d, 'clang-19'), link);
+      const before = runKey({ clang: link, checkers: ['core'], options: {} });
+      assert.match(clangIdentity(link), /clang-19:8:/);
+      fs.unlinkSync(link);
+      fs.symlinkSync(path.join(d, 'clang-23'), link);
+      forgetClangIdentities();
+      assert.notEqual(runKey({ clang: link, checkers: ['core'], options: {} }), before, 'a run of the old clang is not up to date');
+      assert.equal(clangIdentity(path.join(d, 'missing')), path.join(d, 'missing'));
+    } finally {
+      fs.rmSync(d, { recursive: true, force: true });
+      forgetClangIdentities();
+    }
     const res: TuResult = { analyzedAt: 1, mtimeMs: 5, key, checkers: ['core'], timeMs: 10, code: 0, reports: [{ checker: 'core.X', severity: 'warning', message: 'm', file: 'a.c', line: 1, column: 1, path: [] }], cwd: dir };
     store.files['a.c'] = res;
     store.files['b.c'] = { ...res, error: 'boom', reports: [] };

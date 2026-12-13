@@ -303,7 +303,7 @@ project, `planCompare()` counts the runs of each choice of TUs first, and
 `eachParallel()`; a TU is lined up only when its baseline and every value are
 done, so a stopped comparison never counts half a TU as a change.
 `reportDiff()` compares reports by checker, file, line, column and message, as
-multisets. `TuResult.blocks` (new) keeps the CFG blocks `debug.Stats` counted;
+multisets. `runKey()` takes the clang as `clangIdentity()`: the binary the path resolves to (PATH, symlinks) with its size and mtime, so a saved run is not up to date after the clang behind the same path changed. `TuResult.cutBy` keeps which limit cut each function short. `TuResult.blocks` (new) keeps the CFG blocks `debug.Stats` counted;
 a TU whose `debug.Stats` printed nothing has none, not unknown.
 
 ### Notes
