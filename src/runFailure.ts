@@ -7,6 +7,7 @@
 // With -analyzer-display-progress clang names every function it analyzes, with its file:
 // `ANALYZE (Syntax): ./libavutil/error.h av_make_error_string : 0.1 ms` is no error.
 
+import { isStaleAstMessage } from './ctu';
 import { flagOption } from './options';
 import { compileErrors, parseClangDiagnostics, progressLines, unlocatedErrors } from './parsers';
 
@@ -156,6 +157,9 @@ function slowBecause(args: string[] | undefined): { why: string[]; noNodeLimit: 
   return { why, noNodeLimit };
 }
 
+/** What an AST of the CTU index clang can't load means, for a run that names no more. */
+export const STALE_CTU = "clang can't load the ASTs of the CTU index: another clang version wrote them, or they are damaged. Rebuild the CTU index with this clang";
+
 const SIGNAL_HINT: Record<string, string> = {
   SIGKILL: 'the system may have run out of memory',
   SIGSEGV: 'it crashed without a crash report, as a stack overflow does',
@@ -222,7 +226,12 @@ export function runFailure(run: RunEnd): RunFailure | undefined {
       ...(memory ? unbounded : {}),
     };
   }
-  const unlocated = unlocatedErrors(run.stderr)[0];
+  const errors = unlocatedErrors(run.stderr);
+  const stale = errors.find((e) => isStaleAstMessage(e.message));
+  if (stale) {
+    return { kind: 'error', message: `${STALE_CTU} (clang: ${stale.message})` };
+  }
+  const unlocated = errors[0];
   if (unlocated) {
     return { kind: 'error', message: unlocated.message };
   }

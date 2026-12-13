@@ -1208,6 +1208,33 @@ this file, and the re-run finds the division by zero behind the ninth call.
 
 ![Exploded graph of ctu_limit: stage1 to stage8 inlined by CTU, stage9 not inlined because of ctu-import-cpp-threshold=8](images/ctu-limit.png)
 
+### After a clang change
+
+ASTs load only into the clang release that wrote them, so an index built before
+you switched clang (a Homebrew upgrade, another `csaInspector.clangPath`) is no
+use to the new one: each import fails with `unable to load precompiled file`
+(clang 18 and 19 say `PCH file uses an older PCH format`), clang 23 adds
+`import of an external symbol for CTU failed: Failed to load external AST
+source` at every call into another file, and the run stops on the error limit.
+
+*Build CTU index* writes `<ctuDir>/built-with.json` with the clang it used and
+its version. When CTU is on and the clang in use is another one, the panel
+loads one of the index's ASTs with it, and if clang refuses it, puts one alert
+above the tabs in place of those errors: which clang built the index, which
+clang runs now, what clang said, and **Rebuild CTU index**. An index from
+before the stamp is checked the same way: the load decides. Once rebuilt, the
+stamp matches and nothing is checked again. *Analyze Project* asks first, with
+*Rebuild CTU index* and *Analyze anyway*, and the agent says so instead of
+running a CTU analysis that imports nothing.
+
+![theora.c of FFmpeg with a CTU index clang 18 built, run with clang 19: the alert names both clangs and what clang 19 said, with Rebuild CTU index](images/ctu-stale.png)
+
+A checker list from the old clang can name a checker the new one doesn't have:
+`valist` became `security.VAList` in clang 22, and alpha checkers that became
+stable lost their `alpha.` prefix. The alert for *no analyzer checkers or
+packages are associated with …* names what this clang has instead, from its
+checker list, or says the checker is gone.
+
 ## Project call graph
 
 **CSA Inspector: Build Project Call Graph Index** runs clang's own call graph
@@ -1319,6 +1346,12 @@ takes:
    taken, else the one that can do the most. So on a host whose packaged clang
    is too old for the exploded graph, a newer release unpacked in `~/Tools` is
    the one that runs.
+
+Prefer the newest release. The options in the Options tab and the checkers in
+the Checkers tab are the ones the clang in use lists, so an older clang has
+fewer of them. A newer one also renames or drops a few, so a checker list,
+option or CTU index from the old clang may not fit: see
+[After a clang change](#after-a-clang-change).
 
 The *Toolchain* section at the top of the Options tab says which clang is in
 use, where it was found, and what kept the others from being picked. To use

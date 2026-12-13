@@ -13,6 +13,13 @@ Run everything on the machine that has your sources and clang (under
 Remote-SSH: in a terminal of the Remote-SSH window). You need git, Node.js 20+,
 clang 15 or newer, and [Bear](https://github.com/rizsotto/Bear) for the example.
 
+> **Use the newest clang you can.** The Options tab and the checker list show
+> what the clang in use offers, so an older clang has fewer analyzer options and
+> checkers. Releases also rename or drop some: `valist` became `security.VAList`
+> in clang 22, and the Z3 solver is `unsupported-z3` from clang 23. After you
+> switch clang, rebuild the CTU index. The panel tells you when a checker or
+> option you set is one the new clang doesn't have.
+
 ### 1. Install the extension
 
 ```sh

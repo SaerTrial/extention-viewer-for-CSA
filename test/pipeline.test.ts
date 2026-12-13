@@ -25,7 +25,9 @@ import { installStamp, newerInstall, parseInstallDir, staleInstall } from '../sr
 import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from '../src/transform';
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
-import { buildCtuIndex, parseCtuIndex, readCtuIndex, sourcesNotInIndex, usrName, type CtuIndex } from '../src/ctu';
+import { CTU_STAMP, astLoadError, buildCtuIndex, ctuStaleness, isStaleAstMessage, parseCtuIndex, readCtuIndex, readCtuStamp, sampleCtuAst, sourcesNotInIndex, usrName, writeCtuStamp, type CtuIndex } from '../src/ctu';
+import { checkerReplacements, ctuRunAlerts, staleCtuText, unknownCheckerText } from '../src/staleHints';
+import { STALE_CTU, runFailure } from '../src/runFailure';
 import { calleeText, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { parseRulesYaml, ruleProblem, rulesToYaml, splitQualified, taintConfigOption, writeRulesFile, type TaintRule } from '../src/taintConfig';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
@@ -62,6 +64,7 @@ import {
   countExplodedGraph,
   countExplodedGraphFile,
   ctuImportErrors,
+  ctuImportFailures,
   egraphDumpProblem,
   groupReports,
   parseAnalyzedFunctions,
@@ -1380,6 +1383,137 @@ describe('CTU', () => {
     });
     assert.match(res.toolMissing ?? '', /ENOENT/);
     assert.equal(fs.existsSync(path.join(ctuDir, 'ast')), false);
+  });
+});
+
+describe('a CTU index of another clang', () => {
+  const clangVersion = () => execFileSync(CLANG, ['--version'], { encoding: 'utf8' }).split('\n')[0].trim();
+
+  it('stamps an index with the clang that built it, and takes it as is for that clang', async (t) => {
+    const ctuDir = path.join(work, 'ctu-stamp');
+    const res = await buildCtuIndex({ clangPath: CLANG, extdefMappingPath: EXTDEF, compileCommands: path.join(work, 'compile_commands.json'), ctuDir, jobs: 2 });
+    if (res.toolMissing) {
+      t.skip(`set CSA_EXTDEF: ${res.toolMissing}`);
+      return;
+    }
+    const stamp = readCtuStamp(ctuDir);
+    assert.equal(stamp?.clang, CLANG);
+    assert.equal(stamp?.version, clangVersion());
+    assert.equal(await ctuStaleness(ctuDir, { path: CLANG, version: clangVersion() }), undefined);
+    // Another version in the stamp, but this clang still loads the ASTs (a patch release): usable.
+    writeCtuStamp(ctuDir, { clang: '/opt/other/clang', version: 'Other clang version 1.0.0' });
+    assert.equal(await ctuStaleness(ctuDir, { path: CLANG, version: clangVersion() }), undefined);
+    // ASTs this clang can't load: stale, with the clang that built them and what this one says.
+    const ast = sampleCtuAst(ctuDir)!;
+    fs.writeFileSync(ast, fs.readFileSync(ast).subarray(0, 4000));
+    const stale = await ctuStaleness(ctuDir, { path: CLANG, version: clangVersion() });
+    assert.equal(stale?.builtWith, 'Other clang version 1.0.0');
+    assert.ok(stale?.loadError && isStaleAstMessage(stale.loadError), stale?.loadError);
+    // An index from before stamps: clang's load of an AST decides.
+    fs.rmSync(path.join(ctuDir, CTU_STAMP));
+    assert.deepEqual(Object.keys((await ctuStaleness(ctuDir, { path: CLANG, version: clangVersion() })) ?? {}), ['loadError']);
+  });
+
+  it("names what another clang version says about an AST it can't load", async (t) => {
+    // CSA_OTHER_CLANG: a clang of another release, which writes ASTs this one refuses.
+    const other = process.env.CSA_OTHER_CLANG;
+    if (!other) {
+      t.skip('set CSA_OTHER_CLANG to a clang of another release');
+      return;
+    }
+    const ast = path.join(work, 'other.ast');
+    execFileSync(other, ['-emit-ast', '-o', ast, path.join(fixtures, 'other.c')]);
+    const err = await astLoadError(CLANG, ast);
+    assert.ok(err && isStaleAstMessage(err), err);
+  });
+
+  it("knows clang's words for an AST it can't load", () => {
+    for (const m of [
+      'unable to load precompiled file',
+      'unable to load PCH file',
+      'PCH file uses a newer PCH format that cannot be read',
+      'PCH file uses an older PCH format that is no longer supported',
+      "precompiled file '/p/.csa-ctu/ast/a.c.ast' uses an older format that is no longer supported",
+      "precompiled file '/p/a.c.ast' built from a different branch (x) than the compiler (y)",
+      "malformed or corrupted AST file: 'Blob ends too soon'",
+    ]) {
+      assert.ok(isStaleAstMessage(m), m);
+    }
+    assert.equal(isStaleAstMessage("error opening '/x/externalDefMap.txt': required by the CrossTU functionality"), false);
+  });
+
+  it('tells a run stopped by such an AST, and leaves its failed imports out of reports and compile errors', () => {
+    const stderr = [
+      'error: unable to load precompiled file',
+      'error: unable to load precompiled file',
+      '/p/libavutil/intmath.h:48:12: error: import of an external symbol for CTU failed: Failed to load external AST source.',
+      '/p/libavutil/mathops.h:33:5: error: import of an external symbol for CTU failed: Failed to load external AST source.',
+      'fatal error: too many errors emitted, stopping now [-ferror-limit=]',
+    ].join('\n');
+    const f = runFailure({ stderr, code: 1 });
+    assert.equal(f?.kind, 'error');
+    assert.ok(f?.message.startsWith(STALE_CTU), f?.message);
+    const diags = parseClangDiagnostics(stderr);
+    assert.deepEqual(compileErrors(diags), []);
+    assert.deepEqual(groupReports(diags), []);
+    assert.deepEqual([...ctuImportFailures(diags)], [['Failed to load external AST source.', 2]]);
+  });
+
+  it('puts one rebuild alert in place of the errors an old index causes', () => {
+    const stderr = [
+      'error: unable to load precompiled file',
+      '/p/libavutil/intmath.h:48:12: error: import of an external symbol for CTU failed: Failed to load external AST source.',
+      'fatal error: too many errors emitted, stopping now [-ferror-limit=]',
+      "error: no analyzer checkers or packages are associated with 'valist'",
+    ].join('\n');
+    const unlocated = new Map(unlocatedErrors(stderr).map((e) => [e.message, e.count]));
+    const r = ctuRunAlerts({ stderrs: [stderr], unlocated, ctu: { dir: '/p/.csa-ctu' }, clangVersion: 'clang version 23.1.7' });
+    assert.equal(r.alerts.length, 1);
+    assert.equal(r.alerts[0].action, 'buildCtu');
+    assert.equal(r.alerts[0].actionLabel, 'Rebuild CTU index');
+    assert.match(r.alerts[0].text, /1 call into other files was not imported/);
+    assert.deepEqual(r.handled.sort(), ['too many errors emitted, stopping now [-ferror-limit=]', 'unable to load precompiled file']);
+    // Without CTU on (no index to name), or for another reason: the failed imports as they are.
+    const other = '/p/a.c:3:1: error: import of an external symbol for CTU failed: Load threshold reached.';
+    const plain = ctuRunAlerts({ stderrs: [other], unlocated: new Map(), ctu: { dir: '/p/.csa-ctu' } });
+    assert.deepEqual(plain.alerts.map((a) => a.text), ['CTU could not import 1 definition: Load threshold reached. Those calls are not inlined.']);
+  });
+
+  it("does not count an AST clang could not load as loaded", () => {
+    const out = [
+      'error: PCH file uses a newer PCH format that cannot be read',
+      'error: unable to load PCH file',
+      'CTU loaded AST file: ast/p/old.c.ast',
+      'ANALYZE (Path,  Inline_Regular): theora.c f CTU loaded AST file: ast/p/new.c.ast',
+    ].join('\n');
+    assert.deepEqual(ctuLoadedSources(out), ['ast/p/new.c']);
+  });
+
+  it('says why the index needs a rebuild', () => {
+    const text = staleCtuText({
+      dir: '/p/.csa-ctu',
+      clangVersion: 'Homebrew clang version 23.1.7',
+      stale: { builtWith: 'Homebrew clang version 19.1.7', loadError: 'unable to load precompiled file' },
+      loadErrors: 1,
+      failedImports: 18,
+    });
+    assert.match(text, /built with Homebrew clang version 19\.1\.7\. This clang \(Homebrew clang version 23\.1\.7\) can't load/);
+    assert.match(text, /18 calls into other files were not imported/);
+    assert.match(text, /Rebuild the CTU index with this clang\.$/);
+    assert.match(staleCtuText({ dir: 'd', loadErrors: 0, failedImports: 0 }), /a CTU run would import nothing/);
+  });
+
+  it('names what a newer clang has in place of a checker it dropped', () => {
+    const known = ['core.DivideZero', 'security.VAList', 'unix.cstring.BufferOverlap', 'optin.taint.TaintPropagation'];
+    assert.deepEqual(checkerReplacements('valist', known), ['security.VAList']);
+    assert.deepEqual(checkerReplacements('valist.Uninitialized', known), ['security.VAList']);
+    assert.deepEqual(checkerReplacements('alpha.unix.cstring.BufferOverlap', known), ['unix.cstring.BufferOverlap']);
+    assert.deepEqual(checkerReplacements('alpha.security.taint.TaintPropagation', known), ['optin.taint.TaintPropagation']);
+    assert.deepEqual(checkerReplacements('nosuch.Thing', known), []);
+    // A clang that still has the package does not get the rename suggested.
+    assert.deepEqual(checkerReplacements('valist', ['valist.Uninitialized']), []);
+    assert.match(unknownCheckerText('valist', known, 'Homebrew clang version 23.1.7'), /has no 'valist': it is 'security\.VAList' now/);
+    assert.match(unknownCheckerText('nosuch.Thing', known), /Take it out of the checker list/);
   });
 });
 

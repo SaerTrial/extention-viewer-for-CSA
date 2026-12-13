@@ -498,9 +498,28 @@ export interface CtuImportError {
 
 const CTU_IMPORT_ERROR = /^cannot import unsupported AST node (\S+)/;
 
-/** A diagnostic of CTU's importer, not of the file under analysis: neither a compile error nor a report. */
+/** `intmath.h:48: error: import of an external symbol for CTU failed: Failed to load external AST source.` */
+const CTU_IMPORT_FAILED = /^import of an external symbol for CTU failed: /;
+
+/**
+ * A diagnostic of CTU's importer, not of the file under analysis: neither a compile error nor a
+ * report. An unsupported AST node, or a definition CTU could not bring in at all (its AST does
+ * not load, for one): the location is the call that needed it.
+ */
 export function isCtuImportDiagnostic(d: Diagnostic): boolean {
-  return CTU_IMPORT_ERROR.test(d.message);
+  return CTU_IMPORT_ERROR.test(d.message) || CTU_IMPORT_FAILED.test(d.message);
+}
+
+/** The CTU imports that failed as a whole, by why: "Failed to load external AST source." → how many calls. */
+export function ctuImportFailures(diags: Diagnostic[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const d of diags) {
+    if (CTU_IMPORT_FAILED.test(d.message)) {
+      const why = d.message.replace(CTU_IMPORT_FAILED, '').trim();
+      out.set(why, (out.get(why) ?? 0) + 1);
+    }
+  }
+  return out;
 }
 
 /** The import failures of a run, each location once. */

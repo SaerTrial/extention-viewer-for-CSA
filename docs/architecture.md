@@ -76,7 +76,8 @@ binary.
 | `src/solverCompare.ts` | Runs the function with the other solver, and puts the two runs side by side for the Exploded graph tab: nodes, reports, time, and each place named as the tab names nodes |
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
-| `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file) |
+| `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file); stamps it with the clang that built it (`built-with.json`) and tells whether another clang can load its ASTs (`ctuStaleness()`) |
+| `src/staleHints.ts` | What to say after a clang change: one alert with *Rebuild CTU index* in place of the errors an index of another clang causes (`ctuRunAlerts()`), and what a newer clang calls a checker it no longer has |
 | `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools, Z3 and the name its solver has) |
 | `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH, in the usual install places and in LLVM folders unpacked by hand (home directory, `/opt`, `/usr/local`), each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |
