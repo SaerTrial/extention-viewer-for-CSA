@@ -92,6 +92,9 @@ body.resizing-x { cursor: col-resize; }
 body.resizing-y { cursor: row-resize; }
 body.resizing .graph-wrap { pointer-events: none; }
 .side h3 { margin: 4px 0 8px; font-size: 1.05em; word-break: break-all; }
+/* A report's message: lines break between words (a long one is folded, foldedMsg in main.js). */
+.side h3.msg { word-break: normal; overflow-wrap: anywhere; }
+.msg-more { font-weight: normal; font-family: var(--vscode-font-family); font-size: .9em; white-space: nowrap; }
 .side h4 { margin: 12px 0 4px; font-size: .95em; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
 .side .actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
 .mono, pre, code { font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 12px); }
@@ -137,6 +140,20 @@ textarea { font-family: var(--vscode-editor-font-family); min-height: 3em; }
 .badge.good { background: #2e7d3255; color: inherit; }
 .badge.bad { background: #c6282866; color: inherit; }
 header .badge { padding: 2px 8px; }
+/* "Analyze ▾" (analyzeMenu in main.js): the ways to start a run, under one button. */
+.menu-wrap { position: relative; display: inline-flex; }
+.menu {
+  position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; min-width: 170px;
+  display: flex; flex-direction: column; padding: 4px 0;
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, #252526));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-menu-border, var(--border)); border-radius: 4px;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, #0005);
+}
+.menu[hidden] { display: none; }
+.menu button { background: transparent; color: inherit; text-align: left; border-radius: 0; padding: 4px 14px; white-space: nowrap; }
+.menu button:hover, .menu button:focus { background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground, #8883)); color: var(--vscode-menu-selectionForeground, inherit); outline: none; }
+.menu-sep { height: 1px; margin: 4px 0; background: var(--vscode-menu-separatorBackground, var(--border)); }
 .side.wide { width: 56%; max-width: none; }
 .pane.narrow { flex: 1 1 0; min-width: 0; }
 .graph-wrap g.node.focus polygon { stroke: #1e6fd9 !important; stroke-width: 3px; }

@@ -38,6 +38,10 @@ Options tab says so.
 | **CSA Inspector: Use an Existing compile_commands.json…** | pick one: a transformed one, CMake's, CI's, another machine's |
 | **CSA Inspector: Export Option Setup…** / **Import Option Setup…** | [share analyzer options](#sharing-a-setup) between projects and people |
 
+In the panel, the header's **Analyze ▾** menu has the same: *Pick function…*,
+*Analyze TU* (while it shows a function), *Analyze project* and *Open TU…*.
+*↻ Re-run* stays next to it.
+
 The panel opens as a tab in the editor group of the code. Drag its tab to
 another editor group and it stays there: another function, a re-run or a new
 option never moves it, and a new panel opens in the group the last one was in,
@@ -54,8 +58,8 @@ project, and a function comes after.
 
 **Analyze This File (whole TU: reports)**, the checklist button in the editor's
 title bar (also in the editor's context menu, the *CSA Reports* view and the
-panel before anything is open), or *Analyze TU* in the panel's header while it
-shows a function, runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
+panel before anything is open), or *Analyze ▾ → Analyze TU* in the panel's header
+while it shows a function, runs clang once on the file with its checkers (the [Checkers tab](#understanding-what-a-checker-does),
 every function, no exploded graph), and the panel opens on the **Reports** tab:
 each report with its location, its function, its checker and its bug path. The
 header counts them (*3 reports in 15 functions*), and the Problems view gets
@@ -124,8 +128,8 @@ puts the reason on the TU's row:
 ### The project: the CSA Reports view
 
 **Analyze Project** (the run-all button of the *CSA Reports* view, its
-*Analyze Project* button while it is empty, or *Analyze project* in the panel's
-header) runs the same on every TU of `compile_commands.json`, as
+*Analyze Project* button while it is empty, or *Analyze ▾ → Analyze project* in
+the panel's header) runs the same on every TU of `compile_commands.json`, as
 many at a time as the machine has CPUs (`csaInspector.projectJobs`), each with
 its own file's options and checkers. It asks which TUs: every file, the files
 that are new or changed since their last run (source, checkers or options), or
