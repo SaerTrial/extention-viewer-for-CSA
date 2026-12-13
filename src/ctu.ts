@@ -131,6 +131,9 @@ export async function buildCtuIndex(o: CtuBuildOptions): Promise<CtuBuildResult>
   }
   const indexPath = path.join(o.ctuDir, 'externalDefMap.txt');
   fs.writeFileSync(indexPath, out.join('\n') + '\n');
+  // Which clang wrote the ASTs: another clang can't load them (ctuStaleness()).
+  const version = await exec(o.clangPath, ['--version'], o.ctuDir);
+  writeCtuStamp(o.ctuDir, { clang: o.clangPath, version: firstLine(version.stdout), builtAt: new Date().toISOString() });
   return { indexPath, astCount: sources.size - failures.filter((f) => !f.file.startsWith('(')).length, failures, mappedSymbols: out.length };
 }
 
@@ -247,4 +250,115 @@ export function readCtuIndex(ctuDir: string, indexName = 'externalDefMap.txt'): 
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Which clang built an index: ASTs only load into the clang that wrote them
+// ---------------------------------------------------------------------------
+
+/** <ctuDir>/built-with.json: the clang buildCtuIndex() dumped the ASTs with. */
+export const CTU_STAMP = 'built-with.json';
+
+export interface CtuStamp {
+  clang: string;
+  /** The first line of `clang --version`: "Homebrew clang version 19.1.7". */
+  version: string;
+  builtAt?: string;
+}
+
+function firstLine(text: string): string {
+  return text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? '';
+}
+
+export function writeCtuStamp(ctuDir: string, stamp: CtuStamp): void {
+  fs.writeFileSync(path.join(ctuDir, CTU_STAMP), JSON.stringify(stamp, null, 1) + '\n');
+}
+
+/** The clang that built the index in `ctuDir`, or undefined for an index built before stamps (or by another tool). */
+export function readCtuStamp(ctuDir: string): CtuStamp | undefined {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(ctuDir, CTU_STAMP), 'utf8'));
+    return typeof j?.version === 'string' && typeof j?.clang === 'string' ? j : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * clang's words for an AST file it can't load, as a CTU run or a load of the file prints them:
+ * written by another version ("uses an older format", "built from a different branch"; up to
+ * clang 19 "PCH file uses a newer PCH format"), damaged, or the generic "unable to load
+ * precompiled file" (clang 18 and 19: "unable to load PCH file") that follows.
+ */
+export function isStaleAstMessage(message: string): boolean {
+  return (
+    /^unable to load (?:precompiled|PCH) file/.test(message) ||
+    /(?:PCH|module|precompiled) file(?: '[^']*')? (?:uses an? (?:older|newer) (?:PCH )?format|built from a different branch)/.test(message) ||
+    /^malformed or corrupted AST file/.test(message)
+  );
+}
+
+/** "import of an external symbol for CTU failed: Failed to load external AST source.": what follows an AST clang can't load. */
+export function isAstLoadFailure(message: string): boolean {
+  return /^import of an external symbol for CTU failed: Failed to load external AST source/.test(message);
+}
+
+/** The first AST the index names that is on disk. */
+export function sampleCtuAst(ctuDir: string, indexName = 'externalDefMap.txt'): string | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(ctuDir, indexName), 'utf8');
+  } catch {
+    return undefined;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\d+:\S+ (.+\.ast)$/.exec(line.trim());
+    if (m) {
+      const abs = path.resolve(ctuDir, m[1]);
+      if (fs.existsSync(abs)) {
+        return abs;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether `clangPath` loads `ast`: `clang -fsyntax-only file.ast` reads an AST file as clang
+ * reads it for CTU. The error clang prints, or undefined when it loads.
+ */
+export async function astLoadError(clangPath: string, ast: string): Promise<string | undefined> {
+  const r = await exec(clangPath, ['-fsyntax-only', ast], path.dirname(ast));
+  if (r.code === 0) {
+    return undefined;
+  }
+  const err = r.stderr.split(/\r?\n/).map((l) => /^(?:[^\s:]+: )?(?:fatal )?error: (.+)$/.exec(l.trim())?.[1]).find(Boolean);
+  return err ?? (firstLine(r.stderr) || `clang exited with ${r.code}`);
+}
+
+export interface CtuStaleness {
+  /** The clang that built the index, when its stamp says. */
+  builtWith?: string;
+  /** What this clang says when it loads one of the ASTs, when that was tried. */
+  loadError?: string;
+}
+
+/**
+ * Whether this clang (its path and first line of --version) can't use the ASTs of the index in
+ * `ctuDir`: they were written by another clang, or are damaged. When the stamp of the index names
+ * this clang, the index is taken as is; otherwise one of its ASTs is loaded (astLoadError), so
+ * the verdict is clang's own: a clang of the same release may still read them. Undefined when
+ * the index is usable, or there is none.
+ */
+export async function ctuStaleness(ctuDir: string, clang: { path: string; version?: string }, indexName?: string): Promise<CtuStaleness | undefined> {
+  const stamp = readCtuStamp(ctuDir);
+  if (stamp && clang.version && stamp.version === clang.version) {
+    return undefined;
+  }
+  const ast = sampleCtuAst(ctuDir, indexName);
+  if (!ast) {
+    return undefined;
+  }
+  const loadError = await astLoadError(clang.path, ast);
+  return loadError ? { ...(stamp ? { builtWith: stamp.version } : {}), loadError } : undefined;
 }

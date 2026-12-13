@@ -702,6 +702,23 @@ describe('agent and the saved whole-TU runs', () => {
     assert.match(none.text, /^No saved whole-TU run of src\/nothere\.c \(4 files are saved in \.vscode\/csa-inspector-reports\.json\)\. analyze_tu analyzes it now\.$/);
   });
 
+  it("run_checkers and taint_graph: say when the CTU index is another clang's, instead of running without its imports", async () => {
+    const stale = 'The CTU index in .csa-ctu was built with clang version 19.1.7. This clang (clang version 23.1.7) can\'t load ASTs another clang version wrote, so a CTU run would import nothing from other files. Rebuild the CTU index with this clang.';
+    const ctx = {
+      root: '/work',
+      functions: async () => ['f'],
+      checkerNames: async () => [],
+      fileCheckers: () => ['core'],
+      ctu: () => ({ dir: '/work/.csa-ctu', ready: true }),
+      ctuStale: async () => stale,
+    } as unknown as AgentToolContext;
+    for (const tool of ['run_checkers', 'taint_graph']) {
+      const out = await toolByName(tool)!.run({ function: 'f', file: 'src/a.c', ctu: true }, ctx);
+      assert.equal(out.ok, false, tool);
+      assert.match(out.text, /built with clang version 19\.1\.7\..*Rebuild CTU index above the panel.*or run with ctu false\.$/, tool);
+    }
+  });
+
   it('reports: says how to get them when nothing is saved', async () => {
     const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'csa-agent-nostore-'));
     try {

@@ -83,6 +83,8 @@ export interface Alert {
   column?: number;
   /** A fix the panel offers next to the alert: build the CTU index, open Options, or change the time limit (in Options too). */
   action?: 'buildCtu' | 'options' | 'timeLimit';
+  /** The words of the action's link, when not its usual ones: "Rebuild CTU index". */
+  actionLabel?: string;
   /** With action 'options': the option to show (the Options tab opens filtered on it). */
   filter?: string;
 }

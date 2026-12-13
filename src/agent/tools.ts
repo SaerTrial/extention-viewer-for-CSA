@@ -37,6 +37,8 @@ export interface AgentToolContext {
   fileCheckers(file: string): string[];
   /** Where the CTU index is, and whether it was built. */
   ctu(): { dir: string; ready: boolean };
+  /** Why this clang can't use the CTU index (another clang wrote its ASTs), when it can't. */
+  ctuStale?(): Promise<string | undefined>;
   /** The taint rules a file's taint checker reads, or would read once pointed at them. */
   taintRules(file: string): Promise<TaintRulesInfo>;
   /** Writes the rules, and points the file's taint checker at them: its next run uses them. */
@@ -677,6 +679,10 @@ const runCheckers: AgentTool = {
     if (ctuArg && !c.ready) {
       return failed('Checker run', fnArg, `CTU needs the CTU index, and ${relPath(ctx.root, c.dir)} has none. Ask the user to run "CSA Inspector: Build CTU Index"`);
     }
+    const stale = ctuArg !== false ? await staleCtu(ctx) : undefined;
+    if (ctuArg && stale) {
+      return failed('Checker run', fnArg, `${stale} ${REBUILD_ASK}`);
+    }
     const checkers = asked?.length ? asked : ctx.fileCheckers(where.file);
     const egraphArg = typeof args.exploded_graph === 'boolean' ? args.exploded_graph : undefined;
     const a = await ctx.analyze(where.file, where.fn, { checkers: asked?.length ? asked : undefined, ctu: ctuArg, egraph: egraphArg }, signal);
@@ -684,6 +690,8 @@ const runCheckers: AgentTool = {
       return failed('Checker run', fnArg, 'the run was stopped');
     }
     const ctu = ctuArg ?? (a.egraphOptions.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true');
+    // CTU on by the file's options, with an index this clang can't load: the run imported nothing.
+    const staleNote = ctu && stale ? `${stale} ${REBUILD_ASK}` : '';
     const d = runData(ctx, a, where.fn, checkers, ctu);
     await locateBodies(ctx, where.file, d.notInlined, signal);
     const w = d.warnings;
@@ -693,10 +701,11 @@ const runCheckers: AgentTool = {
       (d.inlinedFrom.length ? ` Inlined from other files: ${d.inlinedFrom.map((f) => `${f.callee} (${f.file})`).join(', ')}.` : '') +
       (gaps.length ? ` Not inlined: ${gaps.map((g) => g.call + (g.bodyIn ? ` (body in ${g.bodyIn})` : '')).join(', ')}.` : '') +
       (d.budgetHit ? ' A budget ran out: some paths were not explored.' : '') +
-      (d.noGraph ? ' No exploded graph: too big to read.' : '');
+      (d.noGraph ? ' No exploded graph: too big to read.' : '') +
+      (staleNote ? ` ${staleNote}` : '');
     return {
       ok: true,
-      text: clip(runText(d, a)),
+      text: clip((staleNote ? staleNote + '\n' : '') + runText(d, a)),
       title: 'Checker run',
       subtitle: `${plain(where.fn)} · ${checkerLabel(checkers)} · CTU ${ctu ? 'on' : 'off'}`,
       summary,
@@ -704,6 +713,14 @@ const runCheckers: AgentTool = {
     };
   },
 };
+
+/** What the agent asks of the user when the CTU index is another clang's. */
+const REBUILD_ASK = 'Ask the user to rebuild it (Rebuild CTU index above the panel, or "CSA Inspector: Build CTU Index"), or run with ctu false.';
+
+/** Why this clang can't use the CTU index, when there is one it can't use. */
+async function staleCtu(ctx: AgentToolContext): Promise<string | undefined> {
+  return ctx.ctu().ready ? ctx.ctuStale?.() : undefined;
+}
 
 const projectIndexTool: AgentTool = {
   spec: {
@@ -1045,6 +1062,10 @@ const taintGraph: AgentTool = {
     const ctuArg = typeof args.ctu === 'boolean' ? args.ctu : undefined;
     if (ctuArg && !ctx.ctu().ready) {
       return failed('Taint graph', fnArg, `CTU needs the CTU index, and ${relPath(ctx.root, ctx.ctu().dir)} has none. Ask the user to run "CSA Inspector: Build CTU Index"`);
+    }
+    const stale = ctuArg ? await staleCtu(ctx) : undefined;
+    if (stale) {
+      return failed('Taint graph', fnArg, `${stale} ${REBUILD_ASK}`);
     }
     const own = ctx.fileCheckers(where.file);
     // Without a taint checker of its own, the file's run gets the one that reports (GenericTaint since clang 19, which turns on TaintPropagation).

@@ -678,8 +678,8 @@
     const alerts = (m.alerts || []).map((a) => el('div', { class: 'alert ' + a.level },
       el('span', {}, a.text),
       a.line ? [' ', link('Go to the error', () => reveal(a)), ' ·'] : null,
-      a.action === 'buildCtu' ? [' ', link('Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
-      a.action === 'options' ? [' ', link(a.filter ? `Open ${a.filter}` : 'Open Options', () => openOptions(m, a.filter)), ' ·'] : null,
+      a.action === 'buildCtu' ? [' ', link(a.actionLabel || 'Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
+      a.action === 'options' ? [' ', link(a.actionLabel || (a.filter ? `Open ${a.filter}` : 'Open Options'), () => openOptions(m, a.filter)), ' ·'] : null,
       a.action === 'timeLimit' ? [' ', link('Change the time limit', () => openOptions(m, 'timeoutSeconds')), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
     // The page is newer than the extension code this window runs: clicks that code doesn't know are dropped.

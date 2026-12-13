@@ -21,7 +21,8 @@ import { Analysis, AnalysisContext, EGRAPH_MAX_BYTES, analyze, solverOfRun, stat
 import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summarizeCompileDb } from './compileDb';
 import { compareOptionValues } from './compare';
 import { CHECKER_PRESET_OPTION, cleanValues, compareScope, describeRow, keepComparison, planCompare, sampleFiles, type ScopeCompareResult } from './scopeCompare';
-import { buildCtuIndex } from './ctu';
+import { CtuStaleness, buildCtuIndex, ctuStaleness, isStaleAstMessage } from './ctu';
+import { ctuRunAlerts, staleCtuText, unknownCheckerText } from './staleHints';
 import { IndexedFunction, ProjectIndex, buildProjectIndex, readProjectIndex } from './projectIndex';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
@@ -72,7 +73,7 @@ import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
 import { Solver, withSolver } from './solverDiff';
 import { ReportsNode, ReportsProvider, reportFile } from './reportsView';
 import { TuResult, checkerPresets, eachParallel, loadReports, mtimeOf as sourceMtime, runKey, saveReports, storeTuResult, summarizeStore, tuReports, tuResultOf, upToDate } from './tuReports';
-import { RunFailure, runFailure, stoppedEarly } from './runFailure';
+import { RunFailure, STALE_CTU, runFailure, stoppedEarly } from './runFailure';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -476,8 +477,48 @@ export function matchAnalyzerName(symbol: string, candidates: string[]): string[
   });
 }
 
+/** The last check of a CTU index against a clang: the key says which index (and when it was written) and which clang. */
+let ctuCheckCache: { key: string; stale?: CtuStaleness } | undefined;
+
+/**
+ * The CTU index a run of `file` uses, when CTU is on (named from the workspace folder, for the
+ * panel), and whether this clang can't load its ASTs (ctuStaleness): checked again when the
+ * clang or the index changes.
+ */
+async function ctuCheck(file: string, fo: FileOptions, tc: ToolchainReport): Promise<{ dir: string; stale?: CtuStaleness } | undefined> {
+  const dir = fo.analyzerConfig['ctu-dir'];
+  if (fo.analyzerConfig['experimental-enable-naive-ctu-analysis'] !== 'true' || !dir || !tc.canAnalyze) {
+    return undefined;
+  }
+  const indexName = fo.analyzerConfig['ctu-index-name'] || 'externalDefMap.txt';
+  const mtime = (f: string) => {
+    try {
+      return fs.statSync(path.join(dir, f)).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  const key = JSON.stringify([dir, indexName, mtime(indexName), mtime('built-with.json'), tc.clangPath, tc.clangVersion]);
+  if (ctuCheckCache?.key !== key) {
+    let stale: CtuStaleness | undefined;
+    try {
+      stale = await ctuStaleness(dir, { path: tc.clangPath, version: tc.clangVersion }, indexName);
+    } catch {
+      stale = undefined;
+    }
+    ctuCheckCache = { key, stale };
+    if (stale) {
+      output.appendLine(`[ctu] ${dir}: ${stale.builtWith ? `built with ${stale.builtWith}; ` : ''}${tc.clangPath} says: ${stale.loadError ?? '(not loaded)'}`);
+    }
+  }
+  // The panel names it from the workspace folder: ".csa-ctu".
+  const root = rootFor(file);
+  const shown = root && path.resolve(dir).startsWith(path.resolve(root) + path.sep) ? path.relative(root, dir) : dir;
+  return { dir: shown, stale: ctuCheckCache.stale };
+}
+
 /** What to do about an error clang printed without a location. */
-function unlocatedErrorAlert(message: string, count: number): Alert {
+function unlocatedErrorAlert(message: string, count: number, clangVersion?: string): Alert {
   const text = `clang: ${message}${count > 1 ? ` (${count} times)` : ''}.`;
   if (/option 'ctu-dir'/.test(message)) {
     return {
@@ -492,6 +533,9 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
       text: `${text} Naive CTU is on, but there is no CTU index there, so clang imports nothing from other files. Build the index, or turn off experimental-enable-naive-ctu-analysis in Options.`,
       action: 'buildCtu',
     };
+  }
+  if (isStaleAstMessage(message)) {
+    return { level: 'error', text: `${text} ${STALE_CTU}.`, action: 'buildCtu', actionLabel: 'Rebuild CTU index' };
   }
   if (/not compiled with Z3 support|built with -DLLVM_ENABLE_Z3_SOLVER/.test(message)) {
     return {
@@ -510,8 +554,11 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
   if (/analyzer-config|has no option called/.test(message)) {
     return { level: 'error', text: `${text} Fix or clear that option in Options: clang refuses to analyze while it is set.`, action: 'options' };
   }
-  if (/no analyzer checkers or packages are associated with/.test(message)) {
-    return { level: 'error', text: `${text} Fix the checker list in Options.`, action: 'options' };
+  const unknown = /no analyzer checkers or packages are associated with '([^']+)'/.exec(message);
+  if (unknown) {
+    // The list came from another clang, as after a clang update: say what this one calls it.
+    const known = catalogCache?.all.map((c) => c.name) ?? [];
+    return { level: 'error', text: `${text} ${unknownCheckerText(unknown[1], known, clangVersion)}`, action: 'options' };
   }
   if (/unknown argument|unsupported option/.test(message)) {
     return {
@@ -530,7 +577,14 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
  * missing CTU index). `list` is the -analyzer-display-progress run of the file;
  * `more` are other runs whose errors count too.
  */
-function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: RunResult[] = [], fn?: string): Alert[] {
+function fileAlerts(
+  file: string,
+  tc: ToolchainReport,
+  list: RunResult,
+  more: RunResult[] = [],
+  fn?: string,
+  ctu?: { dir: string; stale?: CtuStaleness },
+): Alert[] {
   const alerts: Alert[] = tc.problems.filter((p) => p.level === 'error').map((p) => ({ level: 'error', text: p.text }));
   const { cwd: buildDir, fromCompileDb } = compileFlagsFor(readConfig(file), file);
   if (tc.canAnalyze && (!fromCompileDb || fs.existsSync(buildDir))) {
@@ -544,7 +598,13 @@ function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: Ru
         }
       }
     }
-    alerts.push(...[...counts].map(([message, count]) => unlocatedErrorAlert(message, count)));
+    // ASTs this clang can't load: one alert with the rebuild, in place of the errors it causes.
+    const ctuAlerts = ctuRunAlerts({ stderrs: [list, ...more].map((r) => r.stderr), unlocated: counts, ctu, clangVersion: tc.clangVersion });
+    for (const m of ctuAlerts.handled) {
+      counts.delete(m);
+    }
+    alerts.push(...ctuAlerts.alerts);
+    alerts.push(...[...counts].map(([message, count]) => unlocatedErrorAlert(message, count, tc.clangVersion)));
     // The slow run ended without its result: it ran out of time, crashed or was killed. The
     // first and the last leave no message from clang.
     for (const r of more) {
@@ -621,7 +681,8 @@ async function chooseFunction(uri: vscode.Uri, ed: vscode.TextEditor | undefined
   if (!fns.length) {
     output.appendLine(list.args.join(' '));
     output.appendLine(list.stderr);
-    const why = fileAlerts(file, await getToolchain(file), list)[0];
+    const tc = await getToolchain(file);
+    const why = fileAlerts(file, tc, list, [], undefined, await ctuCheck(file, fileOptionsFor(file), tc))[0];
     vscode.window.showErrorMessage(`CSA Inspector: ${why ? why.text : 'the analyzer reported no functions for this file (see the CSA Inspector output).'}`);
     if (why) {
       // Open the panel on the TU, where the reason stays visible with a link to the error.
@@ -1113,7 +1174,9 @@ async function panelModel(
   const { file, fn, pending, toolchain: tc } = a;
   const { opts, pathCheckers } = view;
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
-  const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : [], fn);
+  // The alert of a checker this clang doesn't know names what it has instead, from its checker list.
+  await getCheckerCatalog();
+  const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : [], fn, await ctuCheck(file, view.fileOptions, tc));
   // A TU without reports because its run failed: the Reports tab says so, not "no reports with these checkers".
   const slowEnd = a.slow ? runFailure(a.slow) : undefined;
   const tuFailure = !fn && !pending && a.slow && !a.reports.length ? slowEnd?.message : undefined;
@@ -1329,6 +1392,18 @@ async function analyzeProjectCmd() {
     return;
   }
   const files = pick.files;
+  // Every TU would load the ASTs of an index this clang can't read: offer the rebuild first.
+  const tc = await getToolchain(files[0]);
+  const ctu = await ctuCheck(files[0], fileOptionsFor(files[0]), tc);
+  if (ctu?.stale) {
+    const text = staleCtuText({ dir: ctu.dir, clangVersion: tc.clangVersion, stale: ctu.stale, loadErrors: 0, failedImports: 0 });
+    const choice = await vscode.window.showWarningMessage(`CSA Inspector: ${text}`, 'Rebuild CTU index', 'Analyze anyway');
+    if (choice === 'Rebuild CTU index') {
+      await buildCtu();
+    } else if (choice !== 'Analyze anyway') {
+      return;
+    }
+  }
   const jobs = jobsFor();
   const r = getRunner(files[0]);
   const results: Record<string, TuResult> = {};

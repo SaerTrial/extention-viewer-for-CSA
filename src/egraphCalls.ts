@@ -464,14 +464,25 @@ export function egraphCalls(g: EGraph, opts: CallOptions = {}): EGraphCalls {
 /**
  * The sources of the ASTs the analyzer says it loaded for CTU (with
  * display-ctu-progress): "CTU loaded AST file: <ctu-dir>/ast/<source>.ast", or the
- * source itself with on-demand parsing.
+ * source itself with on-demand parsing. clang 18 and 19 print that line after an AST
+ * they could not load too (another clang version wrote it), right after "error: unable
+ * to load PCH file": such an AST is not counted.
  */
 export function ctuLoadedSources(output: string): string[] {
   const out = new Set<string>();
-  // Not only at the start of a line: with -analyzer-display-progress the first one of a function
-  // follows "ANALYZE (Path, …): file function" on the same line.
-  for (const m of output.matchAll(/CTU loaded AST file: (.+?)\s*$/gm)) {
-    out.add(m[1].replace(/\.ast$/, ''));
+  let failed = false;
+  for (const line of output.split(/\r?\n/)) {
+    // Not only at the start of a line: with -analyzer-display-progress the first one of a function
+    // follows "ANALYZE (Path, …): file function" on the same line.
+    const m = /CTU loaded AST file: (.+?)\s*$/.exec(line);
+    if (m) {
+      if (!failed) {
+        out.add(m[1].replace(/\.ast$/, ''));
+      }
+      failed = false;
+    } else if (/error: unable to load (?:PCH|precompiled) file/.test(line)) {
+      failed = true;
+    }
   }
   return [...out];
 }

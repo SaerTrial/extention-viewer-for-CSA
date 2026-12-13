@@ -4,6 +4,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { analyze, dumpText, type Analysis } from '../analysis';
+import { ctuStaleness } from '../ctu';
+import { staleCtuText } from '../staleHints';
 import { egraphRunOptions, type ClangRunner, type FileOptions } from '../clangRunner';
 import { cleanOptionSet, fileKey, loadOptions, saveOptions } from '../options';
 import { analysisTimeMs, parseAnalyzedFunctions, parseCfgDump, parseClangDiagnostics, parseStats } from '../parsers';
@@ -224,6 +226,12 @@ export function workspaceContext(w: WorkspaceSetup): AgentToolContext {
     checkerNames: w.checkerNames,
     fileCheckers: (file) => w.fileOptions(file).checkers ?? w.defaultCheckers,
     ctu: () => ({ dir: w.ctuDir, ready: ctuReady(w.ctuDir) }),
+    async ctuStale() {
+      const tc = await w.toolchain();
+      const stale = await ctuStaleness(w.ctuDir, { path: tc.clangPath, version: tc.clangVersion });
+      const dir = path.relative(w.root, w.ctuDir) || w.ctuDir;
+      return stale ? staleCtuText({ dir, clangVersion: tc.clangVersion, stale, loadErrors: 0, failedImports: 0 }) : undefined;
+    },
     taintRules: (file) => taintRulesOf(w.root, w.fileOptions(file), w.checkerNames),
     async saveTaintRules(file: string, rules: TaintRule[]): Promise<TaintRulesInfo> {
       const bad = rules.map((r) => [r, ruleProblem(r)] as const).find(([, why]) => why);
