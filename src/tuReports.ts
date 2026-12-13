@@ -260,6 +260,8 @@ export interface TuResult {
   /** The checkers and options it ran with (runKey()). */
   key: string;
   checkers: string[];
+  /** Where the checkers came from: the file's own list, the project defaults, or csaInspector.pathSensitiveCheckers. */
+  checkersFrom?: 'file' | 'project' | 'setting';
   /** How long clang took. */
   timeMs: number;
   /** clang's exit code; with an error, the first error it printed. */
@@ -371,6 +373,7 @@ export function tuResultOf(input: {
   run: RunEnd & { cwd: string };
   reports: BugReport[];
   checkers: string[];
+  checkersFrom?: 'file' | 'project' | 'setting';
   key: string;
   timeMs: number;
 }): TuResult {
@@ -383,6 +386,7 @@ export function tuResultOf(input: {
     mtimeMs: mtimeOf(input.file) ?? 0,
     key: input.key,
     checkers: [...new Set(input.checkers)],
+    ...(input.checkersFrom ? { checkersFrom: input.checkersFrom } : {}),
     timeMs: input.timeMs,
     code: input.run.code,
     ...(error && !input.reports.length ? { error } : {}),

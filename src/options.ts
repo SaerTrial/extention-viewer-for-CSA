@@ -192,6 +192,72 @@ export function effectiveOptions(opts: OptionsFile, workspaceRoot: string, file:
   return mergeOptionSets(opts.defaults, opts.files?.[fileKey(workspaceRoot, file)]);
 }
 
+// ---------------------------------------------------------------------------
+// Where a file's checkers come from: a project run says it before it starts
+// ---------------------------------------------------------------------------
+
+/** Where a file's checker list comes from: its own list, the project defaults, else csaInspector.pathSensitiveCheckers. */
+export type CheckerSource = 'file' | 'project' | 'setting';
+
+export const CHECKER_SOURCE_LABEL: Record<CheckerSource, string> = {
+  file: 'its own list',
+  project: 'the project defaults',
+  setting: 'the csaInspector.pathSensitiveCheckers setting',
+};
+
+/** The checkers a run of `file` uses, and where they come from (the order of effectiveOptions()). */
+export function checkersOf(opts: OptionsFile, workspaceRoot: string, file: string, setting: string[]): { source: CheckerSource; checkers: string[] } {
+  const own = opts.files?.[fileKey(workspaceRoot, file)]?.checkers;
+  if (own) {
+    return { source: 'file', checkers: own };
+  }
+  if (opts.defaults?.checkers) {
+    return { source: 'project', checkers: opts.defaults.checkers };
+  }
+  return { source: 'setting', checkers: setting };
+}
+
+/** One checker list of a project run and the files that use it. */
+export interface CheckerGroup {
+  source: CheckerSource;
+  checkers: string[];
+  files: string[];
+}
+
+/** The checker lists a project run of `files` uses: one group per source and list, the largest first. */
+export function projectCheckerPlan(opts: OptionsFile, workspaceRoot: string, files: string[], setting: string[]): CheckerGroup[] {
+  const groups = new Map<string, CheckerGroup>();
+  for (const f of files) {
+    const c = checkersOf(opts, workspaceRoot, f, setting);
+    const key = c.source + '\0' + c.checkers.join(',');
+    const g = groups.get(key) ?? { source: c.source, checkers: c.checkers, files: [] };
+    g.files.push(f);
+    groups.set(key, g);
+  }
+  const order: CheckerSource[] = ['project', 'setting', 'file'];
+  return [...groups.values()].sort((a, b) => b.files.length - a.files.length || order.indexOf(a.source) - order.indexOf(b.source));
+}
+
+/**
+ * The plan in one line: "the project defaults (14 checkers)" when every file
+ * uses them, else "the project defaults (14 checkers) for 2160 files, their
+ * own list for 5". Files with their own list are counted together.
+ */
+export function checkerPlanText(plan: CheckerGroup[]): string {
+  const n = (k: number, one: string) => `${k} ${one}${k === 1 ? '' : 's'}`;
+  const shared = plan.filter((g) => g.source !== 'file');
+  const own = plan.filter((g) => g.source === 'file').reduce((k, g) => k + g.files.length, 0);
+  const parts = shared.map((g) => `${CHECKER_SOURCE_LABEL[g.source].replace(/^the csaInspector\.pathSensitiveCheckers setting$/, 'the checkers setting')} (${n(g.checkers.length, 'checker')})`);
+  if (!own && parts.length === 1) {
+    return parts[0];
+  }
+  const counted = shared.map((g, i) => `${parts[i]} for ${n(g.files.length, 'file')}`);
+  if (own) {
+    counted.push(shared.length ? `their own list for ${own}` : `each file's own list (${n(own, 'file')})`);
+  }
+  return counted.join(', ');
+}
+
 /** A set without its empty values; undefined when nothing is left. */
 export function cleanOptionSet(s: OptionSet): OptionSet | undefined {
   const out: OptionSet = {};

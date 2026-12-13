@@ -143,7 +143,33 @@ many at a time as the machine has CPUs (`csaInspector.projectJobs`), each with
 its own file's options and checkers. It asks which TUs: every file, the files
 that are new or changed since their last run (source, checkers or options), or
 the files under the active editor's folder. A notification counts the TUs done
-and the reports found, with *Cancel*. The 32 `libavfilter/af_a*.c` and
+and the reports found, with *Cancel*.
+
+#### Which checkers a project scan runs
+
+Each file runs with the first of:
+
+1. its own list (Checkers tab, *Save for this file & re-run*);
+2. the project defaults (*Save for the project & re-run*, `defaults.checkers`
+   in `.vscode/csa-inspector.json`);
+3. `csaInspector.pathSensitiveCheckers` (`core, debug.ExprInspection` out of the box).
+
+`debug.Stats` is added to every run (`csaInspector.collectStats`), and clang's
+default checkers run as well. A preset picked in the Checkers tab changes
+nothing until it is saved; the tab says so while the list is not saved.
+
+This is said before the run starts: each choice of the TU picker has a line
+like *Checkers: the checkers setting (2 checkers) for 2156 files, their own
+list for 9 + debug.Stats* (FFmpeg, where nine files had a list of their own and
+no project defaults were saved), and *Show the checkers…* lists every list in
+full, with the files that use it. The notification's title, the end message
+and the CSA Inspector output say it again, and each TU in the CSA Reports view
+says in its tooltip where its checkers came from. In the panel, *Analyze ▾*
+names the shared list under *Analyze project*, and the Checkers tab ends with
+**In a project scan**: where this file's checkers come from, the list every
+other file shares, and the files with their own list, folded behind a count.
+
+![The Checkers tab of FFmpeg's af_afwtdn.c with the Clang defaults preset picked and not saved: a warning that this file and Analyze project still run with the saved list, then In a project scan: this file and every file without its own list run with csaInspector.pathSensitiveCheckers (core, debug.ExprInspection), and 9 files have their own list, unfolded](images/project-scan-checkers.png) The 32 `libavfilter/af_a*.c` and
 `avfiltergraph.c` of FFmpeg take 20 s on 4 CPUs.
 
 The reports go to the **CSA Reports** view in the Explorer: one row per TU (its

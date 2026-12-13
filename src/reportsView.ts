@@ -9,6 +9,8 @@ import * as vscode from 'vscode';
 import { BugReport } from './parsers';
 import { ReportStore, TuResult, loadReports, summarizeStore } from './tuReports';
 
+const FROM = { file: "the file's own list", project: 'the project defaults', setting: 'csaInspector.pathSensitiveCheckers' } as const;
+
 export type ReportsNode =
   | { kind: 'file'; root: string; key: string; result: TuResult }
   | { kind: 'report'; root: string; key: string; result: TuResult; report: BugReport; index: number }
@@ -63,7 +65,7 @@ export class ReportsProvider implements vscode.TreeDataProvider<ReportsNode> {
       const dir = path.dirname(n.key) === '.' ? '' : path.dirname(n.key);
       item.description = n.result.error ? `failed: ${n.result.error}` : [String(shown), dir].filter(Boolean).join(' · ');
       item.tooltip = new vscode.MarkdownString(
-        `**${n.key}**\n\n${n.result.error ? `Failed: ${n.result.error}\n\n` : ''}${n.result.reports.length} report(s), analyzed ${new Date(n.result.analyzedAt).toLocaleString()} in ${(n.result.timeMs / 1000).toFixed(1)} s\n\nCheckers: \`${n.result.checkers.join(', ')}\``,
+        `**${n.key}**\n\n${n.result.error ? `Failed: ${n.result.error}\n\n` : ''}${n.result.reports.length} report(s), analyzed ${new Date(n.result.analyzedAt).toLocaleString()} in ${(n.result.timeMs / 1000).toFixed(1)} s\n\nCheckers${n.result.checkersFrom ? ` (${FROM[n.result.checkersFrom]})` : ''}: \`${n.result.checkers.join(', ')}\``,
       );
       item.iconPath = new vscode.ThemeIcon(n.result.error ? 'error' : shown ? 'warning' : 'pass');
       // A click expands the row; opening the TU in the Inspector analyzes it again, so that is a button.

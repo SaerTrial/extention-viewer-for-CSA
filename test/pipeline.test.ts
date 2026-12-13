@@ -58,6 +58,9 @@ import {
   parseAnalyzerConfigHelp,
   parseSetup,
   saveOptions,
+  checkerPlanText,
+  checkersOf,
+  projectCheckerPlan,
 } from '../src/options';
 import {
   DIAGNOSTIC_LINE,
@@ -4891,5 +4894,26 @@ describe('compile_commands.json from gcc builds, and the transformer', () => {
     } finally {
       r.dispose();
     }
+  });
+});
+
+describe('checkers of a project run', () => {
+  const root = '/w';
+  const setting = ['core', 'debug.ExprInspection'];
+  it("takes a file's own list, then the project defaults, then the setting", () => {
+    const opts = { defaults: { checkers: ['core', 'unix'] }, files: { 'a.c': { checkers: ['security'] }, 'b.c': { analyzerConfig: { 'max-nodes': '1' } } } };
+    assert.deepEqual(checkersOf(opts, root, '/w/a.c', setting), { source: 'file', checkers: ['security'] });
+    assert.deepEqual(checkersOf(opts, root, '/w/b.c', setting), { source: 'project', checkers: ['core', 'unix'] });
+    assert.deepEqual(checkersOf({}, root, '/w/b.c', setting), { source: 'setting', checkers: setting });
+  });
+  it('groups the files by list and says it in one line', () => {
+    const files = ['/w/a.c', '/w/b.c', '/w/c.c', '/w/d.c'];
+    const opts = { defaults: { checkers: ['core', 'unix'] }, files: { 'a.c': { checkers: ['security'] } } };
+    const plan = projectCheckerPlan(opts, root, files, setting);
+    assert.deepEqual(plan.map((g) => [g.source, g.files.length]), [['project', 3], ['file', 1]]);
+    assert.equal(checkerPlanText(plan), 'the project defaults (2 checkers) for 3 files, their own list for 1');
+    assert.equal(checkerPlanText(projectCheckerPlan(opts, root, files.slice(1), setting)), 'the project defaults (2 checkers)');
+    assert.equal(checkerPlanText(projectCheckerPlan({}, root, files, setting)), 'the checkers setting (2 checkers)');
+    assert.equal(checkerPlanText(projectCheckerPlan(opts, root, ['/w/a.c'], setting)), "each file's own list (1 file)");
   });
 });

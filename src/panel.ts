@@ -163,6 +163,18 @@ export interface InspectorModel {
   egraphDefault?: boolean;
   /** The checkers of the project defaults (.vscode/csa-inspector.json), when they are set: the file has its own when they differ. */
   defaultCheckers?: string[];
+  /**
+   * What a project run (Analyze project) uses: this file's checkers and where they
+   * come from, the list of every file without its own (the project defaults, else
+   * csaInspector.pathSensitiveCheckers), how many files have their own list, and
+   * the checkers added to every run (debug.Stats).
+   */
+  projectScan?: {
+    from: 'file' | 'project' | 'setting';
+    shared: { from: 'project' | 'setting'; checkers: string[] };
+    ownLists: string[];
+    extra: string[];
+  };
   /** A report to select when the model is shown (opened from a TU's reports). */
   focusReport?: { line: number; column?: number; checker?: string };
   /**
