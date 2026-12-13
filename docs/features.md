@@ -975,6 +975,62 @@ the report each value adds or loses.
 and 11: the loop head is entered 11 times, so 4 and 8 drop the path there, and
 11 gets through the loop to the null dereference after it.
 
+#### On a whole TU, or on the project
+
+An option rarely matters to one function only, and what an analyst usually
+wants to know is what a strategy does to the results: CTU on or off, an
+inlining mode (`ipa`), a node budget (`max-nodes`), a checker preset. *Compare
+on:* above the option picks where the values run:
+
+- **Function**: the comparison above, with the exploded graph.
+- **Whole TU**: each value is one run of every function of the file on screen,
+  without the exploded graph, as *Analyze This File* runs it.
+- **Project…**: the same on TUs of `compile_commands.json`. It is opt-in and
+  bounded: a menu asks which TUs (the active editor's folder, *a sample of N TUs
+  across the project*, the TUs with saved reports, or every TU) and says for
+  each how many clang runs that is and about how long, from the saved runs'
+  times. A choice of more runs than `csaInspector.compareMaxRuns` (200) is
+  refused; the sample is sized to fit it. The runs go
+  `csaInspector.projectJobs` at a time, in a notification with *Cancel*; *Stop*
+  in the panel does the same, and the TUs done with every value are lined up.
+
+The baseline is each TU with its own saved options, and each value overrides
+the option for every TU. A TU's baseline costs no run when its saved run in
+`.vscode/csa-inspector-reports.json` is up to date (same source, checkers and
+options): after *Analyze Project*, a project comparison is one run per TU and
+value. A baseline that did run is saved there, like *Analyze Project* saves it.
+A value a TU already uses is its baseline, not another run.
+
+The table has a row per value: the reports (added and removed against the
+baseline, counted so that *baseline + added − removed* is the total), the
+functions a budget cut short (`debug.Stats`), the CFG blocks reached, the TUs
+clang failed on, and clang's time summed over the TUs. *Reports that differ*
+lists each added or removed report, a click opens its line; *Functions the
+budget cuts short* lists the functions that start or stop hitting a budget; for
+the project, *TUs that differ* lists the TUs where some value changes
+something, most changes first, a click opens the TU's reports. *Use for this
+file* (TU) or *Use for the project* (project, saved in the project defaults:
+a file's own options still win) keeps a value. Choose *Checker preset* under
+*Strategy* in the option list to compare the presets of the Checkers tab.
+
+`ipa` on FFmpeg's `libavfilter/af_arnndn.c` (clang 18): with `none` no call is
+inlined, every function is analyzed on its own, 19 more are cut short by the
+budget, and five of the six reports go, because they need the value a callee
+returns:
+
+![Compare values on the whole TU of af_arnndn.c: ipa none loses five of six reports and 19 more functions hit the budget; basic-inlining and inlining match the baseline dynamic-bifurcate](images/compare-tu.png)
+
+The checker presets on a sample of 16 TUs of FFmpeg's `libavfilter` and
+`libavcodec`, after *Analyze Project*: the 16 baselines come from the saved
+reports, so it is 32 runs, 34 s on 4 CPUs. *Clang defaults* matches the saved
+checkers; *Security* adds 21 reports and drops 3, mostly in `af_arnndn.c`:
+
+![Compare values on the project: checker presets on 16 TUs, Security gives 31 reports (+21 −3), and the three TUs that differ](images/compare-project.png)
+
+Each TU or project comparison is kept in `.vscode/csa-inspector-compare.json`
+(the last ten), and the [agent](agent.md#the-tools) reads it with its
+`comparisons` tool.
+
 Options are saved to `.vscode/csa-inspector.json`, so they can be versioned or
 edited by hand. Options for **this file** only apply when that file is analyzed:
 a loop option saved for `main.c` does nothing to a loop in `loops.c`, even if
@@ -1261,5 +1317,6 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |
-| `csaInspector.projectJobs` | `0` (CPUs) | parallel clang runs for *Analyze Project* |
+| `csaInspector.projectJobs` | `0` (CPUs) | parallel clang runs for *Analyze Project* and a project comparison |
+| `csaInspector.compareMaxRuns` | `200` | the most clang runs a [comparison on the project](#on-a-whole-tu-or-on-the-project) may take |
 | `csaInspector.agent.*` | | the agent's model API, step limit and timeout: see [agent.md](agent.md#settings) |

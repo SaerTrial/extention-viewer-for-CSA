@@ -58,7 +58,8 @@
     layout: {},
     layoutLoaded: false,
     // Options tab, "Compare values": option, chosen values, progress and result.
-    cmp: { option: '', values: null, text: null, running: false, done: 0, total: 0, result: null, error: null },
+    // scope: 'function' | 'tu' | 'project'; sresult, srun: the last whole-TU or project comparison and the one running.
+    cmp: { option: '', values: null, text: null, running: false, done: 0, total: 0, result: null, error: null, scope: 'function', srun: null, sresult: null, serror: null },
     // Set by the graph tab on screen: redraws its note badges and side panel when the notes change.
     notesRefresh: null,
     // The panel shows the Inspector (the tabs) or the Agent.
@@ -2893,8 +2894,8 @@
         render();
         const sec = document.getElementById('cmp');
         if (sec) sec.scrollIntoView({ block: 'start' });
-      }, 'icon', m.functionName ? `Compare values of ${a.name} on ${m.functionName}` : 'Open a function to compare values');
-      b.disabled = !m.functionName;
+      }, 'icon', S.cmp.scope === 'function' ? (m.functionName ? `Compare values of ${a.name} on ${m.functionName}` : 'Open a function to compare values') : `Compare values of ${a.name} on ${S.cmp.scope === 'tu' ? 'the whole TU' : 'the project'}`);
+      b.disabled = S.cmp.scope === 'function' && !m.functionName;
       return b;
     };
     const row = (a) => {
@@ -3049,14 +3050,26 @@
     }
     return [];
   }
+  // The pseudo-option of src/scopeCompare.ts: its values are checker presets.
+  const PRESET_OPTION = '@checker-preset';
+  const SCOPES = [
+    ['function', 'Function', 'One run of the function on screen per value, with its exploded graph: nodes, sinks, calls, reports, budget.'],
+    ['tu', 'Whole TU', 'One whole-TU run (every function, no exploded graph) per value, against the TU with its saved options: reports added and removed, functions cut short, blocks reached, time.'],
+    ['project', 'Project…', 'The same on TUs of compile_commands.json: you pick which (a folder, a sample across the project, every TU) and see how many clang runs that is before it starts. Saved, up-to-date TU runs are the baseline without a run.'],
+  ];
   function compareSection(m, available, byName) {
     const c = S.cmp;
-    const a = byName.get(c.option);
+    const scope = c.scope || 'function';
+    const presets = (m.catalog && m.catalog.presets) || [];
+    const presetOpt = scope !== 'function' && presets.length
+      ? { name: PRESET_OPTION, type: 'enum', values: presets.map((p) => p.id), labels: Object.fromEntries(presets.map((p) => [p.id, p.label])) } : null;
+    const a = c.option === PRESET_OPTION ? presetOpt : byName.get(c.option);
     const choices = a ? (a.type === 'bool' ? ['true', 'false'] : a.values) : null;
-    if (a && !c.values) c.values = suggestedValues(a);
+    if (a && !c.values) c.values = a === presetOpt ? presets.map((p) => p.id) : suggestedValues(a);
     const fnName = m.functionName;
-    const pick = el('select', { onchange: (e) => { S.cmp = Object.assign(S.cmp, { option: e.target.value, values: null, text: null, error: null }); render(); } },
+    const pick = el('select', { onchange: (e) => { S.cmp = Object.assign(S.cmp, { option: e.target.value, values: null, text: null, error: null, serror: null }); render(); } },
       el('option', { value: '' }, 'Choose an option…'),
+      presetOpt ? el('optgroup', { label: 'Strategy' }, el('option', { value: PRESET_OPTION, selected: c.option === PRESET_OPTION || undefined }, 'Checker preset')) : null,
       (m.options.groups || []).map((g) => el('optgroup', { label: g.title },
         g.names.filter((n) => byName.has(n)).map((n) => el('option', { value: n, selected: n === c.option || undefined }, n)))),
       el('optgroup', { label: 'Other analyzer options' }, available.filter((x) => !x.checker && !x.name.includes(':') && !(m.options.featured || []).includes(x.name))
@@ -3065,27 +3078,122 @@
         .map((x) => el('option', { value: x.name, selected: x.name === c.option || undefined }, x.name))));
     let values = null;
     if (a && choices && choices.length) {
-      values = el('span', { class: 'cmp-values' }, choices.map((v) => el('label', {},
+      values = el('span', { class: 'cmp-values' }, choices.map((v) => el('label', { title: a.labels ? (presets.find((p) => p.id === v) || {}).description || '' : '' },
         el('input', { type: 'checkbox', checked: c.values.includes(v) || undefined, onchange: (e) => {
           c.values = e.target.checked ? [...new Set([...c.values, v])] : c.values.filter((x) => x !== v);
           runBtn.disabled = !canRun();
-        } }), ' ' + v)));
+        } }), ' ' + (a.labels ? a.labels[v] || v : v))));
     } else if (a) {
       values = el('input', { type: 'text', class: 'cmp-text', placeholder: 'Values, comma-separated', value: c.text ?? c.values.join(', '),
         oninput: (e) => { c.text = e.target.value; c.values = e.target.value.split(',').map((x) => x.trim()).filter(Boolean); runBtn.disabled = !canRun(); } });
     }
-    const canRun = () => !!(fnName && a && c.values && c.values.length && !c.running);
-    const runBtn = btn(c.running ? `Running ${c.done}/${c.total}…` : fnName ? `Compare on ${fnName}` : 'Compare', () => {
-      c.running = true; c.done = 0; c.total = c.values.length; c.error = null;
-      post({ type: 'compareOption', option: c.option, values: c.values });
+    const busy = c.running || !!c.srun;
+    const ready = scope === 'function' ? !!fnName : scope === 'tu' ? !!m.file : true;
+    const canRun = () => !!(ready && a && c.values && c.values.length && !busy);
+    const target = scope === 'function' ? fnName : scope === 'tu' ? m.fileName : 'TUs of the project';
+    const runLabel = c.running ? `Running ${c.done}/${c.total}…`
+      : c.srun ? `Running ${c.srun.done}/${c.srun.total}…`
+      : !ready ? 'Compare' : scope === 'project' ? 'Compare on the project…' : `Compare on ${target}`;
+    const runBtn = btn(runLabel, () => {
+      if (scope === 'function') {
+        c.running = true; c.done = 0; c.total = c.values.length; c.error = null;
+      } else {
+        c.srun = { done: 0, total: 0, label: '' }; c.serror = null;
+      }
+      post({ type: 'compareOption', option: c.option, values: c.values, scope });
       render();
-    }, 'primary', 'One clang run per value, with this file\'s other saved options and the path-sensitive checkers');
+    }, 'primary', SCOPES.find((x) => x[0] === scope)[2]);
     runBtn.disabled = !canRun();
+    const scopeBar = el('span', { class: 'cmp-scope' }, el('span', { class: 'note' }, 'Compare on:'),
+      SCOPES.map(([id, label, title]) => {
+        const b = btn(label, () => {
+          c.scope = id;
+          if (id === 'function' && c.option === PRESET_OPTION) Object.assign(c, { option: '', values: null });
+          render();
+        }, id === scope ? 'small on' : 'small', title);
+        b.disabled = busy;
+        return b;
+      }));
+    const why = scope === 'function' ? (fnName ? null : 'Open a function to compare: each value is one run of that function.')
+      : scope === 'tu' ? `Each value is one run of every function of ${m.fileName}, without the exploded graph; the TU with its saved options is the baseline.`
+      : 'Each value is one whole-TU run of each TU you pick next; you see how many clang runs that is before anything starts.';
+    const sr = c.sresult;
     return fold('compare', 'Compare values', null, el('div', { class: 'cmp' },
-      fnName ? null : el('p', { class: 'note' }, 'Open a function to compare: each value is one run of that function.'),
-      el('div', { class: 'toolbar' }, pick, values, runBtn),
-      c.error ? el('p', { class: 'warn' }, c.error) : null,
-      c.result ? compareTable(m, c.result) : null), { open: true, id: 'cmp' });
+      el('div', { class: 'toolbar' }, scopeBar),
+      why ? el('p', { class: 'note' }, why) : null,
+      el('div', { class: 'toolbar' }, pick, values, runBtn,
+        c.srun ? btn('Stop', () => post({ type: 'stopCompare' }), 'small', 'Stop the comparison: the TUs done so far are lined up') : null),
+      c.srun && c.srun.total ? el('p', { class: 'note' }, `${c.srun.label}: ${c.srun.done} of ${c.srun.total} runs`, c.srun.file ? ` · ${c.srun.file}` : '', c.srun.plan ? ` (${c.srun.plan})` : '') : null,
+      scope === 'function' && c.error ? el('p', { class: 'warn' }, c.error) : null,
+      scope !== 'function' && c.serror ? el('p', { class: 'warn' }, c.serror) : null,
+      scope === 'function' && c.result ? compareTable(m, c.result) : null,
+      scope !== 'function' && sr && (scope === sr.scope) ? scopeTable(m, sr) : null), { open: true, id: 'cmp' });
+  }
+  // A whole-TU or project comparison (src/scopeCompare.ts): a row per value, then the TUs that differ.
+  function scopeTable(m, r) {
+    const presets = (m.catalog && m.catalog.presets) || [];
+    const name = r.option === PRESET_OPTION ? 'checker preset' : r.option;
+    const show = (v) => (r.option === PRESET_OPTION ? ((presets.find((p) => p.id === v) || {}).label || v) : v);
+    const base = r.rows[0];
+    const pct = (x) => (x.totalBlocks ? `${Math.round((1000 * (x.totalBlocks - x.unreachableBlocks)) / x.totalBlocks) / 10}%` : '?');
+    const secs = (ms) => (ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
+    const delta = (v, b) => (v === undefined ? '?' : b === undefined || v === b ? String(v) : `${v} (${v > b ? '+' : '−'}${Math.abs(v - b)})`);
+    const stale = r.scope === 'tu' && r.file && m.file && !m.file.endsWith(r.file);
+    const where = r.scope === 'tu' ? (r.file || '') : `${r.files.length} TU${r.files.length === 1 ? '' : 's'}${r.planned > r.files.length ? ` of ${r.planned} planned` : ''}`;
+    const sameAll = r.rows.slice(1).every((x) => !x.addedCount && !x.removedCount && !x.newlyCut.length && !x.noLongerCut.length && x.failed === base.failed);
+    const reportLine = (x, sign, cls) => el('div', { class: cls + ' link', title: `${x.tu}${x.function ? ' · ' + x.function : ''}`,
+      onclick: () => post({ type: 'openCompareTu', tu: x.tu, file: x.file, line: x.line, column: x.column }) },
+      `${sign} ${x.checker ? '[' + x.checker + '] ' : ''}${x.label}`, r.scope === 'project' ? el('span', { class: 'note' }, ` · ${x.tu}`) : null);
+    return el('div', {},
+      el('p', { class: 'note' }, el('code', {}, name), ` on ${where}`, stale ? el('span', { class: 'warn' }, ' (another file; compare again for this one)') : null,
+        r.checkersNote ? ` · checkers: ${r.checkersNote}` : '',
+        ` · ${r.runs} clang run${r.runs === 1 ? '' : 's'}${r.baselineSaved ? `, ${r.baselineSaved} baseline${r.baselineSaved === 1 ? '' : 's'} from the saved reports` : ''}, ${secs(r.wallMs)}`,
+        r.stopped ? el('span', { class: 'warn' }, ' · stopped: only the TUs done with every value are lined up') : null),
+      el('table', { class: 'cmp-table' },
+        el('tr', {}, ['Value', 'TUs', 'Reports', 'Cut short', 'Blocks reached', 'Failed', 'clang time', ''].map((h) => el('th', {}, h))),
+        r.rows.map((x) => el('tr', { class: x.baseline ? 'cur' : '' },
+          el('td', { class: 'mono' }, show(x.value), x.baseline ? el('span', { class: 'badge', title: 'Each TU with its saved options' }, 'baseline') : null),
+          el('td', { title: x.reused ? `${x.reused} TU(s) already use this value: their baseline counts` : '' }, String(x.files)),
+          el('td', { title: x.baseline ? '' : `${x.addedCount} report(s) the baseline lacks, ${x.removedCount} of the baseline's gone` },
+            String(x.reports), x.addedCount ? el('span', { class: 'add' }, ` +${x.addedCount}`) : null, x.removedCount ? el('span', { class: 'del' }, ` −${x.removedCount}`) : null),
+          el('td', { class: x.budgetHit ? 'warn' : '', title: [...x.newlyCut.map((t) => '+ ' + t), ...x.noLongerCut.map((t) => '− ' + t)].join('\n') },
+            x.budgetHit === undefined ? '?' : `${x.budgetHit} of ${x.functions}`,
+            x.newlyCut.length ? el('span', { class: 'del' }, ` +${x.newlyCut.length}`) : null, x.noLongerCut.length ? el('span', { class: 'add' }, ` −${x.noLongerCut.length}`) : null),
+          el('td', {}, pct(x)),
+          el('td', { class: x.failed ? 'warn' : '' }, delta(x.failed, x.baseline ? undefined : base.failed)),
+          el('td', {}, secs(x.timeMs)),
+          el('td', {}, x.baseline ? null : r.scope === 'tu'
+            ? btn('Use for this file', () => post({ type: 'useCompareValue', option: r.option, value: x.value, target: 'file' }), '', `Save ${r.option === PRESET_OPTION ? 'the ' + show(x.value) + ' checkers' : optSet(r.option, x.value)} for this file and re-run`)
+            : btn('Use for the project', () => post({ type: 'useCompareValue', option: r.option, value: x.value, target: 'project' }), '', `Save ${r.option === PRESET_OPTION ? 'the ' + show(x.value) + ' checkers' : optSet(r.option, x.value)} in the project defaults (a file's own options still win)`))))),
+      sameAll ? el('p', { class: 'note' }, 'Every value gives the same reports, budget hits and failures as the baseline on these TUs.') : null,
+      r.rows.slice(1).some((x) => x.addedCount || x.removedCount)
+        ? el('details', { open: r.scope === 'tu' || undefined }, el('summary', {}, 'Reports that differ from the baseline'),
+            el('div', { class: 'plain mono' }, r.rows.slice(1).filter((x) => x.addedCount || x.removedCount).map((x) =>
+              el('div', { class: 'cmp-diff' }, el('b', {}, show(x.value) + ': '),
+                x.added.map((t) => reportLine(t, '+', 'add')), x.removed.map((t) => reportLine(t, '−', 'del')),
+                x.added.length + x.removed.length < x.addedCount + x.removedCount ? el('div', { class: 'note' }, `… and ${x.addedCount + x.removedCount - x.added.length - x.removed.length} more`) : null))))
+        : null,
+      r.rows.slice(1).some((x) => x.newlyCut.length || x.noLongerCut.length)
+        ? el('details', {}, el('summary', {}, 'Functions the budget cuts short, against the baseline'),
+            el('div', { class: 'plain mono' }, r.rows.slice(1).filter((x) => x.newlyCut.length || x.noLongerCut.length).map((x) =>
+              el('div', { class: 'cmp-diff' }, el('b', {}, show(x.value) + ': '),
+                x.newlyCut.map((t) => el('div', { class: 'del' }, '+ ' + t)), x.noLongerCut.map((t) => el('div', { class: 'add' }, '− ' + t))))))
+        : null,
+      r.scope === 'project' && r.diffs.length
+        ? el('details', { open: true }, el('summary', {}, `TUs that differ (${r.diffs.length} of ${r.files.length})`),
+            el('table', { class: 'cmp-table' },
+              el('tr', {}, el('th', {}, 'TU'), el('th', {}, 'Baseline'), r.rows.slice(1).map((x) => el('th', {}, show(x.value)))),
+              r.diffs.slice(0, 100).map((d) => el('tr', {},
+                el('td', { class: 'mono' }, link(d.tu, () => post({ type: 'openCompareTu', tu: d.tu })), d.baseline.error ? el('span', { class: 'warn', title: d.baseline.error }, ' ⚠') : null),
+                el('td', {}, String(d.baseline.reports)),
+                d.values.map((v) => el('td', { class: v.same ? 'note' : '', title: v.error || '' },
+                  v.error ? el('span', { class: 'warn' }, 'failed') : String(v.reports),
+                  v.added ? el('span', { class: 'add' }, ` +${v.added}`) : null, v.removed ? el('span', { class: 'del' }, ` −${v.removed}`) : null,
+                  v.budgetHit !== undefined && d.baseline.budgetHit !== undefined && v.budgetHit !== d.baseline.budgetHit
+                    ? el('span', { class: 'note', title: 'functions cut short' }, ` ✂${v.budgetHit}`) : null))))),
+            r.diffs.length > 100 ? el('p', { class: 'note' }, `… and ${r.diffs.length - 100} more TUs (all in .vscode/csa-inspector-compare.json)`) : null)
+        : null,
+    );
   }
   function compareTable(m, r) {
     const base = r.rows.find((x) => x.current);
@@ -3999,6 +4107,13 @@
       el('h4', {}, `Reports (${t.reports.length})`),
       t.reports.length ? t.reports.map((w) => tuReportView(w, t.file)) : el('p', { class: 'note' }, t.error ? 'None: clang could not analyze the file.' : 'None.'));
   }
+  // A comparison of analysis strategies the agent read (the comparisons tool): the table of the Options tab.
+  function comparisonEvidence(s) {
+    const d = s.data;
+    return el('div', { class: 'ag-ev-body scroll cmp' },
+      scopeTable(S.model || {}, d.comparison),
+      d.others.length ? el('p', { class: 'note' }, 'Also saved: ', d.others.map((o) => `${o.option} on ${o.scope === 'tu' ? 'a TU' : 'the project'}`).join(', ')) : null);
+  }
   function fillEvidence(pane, st) {
     pane.innerHTML = '';
     const s = S.agent.sel !== null ? findStep(st, S.agent.sel) : defaultStep(st);
@@ -4012,7 +4127,7 @@
       pane.append(el('div', { class: 'ag-ev-body' }, el('div', { class: 'alert warning' }, s.summary || 'The step gave nothing to show.'), el('p', { class: 'note' }, 'The model was told why, and could try again.')));
       return;
     }
-    const body = { call_graph: callGraphEvidence, cross_cfg: crossCfgEvidence, run: runEvidence, definition: definitionEvidence, project: projectEvidence, taint_graph: taintGraphEvidence, taint_rule: taintRuleEvidence, reports: reportsEvidence, tu: tuEvidence }[d.kind];
+    const body = { call_graph: callGraphEvidence, cross_cfg: crossCfgEvidence, run: runEvidence, definition: definitionEvidence, project: projectEvidence, taint_graph: taintGraphEvidence, taint_rule: taintRuleEvidence, reports: reportsEvidence, tu: tuEvidence, comparison: comparisonEvidence }[d.kind];
     if (body) add(pane, body(s));
   }
 
@@ -4290,6 +4405,14 @@
       if (S.tab === 'egraph' && S.solverRefresh) S.solverRefresh();
     } else if (msg.type === 'compareProgress') {
       Object.assign(S.cmp, { running: msg.done < msg.total, done: msg.done, total: msg.total });
+      if (S.tab === 'options') render();
+    } else if (msg.type === 'scopeCompareProgress') {
+      S.cmp.srun = Object.assign(S.cmp.srun || {}, { done: msg.done, total: msg.total, label: msg.label, file: msg.file || null }, msg.plan ? { plan: msg.plan } : {});
+      if (S.tab === 'options') render();
+    } else if (msg.type === 'scopeCompareResult') {
+      Object.assign(S.cmp, { srun: null, sresult: msg.result || S.cmp.sresult, serror: msg.error || null });
+      // The form shows what the result compared: a comparison the agent or another window ran included.
+      if (msg.result) Object.assign(S.cmp, { scope: msg.result.scope, option: msg.result.option, values: msg.result.rows.filter((x) => !x.baseline).map((x) => x.value), text: null });
       if (S.tab === 'options') render();
     } else if (msg.type === 'compareResult') {
       Object.assign(S.cmp, { running: false, result: msg.result || S.cmp.result, error: msg.error || null });
