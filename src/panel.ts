@@ -81,10 +81,12 @@ export interface Alert {
   file?: string;
   line?: number;
   column?: number;
-  /** A fix the panel offers next to the alert: build the CTU index, open Options, or change the time limit (in Options too). */
-  action?: 'buildCtu' | 'options' | 'timeLimit';
+  /** A fix the panel offers next to the alert: build the CTU index, open Options, change the time limit (in Options too), or fix the checker lists. */
+  action?: 'buildCtu' | 'options' | 'timeLimit' | 'fixCheckers';
   /** The words of the action's link, when not its usual ones: "Rebuild CTU index". */
   actionLabel?: string;
+  /** With action 'fixCheckers': the checkers to take out of the saved checker lists, and what to put in. */
+  checkerFix?: { remove: string[]; add: string[] };
   /** With action 'options': the option to show (the Options tab opens filtered on it). */
   filter?: string;
 }

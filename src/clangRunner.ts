@@ -6,7 +6,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { isRunnableChecker } from './debugCheckers';
 import { FlagRules, applyFlagRules, loadFlagRules } from './flagRules';
-import { analyzerConfigFlags } from './options';
+import { analyzerConfigFlags, splitCheckers } from './options';
+import { parseCheckerHelp } from './parsers';
 
 export interface RunnerConfig {
   clangPath: string;
@@ -36,6 +37,9 @@ export interface FileOptions {
 }
 
 /** The most clang may print on stdout or stderr in one run (a dump of a large function is tens of MB). */
+/** How long a run waits for clang's checker lists (ClangRunner.knownCheckers) before it goes without them. */
+const KNOWN_CHECKERS_WAIT_MS = 3000;
+
 const MAX_OUTPUT = 256 * 1024 * 1024;
 
 /** Has clang print the time it spent on each function it analyzes. */
@@ -73,6 +77,8 @@ export interface RunResult {
   signal?: string;
   /** The time limit of the run stopped clang (then `signal` is SIGTERM). */
   timedOut?: RunLimit;
+  /** Checkers of the run's list this clang doesn't have: left out of the command line (splitCheckers). */
+  leftOut?: string[];
 }
 
 export interface CompileEntry {
@@ -523,7 +529,7 @@ export class ClangRunner {
    */
   async analyzeTu(file: string, fileOptions?: FileOptions, extraCheckers: string[] = [], signal?: AbortSignal): Promise<RunResult & { plist: string; checkers: string[] }> {
     const out = this.tempFile(`tu-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.plist`);
-    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
+    const { checkers, leftOut } = await this.checkersFor([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers], fileOptions);
     // -analyzer-output takes the last value: plist-multi-file after the text that run() asks for. The plist
     // consumer prints each warning (without its notes) as text too.
     const flags = [`-analyzer-checker=${checkers.join(',')}`, SHOW_TIME, PRINT_RANGES, '-analyzer-output=plist-multi-file'];
@@ -537,7 +543,7 @@ export class ClangRunner {
       // clang stopped before writing it (an error, or cancelled)
     }
     fs.rmSync(out, { force: true });
-    return { ...r, plist, checkers };
+    return { ...r, plist, checkers, ...leftOut };
   }
 
   /**
@@ -556,7 +562,7 @@ export class ClangRunner {
     dump = true,
   ): Promise<RunResult & { dotPath: string }> {
     const dotPath = dump ? this.tempFile(`egraph-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.dot`) : '';
-    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
+    const { checkers, leftOut } = await this.checkersFor([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers], fileOptions);
     // The ranges tell what a report points at: `q.c:5:65:{5:76-5:77}: warning: …` (taintFlows() looks for a tainted value there).
     const flags = [`-analyzer-checker=${checkers.join(',')}`, ...(dump ? [`-analyzer-dump-egraph=${dotPath}`] : []), PRINT_RANGES];
     if (analyzeFunction) {
@@ -571,7 +577,7 @@ export class ClangRunner {
     if (r.aborted && dotPath) {
       fs.rmSync(dotPath, { force: true }); // whatever clang had written
     }
-    return { ...r, dotPath };
+    return { ...r, dotPath, ...leftOut };
   }
 
   /** `clang -cc1 -analyzer-config-help` for the configured clang. */
@@ -603,7 +609,7 @@ export class ClangRunner {
 
   private cc1Help(flag: string): Promise<string> {
     return new Promise((resolve) => {
-      execFile(this.cfg.clangPath, ['-cc1', flag], { maxBuffer: 16 * 1024 * 1024 }, (_e, so, se) => resolve(so + se));
+      execFile(this.cfg.clangPath, ['-cc1', flag], { maxBuffer: 16 * 1024 * 1024, timeout: 60_000 }, (_e, so, se) => resolve(so + se));
     });
   }
 
@@ -611,24 +617,68 @@ export class ClangRunner {
    * Run extra checkers on top of the path-sensitive checkers, so the engine
    * explores exactly as in the exploded-graph run (checkers can split states).
    */
-  runWithPathCheckers(
+  async runWithPathCheckers(
     file: string,
     extraCheckers: string[],
     extraConfig: Record<string, string>,
     analyzeFunction: string | undefined,
     fileOptions?: FileOptions,
   ): Promise<RunResult> {
-    const checkers = this.runnable([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers]);
+    const { checkers, leftOut } = await this.checkersFor([...(fileOptions?.checkers ?? this.cfg.pathCheckers), ...extraCheckers], fileOptions);
     const fo: FileOptions = {
       ...(fileOptions ?? NO_FILE_OPTIONS),
       analyzerConfig: { ...(fileOptions?.analyzerConfig ?? {}), ...extraConfig },
     };
-    return this.run(file, [`-analyzer-checker=${checkers.join(',')}`], { analyzeFunction, fileOptions: fo });
+    return { ...(await this.run(file, [`-analyzer-checker=${checkers.join(',')}`], { analyzeFunction, fileOptions: fo })), ...leftOut };
   }
 
   /** Dedupe and drop checkers that must never run (debug.View*, debug.CheckerDocumentation). */
   private runnable(checkers: string[]): string[] {
     const list = [...new Set(checkers)].filter(isRunnableChecker);
     return list.length ? list : ['core'];
+  }
+
+  private known?: { key: string; names: Promise<Set<string> | undefined> };
+
+  /**
+   * Every checker this clang has, from its three lists (the developer list has the hidden
+   * modeling checkers too). Undefined when it printed none: clang can't run. Read again when
+   * the binary changes, as when an upgrade replaces the clang a path names.
+   */
+  knownCheckers(): Promise<Set<string> | undefined> {
+    let key = this.cfg.clangPath;
+    try {
+      const real = fs.realpathSync(this.cfg.clangPath);
+      key += `\0${real}\0${fs.statSync(real).mtimeMs}`;
+    } catch {
+      // a name looked up on PATH, or no such file: the path is all there is
+    }
+    if (this.known?.key !== key) {
+      const names = this.checkerHelp().then((h) => {
+        const all = [h.stable, h.alpha, h.developer].flatMap((t) => parseCheckerHelp(t).map((c) => c.name));
+        return all.length ? new Set(all) : undefined;
+      });
+      this.known = { key, names };
+    }
+    return this.known.names;
+  }
+
+  /**
+   * The checkers a run takes from a list: runnable ones this clang has. A checker another
+   * clang had (the list is older than this clang) would stop the run, so it is left out, and
+   * `leftOut` names it for the caller to tell.
+   */
+  private async checkersFor(list: string[], fo?: FileOptions): Promise<{ checkers: string[]; leftOut: { leftOut?: string[] } }> {
+    // clang prints its lists in milliseconds. One that takes longer (a busy machine, a clang
+    // that hangs) does not hold the run up: it goes with the whole list, and a later one checks.
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(resolve, KNOWN_CHECKERS_WAIT_MS, undefined);
+      timer.unref?.();
+    });
+    const known = await Promise.race([this.knownCheckers(), late]);
+    clearTimeout(timer);
+    const { run, leftOut } = splitCheckers([...new Set(list)], known, fo);
+    return { checkers: this.runnable(run), leftOut: leftOut.length ? { leftOut } : {} };
   }
 }

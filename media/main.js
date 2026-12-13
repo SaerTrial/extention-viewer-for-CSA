@@ -715,6 +715,7 @@
       a.action === 'buildCtu' ? [' ', link(a.actionLabel || 'Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
       a.action === 'options' ? [' ', link(a.actionLabel || (a.filter ? `Open ${a.filter}` : 'Open Options'), () => openOptions(m, a.filter)), ' ·'] : null,
       a.action === 'timeLimit' ? [' ', link('Change the time limit', () => openOptions(m, 'timeoutSeconds')), ' ·'] : null,
+      a.action === 'fixCheckers' ? [' ', link(a.actionLabel || 'Remove from the checker list', () => post({ type: 'fixCheckers', remove: a.checkerFix.remove, add: a.checkerFix.add })), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
     // The page is newer than the extension code this window runs: clicks that code doesn't know are dropped.
     const stale = STALE_HOST ? el('div', { class: 'alert warning' },

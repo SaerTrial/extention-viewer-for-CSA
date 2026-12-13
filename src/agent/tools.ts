@@ -691,7 +691,13 @@ const runCheckers: AgentTool = {
     }
     const ctu = ctuArg ?? (a.egraphOptions.analyzerConfig['experimental-enable-naive-ctu-analysis'] === 'true');
     // CTU on by the file's options, with an index this clang can't load: the run imported nothing.
-    const staleNote = ctu && stale ? `${stale} ${REBUILD_ASK}` : '';
+    const leftOut = [...new Set([...Object.values(a.runs), a.slow, a.egraphRun].flatMap((r) => r?.leftOut ?? []))];
+    const staleNote = [
+      ctu && stale ? `${stale} ${REBUILD_ASK}` : '',
+      leftOut.length ? `This clang has no ${leftOut.join(', ')}: the file's checker list names ${leftOut.length === 1 ? 'it' : 'them'}, and the run left ${leftOut.length === 1 ? 'it' : 'them'} out.` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     const d = runData(ctx, a, where.fn, checkers, ctu);
     await locateBodies(ctx, where.file, d.notInlined, signal);
     const w = d.warnings;
