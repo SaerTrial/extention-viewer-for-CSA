@@ -172,6 +172,8 @@ export interface InspectorModel {
   changes?: RunChanges;
   diagnostics: Diagnostic[];
   reports: BugReport[];
+  /** Of a TU without reports: why its run gave none (it stopped early, or the file does not compile). */
+  tuFailure?: string;
   stats: FunctionStats[];
   printStates: unknown[];
   /** Checkers in the exploded-graph run for this file. */

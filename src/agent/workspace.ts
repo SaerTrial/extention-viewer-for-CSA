@@ -8,6 +8,7 @@ import { egraphRunOptions, type ClangRunner, type FileOptions } from '../clangRu
 import { cleanOptionSet, fileKey, loadOptions, saveOptions } from '../options';
 import { analysisTimeMs, parseAnalyzedFunctions, parseCfgDump, parseClangDiagnostics, parseStats } from '../parsers';
 import { buildProjectIndex, type ProjectIndex } from '../projectIndex';
+import { runFailure } from '../runFailure';
 import { defaultRulesPath, isTaintConfigOption, readRulesFile, ruleProblem, taintConfigOption, writeRulesFile, type TaintRule } from '../taintConfig';
 import type { ToolchainReport } from '../toolchain';
 import { loadReports, runKey, storeTuResult, tuReports, tuResultOf } from '../tuReports';
@@ -209,8 +210,7 @@ export function workspaceContext(w: WorkspaceSetup): AgentToolContext {
       if (cfg) {
         return { cfg };
       }
-      const err = r.stderr.split('\n').find((l) => /error:/.test(l));
-      return { error: err ?? (r.code !== 0 ? `clang exited with ${r.code}` : undefined) };
+      return { error: runFailure(r)?.message };
     },
     functions(file, signal) {
       let p = lists.get(file);

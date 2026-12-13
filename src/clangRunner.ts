@@ -15,7 +15,16 @@ export interface RunnerConfig {
   pathCheckers: string[];
   compileCommands?: string; // explicit path to compile_commands.json
   workspaceRoots: string[];
+  /** The time limit of a run (csaInspector.timeoutSeconds). */
   timeoutMs: number;
+  /** The time limit of a whole-TU run, every function of a file (csaInspector.tuTimeoutSeconds); 0: none. Unset: timeoutMs. */
+  tuTimeoutMs?: number;
+}
+
+/** The time limit of a run, and the setting that sets it (for the message when it runs out). */
+export interface RunLimit {
+  ms: number;
+  setting: string;
 }
 
 /** Per-file analyzer options (see options.ts). */
@@ -25,6 +34,9 @@ export interface FileOptions {
   extraArgs: string[];
   checkers?: string[];
 }
+
+/** The most clang may print on stdout or stderr in one run (a dump of a large function is tens of MB). */
+const MAX_OUTPUT = 256 * 1024 * 1024;
 
 /** Has clang print the time it spent on each function it analyzes. */
 export const SHOW_TIME = '-analyzer-display-progress';
@@ -57,6 +69,10 @@ export interface RunResult {
   code: number | null;
   /** The run was stopped through its AbortSignal: there is no result to read. */
   aborted?: boolean;
+  /** The signal that ended clang (SIGSEGV, SIGKILL…): then `code` is 1 and says nothing. */
+  signal?: string;
+  /** The time limit of the run stopped clang (then `signal` is SIGTERM). */
+  timedOut?: RunLimit;
 }
 
 export interface CompileEntry {
@@ -392,7 +408,7 @@ export class ClangRunner {
   async run(
     file: string,
     cc1Flags: string[],
-    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean; signal?: AbortSignal; output?: string } = {},
+    opts: { analyzeFunction?: string; fileOptions?: FileOptions; onlyTheseCheckers?: boolean; signal?: AbortSignal; output?: string; limit?: RunLimit } = {},
   ): Promise<RunResult> {
     const { flags, cwd } = await this.compileCommand(file, opts.fileOptions);
     const fo = opts.fileOptions ?? NO_FILE_OPTIONS;
@@ -433,20 +449,38 @@ export class ClangRunner {
         code: 1,
       });
     }
+    const limit = opts.limit ?? { ms: this.cfg.timeoutMs, setting: 'csaInspector.timeoutSeconds' };
     return new Promise((resolve) => {
       execFile(
         this.cfg.clangPath,
         args,
         // The signal stops clang: the run was cancelled, or another function was opened.
-        { cwd, maxBuffer: 256 * 1024 * 1024, timeout: this.cfg.timeoutMs, signal: opts.signal },
+        { cwd, maxBuffer: MAX_OUTPUT, timeout: limit.ms, signal: opts.signal },
         (err, stdout, stderr) => {
-          const errCode = (err as { code?: unknown } | null)?.code;
+          const e = err as { code?: unknown; name?: string; killed?: boolean; signal?: string | null } | null;
+          const errCode = e?.code;
           const code = !err ? 0 : typeof errCode === 'number' ? errCode : 1;
           if (errCode === 'ENOENT') {
             stderr = `Could not start clang at "${this.cfg.clangPath}". Set csaInspector.clangPath.\n` + stderr;
           }
-          const aborted = (err as { name?: string } | null)?.name === 'AbortError' || errCode === 'ABORT_ERR' || undefined;
-          resolve({ args: [this.cfg.clangPath, ...args], cwd, stdout, stderr, code, aborted });
+          const aborted = e?.name === 'AbortError' || errCode === 'ABORT_ERR' || undefined;
+          const tooMuch = errCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          if (tooMuch) {
+            stderr += `\nerror: clang printed more than ${MAX_OUTPUT / 1024 / 1024} MB, so CSA Inspector stopped it\n`;
+          }
+          // Killed by Node, and neither cancelled nor cut off for its output: the time limit ran out.
+          const timedOut = !aborted && !tooMuch && e?.killed === true && limit.ms > 0 ? limit : undefined;
+          const signal = !aborted && e?.signal ? e.signal : undefined;
+          resolve({
+            args: [this.cfg.clangPath, ...args],
+            cwd,
+            stdout,
+            stderr,
+            code,
+            ...(aborted ? { aborted } : {}),
+            ...(signal ? { signal } : {}),
+            ...(timedOut ? { timedOut } : {}),
+          });
         },
       );
     });
@@ -493,7 +527,9 @@ export class ClangRunner {
     // -analyzer-output takes the last value: plist-multi-file after the text that run() asks for. The plist
     // consumer prints each warning (without its notes) as text too.
     const flags = [`-analyzer-checker=${checkers.join(',')}`, SHOW_TIME, PRINT_RANGES, '-analyzer-output=plist-multi-file'];
-    const r = await this.run(file, flags, { fileOptions, signal, output: out });
+    // Every function of the file: longer than a run of one function may take.
+    const limit = { ms: this.cfg.tuTimeoutMs ?? this.cfg.timeoutMs, setting: this.cfg.tuTimeoutMs === undefined ? 'csaInspector.timeoutSeconds' : 'csaInspector.tuTimeoutSeconds' };
+    const r = await this.run(file, flags, { fileOptions, signal, output: out, limit });
     let plist = '';
     try {
       plist = fs.readFileSync(out, 'utf8');

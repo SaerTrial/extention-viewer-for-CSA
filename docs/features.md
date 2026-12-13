@@ -81,6 +81,25 @@ call graph of the TU shows at once; the reports follow when clang is done, which
 for a large TU takes a while (FFmpeg's `libavfilter/avfiltergraph.c`: 13 s with
 clang's defaults).
 
+clang writes the reports of a TU when it is done with every function, so a run
+that stops early has none. The panel then says why, above the tabs and in the
+Reports tab, with *TU analysis failed* in the header, and the CSA Reports view
+puts the reason on the TU's row:
+
+* *clang did not finish within 600 s (csaInspector.tuTimeoutSeconds): it was
+  still analyzing filter_channel*: the time limit of a whole TU (a run of one
+  function has `csaInspector.timeoutSeconds`). It also says when Z3 is the
+  file's solver or CTU is on, which make the analysis much slower. Raise the
+  limit, or lower `max-nodes` in the Options tab;
+* *clang crashed while analyzing activate (in filter_samples, at
+  af_crossfeed.c:127:5)*: from clang's crash report, which is in the Raw tab;
+* *clang was killed by SIGKILL while analyzing …*: the system stopped it,
+  often for lack of memory (`SIGSEGV` with no crash report: a stack overflow);
+* the error clang printed (the file does not compile here, a bad option), or
+  its exit code.
+
+![af_afftdn.c of FFmpeg stopped by a 2 s limit: TU analysis failed in the header, the reason above the tabs and in the Reports tab, and on the TU's row of the CSA Reports view](images/tu-failed.png)
+
 ### The project: the CSA Reports view
 
 **Analyze Project** (the run-all button of the *CSA Reports* view, its
@@ -1313,7 +1332,8 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.collectStats` | `true` | add `debug.Stats` to the path-sensitive runs |
 | `csaInspector.maxExplodedGraphNodes` | `2000` | above this, show the node list only |
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
-| `csaInspector.timeoutSeconds` | `120` | per clang run |
+| `csaInspector.timeoutSeconds` | `120` | time limit of a clang run of a function (and of the quick runs of a file) |
+| `csaInspector.tuTimeoutSeconds` | `600` | time limit of a whole-TU run: the TU view, *Analyze Project*, the agent's `analyze_tu`; `0`: none |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |

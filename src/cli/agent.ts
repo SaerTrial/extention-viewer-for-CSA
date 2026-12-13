@@ -127,7 +127,7 @@ async function main(argv: string[]): Promise<number> {
     stop((e as Error).message);
   }
   const pathCheckers = ['core', 'debug.ExprInspection'];
-  const runnerCfg = { clangPath: choice.clang, extraArgs: [], pathCheckers, compileCommands: opts.compileCommands, workspaceRoots: [root], timeoutMs: 120_000 };
+  const runnerCfg = { clangPath: choice.clang, extraArgs: [], pathCheckers, compileCommands: opts.compileCommands, workspaceRoots: [root], timeoutMs: 120_000, tuTimeoutMs: 600_000 };
   const cc = findCompileCommands(runnerCfg);
   const runner = new ClangRunner(runnerCfg);
   let names: Promise<string[]> | undefined;

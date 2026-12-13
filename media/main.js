@@ -628,7 +628,10 @@
       header.append(el('span', { class: 'badge ' + (m.pending.cancelled ? 'warn' : 'running'), title: 'clang analyzes every function of the TU with the checkers of the Checkers tab' },
         m.pending.cancelled ? 'TU analysis: cancelled' : 'analyzing the TU…'));
     }
-    if (!m.functionName && !m.pending) {
+    if (!m.functionName && !m.pending && m.tuFailure) {
+      header.append(el('span', { class: 'badge clickable bad', title: 'The run of every function of this TU gave no reports: ' + m.tuFailure + '. Click for details.', onclick: () => { S.tab = 'reports'; render(); } },
+        'TU analysis failed'));
+    } else if (!m.functionName && !m.pending) {
       const n = (m.reports || []).length;
       header.append(el('span', { class: 'badge clickable ' + (n ? 'warn' : 'good'), title: 'Reports of every function of this TU, with the checkers of the Checkers tab. Click for the list.', onclick: () => { S.tab = 'reports'; render(); } },
         `${n} report${n === 1 ? '' : 's'} in ${m.functions.length} function${m.functions.length === 1 ? '' : 's'}`));
@@ -2101,7 +2104,8 @@
       side.innerHTML = '';
       const r = reports[S.report.idx];
       if (!r) {
-        add(side, el('p', { class: 'note' }, 'No reports for this function. Enable checkers in the Checkers tab, or add clang_analyzer_* calls (Debug checkers tab → debug.ExprInspection).'));
+        add(side, el('p', { class: 'note' }, tu && m.tuFailure ? 'Nothing to show: the run of this TU failed (left).' :
+          'No reports for this function. Enable checkers in the Checkers tab, or add clang_analyzer_* calls (Debug checkers tab → debug.ExprInspection).'));
         return;
       }
       const node = tu ? null : findReportNode(m, r);
@@ -2148,7 +2152,9 @@
               el('td', { class: 'mono note' }, r.checker || ''),
               el('td', { class: 'mono note' }, String(r.path.length)),
               tu ? el('td', {}, r.entry || r.function ? btn('Inspect', (e) => { e.stopPropagation(); openFn(r); }, 'small', 'Open ' + (r.entry || r.function) + ' in the Inspector') : null) : null)))
-        : el('p', {}, tu ? ['No reports in this TU with these checkers. Try a preset in the ', link('Checkers tab', () => { S.tab = 'checkers'; render(); }), '.'] : 'No reports.'),
+        : tu && m.tuFailure
+          ? el('p', { class: 'eg-why' }, 'No reports: the run of this TU failed. ', el('b', {}, m.tuFailure), '. ', link('Raw output', () => { S.tab = 'raw'; render(); }))
+          : el('p', {}, tu ? ['No reports in this TU with these checkers. Try a preset in the ', link('Checkers tab', () => { S.tab = 'checkers'; render(); }), '.'] : 'No reports.'),
       droppedReports(m).length ? [el('h3', {}, `Found but not emitted (${droppedReports(m).length})`),
         el('p', { class: 'note' }, 'A node of the exploded graph carries the report, but clang printed no warning for it.'),
         el('table', { class: 'reports' },

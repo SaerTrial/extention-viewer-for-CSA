@@ -72,6 +72,7 @@ import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
 import { Solver, withSolver } from './solverDiff';
 import { ReportsNode, ReportsProvider, reportFile } from './reportsView';
 import { TuResult, checkerPresets, eachParallel, loadReports, mtimeOf as sourceMtime, runKey, saveReports, storeTuResult, summarizeStore, tuReports, tuResultOf, upToDate } from './tuReports';
+import { RunFailure, runFailure, stoppedEarly } from './runFailure';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -255,6 +256,7 @@ function readConfig(file?: string): RunnerConfig {
     compileCommands: c.get<string>('compileCommandsPath') || fromOptions || undefined,
     workspaceRoots: [...(root ? [root] : []), ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)],
     timeoutMs: c.get<number>('timeoutSeconds', 120) * 1000,
+    tuTimeoutMs: Math.max(0, c.get<number>('tuTimeoutSeconds', 600)) * 1000,
   };
 }
 
@@ -528,7 +530,7 @@ function unlocatedErrorAlert(message: string, count: number): Alert {
  * missing CTU index). `list` is the -analyzer-display-progress run of the file;
  * `more` are other runs whose errors count too.
  */
-function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: RunResult[] = []): Alert[] {
+function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: RunResult[] = [], fn?: string): Alert[] {
   const alerts: Alert[] = tc.problems.filter((p) => p.level === 'error').map((p) => ({ level: 'error', text: p.text }));
   const { cwd: buildDir, fromCompileDb } = compileFlagsFor(readConfig(file), file);
   if (tc.canAnalyze && (!fromCompileDb || fs.existsSync(buildDir))) {
@@ -536,10 +538,21 @@ function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: Ru
     const counts = new Map<string, number>();
     for (const r of [list, ...more]) {
       for (const e of unlocatedErrors(r.stderr)) {
-        counts.set(e.message, Math.max(counts.get(e.message) ?? 0, e.count));
+        // A crash: its alert below says more than the driver's line.
+        if (!/^clang frontend command failed/.test(e.message)) {
+          counts.set(e.message, Math.max(counts.get(e.message) ?? 0, e.count));
+        }
       }
     }
     alerts.push(...[...counts].map(([message, count]) => unlocatedErrorAlert(message, count)));
+    // The slow run ended without its result: it ran out of time, crashed or was killed. The
+    // first and the last leave no message from clang.
+    for (const r of more) {
+      const f = runFailure(r);
+      if (stoppedEarly(f)) {
+        alerts.push(stoppedAlert(file, fn, f));
+      }
+    }
   }
   if (fromCompileDb && !fs.existsSync(buildDir)) {
     alerts.push({
@@ -567,6 +580,18 @@ function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: Ru
     }
   }
   return alerts;
+}
+
+/** The slow run of the panel stopped before its end: why, and what to change. */
+function stoppedAlert(file: string, fn: string | undefined, f: RunFailure): Alert {
+  const head = fn ? `The run of ${fn} stopped: ${f.message}.` : `The analysis of ${path.basename(file)} stopped: ${f.message}. clang writes the reports of a TU at the end, so this run has none.`;
+  const fix =
+    f.kind === 'timeout'
+      ? ' Raise the time limit, or lower max-nodes in Options.'
+      : f.kind === 'crash' && !fn && f.fn
+        ? ` Open ${f.fn} on its own for its CFG; the crash report is in the Raw output.`
+        : '';
+  return { level: 'error', text: head + fix, ...(f.kind === 'timeout' ? { action: 'options' as const } : {}) };
 }
 
 /** What CTU's importer could not bring in during a run, as one alert. */
@@ -1056,7 +1081,9 @@ async function panelModel(
   const { file, fn, pending, toolchain: tc } = a;
   const { opts, pathCheckers } = view;
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
-  const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : []);
+  const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : [], fn);
+  // A TU without reports because its run failed: the Reports tab says so, not "no reports with these checkers".
+  const tuFailure = !fn && !pending && a.slow && !a.reports.length ? runFailure(a.slow)?.message : undefined;
   if (a.importErrors.length) {
     alerts.push(importErrorAlert(a.importErrors, !!fn));
   }
@@ -1178,6 +1205,7 @@ async function panelModel(
     completes: !pending && view.sentPartial ? true : undefined,
     diagnostics: a.diagnostics,
     reports: a.reports,
+    ...(tuFailure ? { tuFailure } : {}),
     stats: a.stats,
     printStates: a.printStates,
     pathCheckers: [...new Set([...pathCheckers.base, ...pathCheckers.extra])],
