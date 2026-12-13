@@ -559,6 +559,9 @@ button.danger:hover { background: #a00f00; }
 .ag-ev-empty { margin: auto; max-width: 300px; text-align: center; }
 .ag-warning { padding: 6px 0; border-bottom: 1px solid var(--border); }
 .ag-warning details { margin-top: 4px; }
+.ag-checkers { margin: 4px 0 8px; }
+.ag-checkers summary { cursor: pointer; }
+.ag-checkers p { margin: 4px 0 0; }
 .ag-path { margin: 4px 0; padding-left: 22px; }
 .ag-taint { padding-left: 22px; }
 .ag-tk { font-size: .8em; padding: 0 5px; border-radius: 3px; background: #8882; white-space: nowrap; }

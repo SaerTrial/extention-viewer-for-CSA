@@ -4022,12 +4022,17 @@
         legend([[lgLine('ag-blue', 'Blue'), 'the block with the call'], [lgLine('dashed ag-blue', 'Dashed'), 'call and return'], [lgBox('ag-lg-fn-box', 'Box'), 'one function']])),
     ];
   }
+  /** A list of checkers, folded behind a count when it is long so it does not push what the step found down the pane. */
+  function checkerList(list, what) {
+    if (list.length <= 6) return el('p', { class: 'note' }, 'Checkers: ', list.join(', '));
+    return el('details', { class: 'note ag-checkers' }, el('summary', { title: list.join(', ') }, `${list.length} checkers${what ? ', ' + what : ''}`), el('p', {}, list.join(', ')));
+  }
   function runEvidence(s) {
     const d = s.data;
     const notes = (w) => w.path.length ? el('details', {}, el('summary', {}, `Path, ${w.path.length} notes`), el('ol', { class: 'ag-path' }, w.path.map((p) => el('li', {}, locLink(p.loc, d.file), ' ', p.message)))) : null;
     return el('div', { class: 'ag-ev-body scroll' },
       el('p', {}, el('span', { class: 'mono' }, d.fn), ' in ', fileLink(d.file), ` · CTU ${d.ctu ? 'on' : 'off'}`),
-      el('p', { class: 'note' }, 'Checkers: ', d.checkers.join(', ')),
+      checkerList(d.checkers),
       el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The exploded graph, reports and every view of this function, with the file\'s own options')),
       el('h4', {}, `Warnings (${d.warnings.length})`),
       d.warnings.length ? d.warnings.map((w) => el('div', { class: 'ag-warning' }, el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)), w.checker ? el('div', { class: 'note' }, w.checker) : null, notes(w))) : el('p', { class: 'note' }, 'None.'),
@@ -4175,9 +4180,7 @@
       el('p', {}, `Saved whole-TU runs: ${plural(tt.files, 'file')} · ${plural(tt.reports, 'report')}`, tt.failed ? el('span', { class: 'warn' }, ` · ${tt.failed} failed`) : null, tt.stale ? el('span', { class: 'warn' }, ` · ${tt.stale} changed since`) : null),
       asked ? el('p', { class: 'note' }, 'Asked for ', asked) : null,
       d.byChecker.length ? el('p', { class: 'note' }, 'By checker: ', d.byChecker.map(([c, n], i) => [i ? ', ' : '', el('span', { class: 'mono' }, c), ` ${n}`])) : null,
-      common ? (common.length > 6
-        ? el('details', { class: 'note' }, el('summary', {}, `${common.length} checkers, the same for every file below unless it says`), el('p', {}, common.join(', ')))
-        : el('p', { class: 'note' }, 'Checkers: ', common.join(', '))) : null,
+      common ? checkerList(common, 'the same for every file below unless it says') : null,
       tt.files ? el('div', { class: 'actions' }, btn('Show in CSA Reports', () => post({ type: 'showReports' }), '', 'The CSA Reports view in the Explorer: every saved run, by file or by checker')) : null,
       d.tus.length ? d.tus.map((t) => [tuHeadView(t, common), t.reports.map((w) => tuReportView(w, t.file))])
         : el('p', { class: 'note' }, tt.files ? 'Nothing matches.' : 'No whole-TU run is saved yet: Analyze This File and Analyze Project keep one for each file they analyze.'),
