@@ -71,6 +71,8 @@ export interface OptionsModel {
   /** Flags added to it, e.g. --target for a cross compiler. */
   addedFlags: string[];
   pathCheckers: string[];
+  /** The time limits of a run, in seconds (csaInspector.timeoutSeconds, csaInspector.tuTimeoutSeconds): VS Code settings, shown next to the options. */
+  timeLimits?: { function: number; tu: number };
 }
 
 export interface Alert {
@@ -79,8 +81,10 @@ export interface Alert {
   file?: string;
   line?: number;
   column?: number;
-  /** A fix the panel offers next to the alert. */
-  action?: 'buildCtu' | 'options';
+  /** A fix the panel offers next to the alert: build the CTU index, open Options, or change the time limit (in Options too). */
+  action?: 'buildCtu' | 'options' | 'timeLimit';
+  /** With action 'options': the option to show (the Options tab opens filtered on it). */
+  filter?: string;
 }
 
 export interface InspectorModel {

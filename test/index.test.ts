@@ -11,7 +11,7 @@ import { ClangRunner, type FileOptions } from '../src/clangRunner';
 import { arity, buildProjectIndex, parseExtdefOutput, parseUnitRun, readProjectIndex, ProjectIndex, type CallTarget, type UnitIndex } from '../src/projectIndex';
 import { checkToolchain, type ToolchainReport } from '../src/toolchain';
 import { checkerPresets, eachParallel, entryFunction, firstError, loadReports, parsePlist, plistReports, runKey, saveReports, summarizeStore, tuReports, tuResultOf, upToDate, type TuResult } from '../src/tuReports';
-import { crashReport, functionInProgress, runFailure } from '../src/runFailure';
+import { analyzerValue, crashReport, functionInProgress, progressAtEnd, runFailure } from '../src/runFailure';
 import { cleanValues, compareScope, reportDiff, describeRow, keepComparison, loadComparisons, planCompare, sampleFiles, MAX_KEPT } from '../src/scopeCompare';
 
 const CLANG = process.env.CSA_CLANG || 'clang';
@@ -295,8 +295,58 @@ describe('a whole-TU run that ends early', () => {
     assert.equal(runFailure({ stderr: progress, code: 1, signal: 'SIGKILL' })?.message, 'clang was killed by SIGKILL while analyzing filter_channel: the system may have run out of memory');
     assert.equal(
       runFailure({ stderr: progress, code: 1, timedOut: { ms: 120_000, setting: 'csaInspector.timeoutSeconds' }, args: ['clang', '-Xclang', '-analyzer-constraints=z3'] })?.message,
-      'clang did not finish within 120 s (csaInspector.timeoutSeconds): it was still analyzing filter_channel. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
+      'clang did not finish within 120 s (csaInspector.timeoutSeconds): it was still analyzing filter_channel, which had taken about 120 s of it. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
     );
+  });
+
+  it('says how long the function clang was on had run, and which budget let it run', () => {
+    // The syntax pass names every function first; the path pass then stays on process_command.
+    const stuck = [
+      'ANALYZE (Syntax): libavfilter/af_afftdn.c filter_channel : 0.4 ms',
+      'ANALYZE (Syntax): libavfilter/af_afftdn.c process_command : 0.1 ms',
+      'ANALYZE (Path,  Inline_Regular): libavfilter/af_afftdn.c config_input : 41500.0 ms',
+      'ANALYZE (Path,  Inline_Regular): libavfilter/af_afftdn.c process_command',
+    ].join('\n');
+    assert.deepEqual(progressAtEnd(stuck), { open: 'process_command', doneMs: 41500.5 });
+    // The flags of the panel's run, as clang gets them through the driver.
+    const xc = (...a: string[]) => a.flatMap((x) => ['-Xclang', x]);
+    const args = [
+      'clang', '--analyze', ...xc('-analyzer-config', 'experimental-enable-naive-ctu-analysis=true', '-analyzer-config', 'ctu-dir=/p/.csa-ctu'),
+      ...xc('-analyzer-config', 'max-nodes=0', '-analyzer-max-loop', '20'), 'af_afftdn.c',
+    ];
+    assert.equal(analyzerValue(args, 'max-nodes'), '0');
+    assert.equal(analyzerValue(args, '-analyzer-max-loop'), '20');
+    assert.equal(analyzerValue(args, 'experimental-enable-naive-ctu-analysis'), 'true');
+    assert.equal(analyzerValue(args, 'mode'), undefined);
+    // A list after one -analyzer-config, the last use, and a flag with its value after "=".
+    assert.equal(analyzerValue([...xc('-analyzer-config', 'mode=shallow,max-nodes=10'), ...xc('-analyzer-config', 'max-nodes=20')], 'max-nodes'), '20');
+    assert.equal(analyzerValue(xc('-analyzer-constraints=z3'), '-analyzer-constraints'), 'z3');
+    assert.equal(analyzerValue(['-DMAX_NODES=0', 'max-nodes=0'], 'max-nodes'), undefined, 'only after -analyzer-config');
+
+    const limit = { ms: 600_000, setting: 'csaInspector.tuTimeoutSeconds' };
+    const f = runFailure({ stderr: stuck, code: null, signal: 'SIGTERM', timedOut: limit, args });
+    assert.deepEqual(f, {
+      kind: 'timeout',
+      message:
+        'clang did not finish within 600 s (csaInspector.tuTimeoutSeconds): it was still analyzing process_command, which had taken about 558 s of it. ' +
+        'max-nodes is 0, so there is no limit on the paths clang explores in a function (the default is 225000); -analyzer-max-loop is 20 (default 4); ' +
+        'CTU is on, so clang also explores the functions it imports from other files',
+      fn: 'process_command',
+      noNodeLimit: true,
+    });
+    // Out of memory: the same budget made the graph big.
+    const killed = runFailure({ stderr: stuck, code: null, signal: 'SIGKILL', args });
+    assert.equal(killed?.kind, 'killed');
+    assert.equal(killed?.noNodeLimit, true);
+    assert.match(killed?.message ?? '', /^clang was killed by SIGKILL while analyzing process_command: the system may have run out of memory\. max-nodes is 0, /);
+    // A crash without a report says nothing of the budget.
+    assert.equal(runFailure({ stderr: stuck, code: null, signal: 'SIGSEGV', args })?.noNodeLimit, undefined);
+    // A raised limit is named with its default (shallow mode has a lower one); the defaults are not named.
+    assert.match(runFailure({ stderr: stuck, code: null, timedOut: limit, args: xc('-analyzer-config', 'max-nodes=2000000') })?.message ?? '', /\. max-nodes is 2000000 \(default 225000\)$/);
+    assert.match(runFailure({ stderr: stuck, code: null, timedOut: limit, args: xc('-analyzer-config', 'mode=shallow,max-nodes=100000') })?.message ?? '', /\. max-nodes is 100000 \(default 75000\)$/);
+    const plain = runFailure({ stderr: stuck, code: null, timedOut: limit, args: xc('-analyzer-config', 'max-nodes=225000', '-analyzer-max-loop', '4') });
+    assert.equal(plain?.message, 'clang did not finish within 600 s (csaInspector.tuTimeoutSeconds): it was still analyzing process_command, which had taken about 558 s of it');
+    assert.equal(plain?.noNodeLimit, undefined);
   });
 
   it('names the function and the statement of a crash', async () => {
@@ -332,7 +382,7 @@ describe('a whole-TU run that ends early', () => {
       const tu = tuResultOf({ file: path.join(dir, 'slow.c'), run: res, reports: [], checkers: ['core'], key: 'k', timeMs: 1000 });
       assert.equal(
         tu.error,
-        'clang did not finish within 1 s (csaInspector.tuTimeoutSeconds): it was still analyzing filter_channel. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
+        'clang did not finish within 1 s (csaInspector.tuTimeoutSeconds): it was still analyzing filter_channel, which had taken about 1 s of it. Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver',
       );
       // A run of one function keeps the limit of csaInspector.timeoutSeconds.
       const one = new ClangRunner({ ...r.config, timeoutMs: 1000, tuTimeoutMs: 600_000 });
