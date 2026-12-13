@@ -18,6 +18,8 @@ export interface RunSummary {
   unreachableBlocks?: number;
   hasLoops?: boolean;
   errors: string[];
+  /** The run ended before its end (time limit, crash, kill): why. Its result is not the function's. */
+  stopped?: string;
 }
 
 export interface OptionChange {
@@ -37,6 +39,8 @@ export interface RunChanges {
   hint?: string;
   /** What the re-run uses now when it was not started for an option: another compile database. */
   using?: string;
+  /** The re-run ended before its end (runFailure's message): there is no result to compare. */
+  stopped?: string;
 }
 
 const LOOP_OPTIONS = new Set(['unroll-loops', 'widen-loops', 'cfg-loopexit', '-analyzer-max-loop']);
@@ -76,6 +80,7 @@ export function summarizeRun(input: {
   stats?: FunctionStats;
   cfgBlocks?: CfgBlock[];
   errors: string[];
+  stopped?: string;
 }): RunSummary {
   const { egraph: g, stats: st } = input;
   return {
@@ -96,6 +101,7 @@ export function summarizeRun(input: {
     unreachableBlocks: st?.unreachableBlocks,
     hasLoops: input.cfgBlocks ? cfgHasLoop(input.cfgBlocks) : undefined,
     errors: input.errors,
+    ...(input.stopped ? { stopped: input.stopped } : {}),
   };
 }
 
@@ -115,7 +121,12 @@ export function diffRuns(before: RunSummary, after: RunSummary, functionName: st
     }
   }
 
-  const results: string[] = [];
+  // A run that stopped early has no result of its own (clang writes its reports at the end):
+  // "same result: 0 reports" against it would say the options changed nothing.
+  if (after.stopped) {
+    return { functionName, options, results: [], summary: '', stopped: after.stopped };
+  }
+  const results: string[] = before.stopped ? ['the run finishes now; the last one stopped before the end'] : [];
   const count = (label: string, a?: number, b?: number) => {
     if (a !== undefined && b !== undefined && a !== b) {
       results.push(`${label}: ${a} → ${b}`);

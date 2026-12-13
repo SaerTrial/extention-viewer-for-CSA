@@ -886,12 +886,12 @@ function compareWithLastRun(file: string, fn: string, rerun: boolean, now: RunSu
     return undefined;
   }
   const ch = diffRuns(before, now, fn);
-  if (!rerun && !ch.options.length && !ch.results.length) {
+  if (!rerun && !ch.options.length && !ch.results.length && !ch.stopped) {
     return undefined;
   }
   output.appendLine(
     `[re-run ${path.basename(file)} :: ${fn}] options: ${ch.options.map((o) => `${optionText(o.name, o.after ?? '(default)')} (was ${o.before ?? '(default)'})`).join(', ') || 'same'}; ` +
-      `result: ${ch.results.join('; ') || 'same (' + ch.summary + ')'}`,
+      `result: ${ch.stopped ? `none, the run stopped: ${ch.stopped}` : ch.results.join('; ') || 'same (' + ch.summary + ')'}`,
   );
   return ch;
 }
@@ -1115,7 +1115,8 @@ async function panelModel(
   const maxNodes = settings().get<number>('maxExplodedGraphNodes', 2000);
   const alerts = fileAlerts(file, tc, a.list, a.slow ? [a.slow] : [], fn);
   // A TU without reports because its run failed: the Reports tab says so, not "no reports with these checkers".
-  const tuFailure = !fn && !pending && a.slow && !a.reports.length ? runFailure(a.slow)?.message : undefined;
+  const slowEnd = a.slow ? runFailure(a.slow) : undefined;
+  const tuFailure = !fn && !pending && a.slow && !a.reports.length ? slowEnd?.message : undefined;
   if (a.importErrors.length) {
     alerts.push(importErrorAlert(a.importErrors, !!fn));
   }
@@ -1138,6 +1139,7 @@ async function panelModel(
             stats: statsFor(a.stats, fn),
             cfgBlocks: a.cfg?.blocks,
             errors: unlocatedErrors(a.egraphRun?.stderr ?? '').map((e) => e.message),
+            stopped: stoppedEarly(slowEnd) ? slowEnd.message : undefined,
           }),
         )
       : undefined;

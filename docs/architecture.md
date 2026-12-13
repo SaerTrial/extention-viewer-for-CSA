@@ -137,7 +137,10 @@ and `panelModel()` turns an `Analysis` into the `InspectorModel`.
 4. **Parse and derive.** `parsers.ts` turns each output into data,
    `deriveLiveness()` adds IN/use/def, `checkerActivity()` builds per-checker
    timelines from the exploded graph's tags and `checker_messages`, and
-   `summarizeRun()` / `diffRuns()` compare with the previous run.
+   `summarizeRun()` / `diffRuns()` compare with the previous run. A run that
+   stopped before its end (`stoppedEarly()`: time limit, crash, kill) has no
+   result to compare, so the change bar says so (`RunChanges.stopped`) instead
+   of *same result: 0 reports*; the next run that finishes says it finishes now.
 5. **Model.** `dot.ts` writes dot source, the workspace's notes are placed on
    the new views (`resolveNotes()`), everything goes into one `InspectorModel`
    (`panel.ts`), and `InspectorPanel.setModel()` posts it.

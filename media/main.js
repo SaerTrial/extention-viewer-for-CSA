@@ -710,7 +710,10 @@
       el('div', {}, el('b', {}, `Re-ran ${c.functionName}`), ' ',
         c.using ? ['with ', el('code', {}, c.using), opts.length ? ', ' : '.'] : null,
         opts.length ? [c.using ? '' : 'with ', opts.map((x, i) => [i ? ', ' : '', x]), '.'] : c.using ? null : 'with the same options.'),
-      c.results.length
+      // A run that stopped early has no result: nothing to set against the last run.
+      c.stopped
+        ? el('div', {}, el('b', {}, 'No result to compare: '), 'this run stopped before the end (the reason is above), and clang writes its reports only at the end.')
+        : c.results.length
         ? el('div', {}, el('b', {}, 'Changed: '), c.results.join(' · '), '.')
         : el('div', {}, el('b', {}, 'Same result: '), c.summary, '.', c.hint ? [' ', el('span', { class: 'hint' }, c.hint)] : null));
   }
