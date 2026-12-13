@@ -1279,6 +1279,23 @@ describe('re-runs with new options', () => {
     assert.equal(off.hint, undefined);
   });
 
+  it('compares nothing against a run that stopped before its end', () => {
+    // The run of config_input with max-nodes 0: stopped at the time limit, so no reports and no stats.
+    const stoppedBy = 'clang did not finish within 600 s (csaInspector.timeoutSeconds): it was still analyzing config_input';
+    const before: RunSummary = { settings: { 'max-nodes': '650000', checkers: 'core' }, reports: [], errors: [], stopped: stoppedBy.replace('600', '120') };
+    const after: RunSummary = { settings: { 'max-nodes': '0', checkers: 'core' }, reports: [], errors: [], stopped: stoppedBy };
+    const ch = diffRuns(before, after, 'config_input');
+    assert.deepEqual(ch.options, [{ name: 'max-nodes', before: '650000', after: '0' }]);
+    assert.deepEqual(ch.results, [], 'no "same result" against a run without one');
+    assert.equal(ch.hint, undefined, "not \"the options didn't change how it explored\"");
+    assert.equal(ch.stopped, stoppedBy);
+    // The next run finishes: that it finishes is what changed, then the rest against an empty result.
+    const done: RunSummary = { settings: { checkers: 'core' }, reports: [{ key: 'k', label: "3rd function call argument is an uninitialized value (af_afftdn.c:761)" }], limits: [], unreachableBlocks: 0, errors: [] };
+    const next = diffRuns(after, done, 'config_input');
+    assert.equal(next.stopped, undefined);
+    assert.deepEqual(next.results, ['the run finishes now; the last one stopped before the end', 'new report: 3rd function call argument is an uninitialized value (af_afftdn.c:761)']);
+  });
+
   it('makes clang reject a bad option value instead of ignoring it', async () => {
     const r = await runner.runExplodedGraph(file(), 'no_loop', false, opts({ 'max-nodes': 'lots', 'unroll-loops': 'maybe' }));
     assert.ok(r.args.includes('-analyzer-config-compatibility-mode=false'));
