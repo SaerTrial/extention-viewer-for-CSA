@@ -27,7 +27,8 @@ import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf }
 import { compareOptionValues } from '../src/compare';
 import { CTU_STAMP, astLoadError, buildCtuIndex, ctuStaleness, isStaleAstMessage, parseCtuIndex, readCtuIndex, readCtuStamp, sampleCtuAst, sourcesNotInIndex, usrName, writeCtuStamp, type CtuIndex } from '../src/ctu';
 import { checkerReplacements, ctuRunAlerts, leftOutAlert, staleCtuText, unknownCheckerText } from '../src/staleHints';
-import { STALE_CTU, runFailure } from '../src/runFailure';
+import { STALE_CTU, runFailure, slowSettings } from '../src/runFailure';
+import { durationText, projectProgressText } from '../src/tuReports';
 import { calleeText, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { parseRulesYaml, ruleProblem, rulesToYaml, splitQualified, taintConfigOption, writeRulesFile, type TaintRule } from '../src/taintConfig';
 import { constructorOf, ctuLoadedSources, egraphCalls, frameName, isCtuSource, type EGraphCalls } from '../src/egraphCalls';
@@ -4915,5 +4916,40 @@ describe('checkers of a project run', () => {
     assert.equal(checkerPlanText(projectCheckerPlan(opts, root, files.slice(1), setting)), 'the project defaults (2 checkers)');
     assert.equal(checkerPlanText(projectCheckerPlan({}, root, files, setting)), 'the checkers setting (2 checkers)');
     assert.equal(checkerPlanText(projectCheckerPlan(opts, root, ['/w/a.c'], setting)), "each file's own list (1 file)");
+  });
+});
+
+describe('the progress of a project run', () => {
+  const now = Date.parse('2026-12-13T16:12:53Z');
+  const utils = { file: '/w/libavdevice/utils.c', since: Date.parse('2026-12-13T15:54:54Z'), slow: ['max-nodes 0', '-analyzer-max-loop 10'] };
+  it('names the TU the run waits for, not the one that finished last', () => {
+    // FFmpeg: utils.c, without a node budget, ran from the start; ffprobe.c had just finished.
+    assert.equal(
+      projectProgressText({ done: 2164, total: 2165, found: 1191, failed: 3, running: [utils], queued: 0, now, limitMs: 1_200_000 }),
+      '2164/2165 · 1191 reports · 3 failed · waiting for utils.c, 18 min so far (limit 20 min; max-nodes 0; -analyzer-max-loop 10)',
+    );
+  });
+  it('names the slowest running TU once it has run 30 s, and the others at the end', () => {
+    const quick = { file: '/w/a.c', since: now - 2000 };
+    assert.equal(projectProgressText({ done: 10, total: 100, found: 1, failed: 0, running: [quick], queued: 80, now }), '10/100 · 1 report');
+    assert.equal(
+      projectProgressText({ done: 10, total: 100, found: 2, failed: 0, running: [quick, { file: '/w/b.c', since: now - 45_000 }], queued: 80, now }),
+      '10/100 · 2 reports · slowest: b.c, 45 s so far',
+    );
+    assert.equal(
+      projectProgressText({ done: 98, total: 100, found: 2, failed: 0, running: [quick, { file: '/w/b.c', since: now - 65_000 }], queued: 0, now }),
+      '98/100 · 2 reports · waiting for b.c, 1 min 5 s so far and 1 more',
+    );
+  });
+  it('says durations as a person does', () => {
+    assert.deepEqual([45_000, 120_000, 200_000, 1_201_000].map(durationText), ['45 s', '2 min', '3 min 20 s', '20 min']);
+  });
+  it('tells the settings that keep a run going', () => {
+    assert.deepEqual(slowSettings(['-analyzer-config', 'max-nodes=0', '-analyzer-max-loop', '10', '-analyzer-config', 'experimental-enable-naive-ctu-analysis=true']), {
+      tags: ['max-nodes 0', '-analyzer-max-loop 10'],
+      noNodeLimit: true,
+    });
+    assert.deepEqual(slowSettings(['-analyzer-config', 'max-nodes=75000', '-analyzer-max-loop', '4']), { tags: [], noNodeLimit: false });
+    assert.deepEqual(slowSettings(['-Xclang', '-analyzer-constraints=z3']), { tags: ['Z3'], noNodeLimit: false });
   });
 });

@@ -458,6 +458,42 @@ export function summarizeStore(store: ReportStore): ReportSummary {
 // ---------------------------------------------------------------------------
 
 /** Run `work` on every item, `jobs` at a time, until done or aborted. */
+/** A duration as a person says it: "45 s", "3 min 20 s", "18 min" (seconds left out from 10 min). */
+export function durationText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) {
+    return `${s} s`;
+  }
+  const m = Math.floor(s / 60);
+  return s < 600 && s % 60 ? `${m} min ${s % 60} s` : `${Math.round(s / 60)} min`;
+}
+
+/** A TU a project run has started and not finished: since when, and its settings that can make it long (runFailure.ts slowSettings()). */
+export interface RunningTu {
+  file: string;
+  since: number;
+  slow?: string[];
+}
+
+/**
+ * The line under a project run's notification: how many TUs are done, the reports,
+ * the failures, and the TU the run waits for. That is the one running longest,
+ * named once it has run 30 s, and always when no TU is left to start: the end of
+ * a run waits for it. Not the TU that finished last: its name says nothing about
+ * what is still going.
+ */
+export function projectProgressText(p: { done: number; total: number; found: number; failed: number; running: RunningTu[]; queued: number; now: number; limitMs?: number }): string {
+  const parts = [`${p.done}/${p.total}`, `${p.found} report${p.found === 1 ? '' : 's'}`, ...(p.failed ? [`${p.failed} failed`] : [])];
+  const oldest = [...p.running].sort((a, b) => a.since - b.since)[0];
+  const tail = p.queued <= 0;
+  if (oldest && (tail || p.now - oldest.since >= 30_000)) {
+    const notes = [...(p.limitMs ? [`limit ${durationText(p.limitMs)}`] : []), ...(oldest.slow ?? [])];
+    const more = tail && p.running.length > 1 ? ` and ${p.running.length - 1} more` : '';
+    parts.push(`${tail ? 'waiting for' : 'slowest:'} ${path.basename(oldest.file)}, ${durationText(p.now - oldest.since)} so far${notes.length ? ` (${notes.join('; ')})` : ''}${more}`);
+  }
+  return parts.join(' · ');
+}
+
 export async function eachParallel<T>(items: T[], jobs: number, work: (item: T, index: number) => Promise<void>, signal?: AbortSignal): Promise<void> {
   let next = 0;
   const worker = async () => {

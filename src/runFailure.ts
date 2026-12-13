@@ -157,6 +157,31 @@ function slowBecause(args: string[] | undefined): { why: string[]; noNodeLimit: 
   return { why, noNodeLimit };
 }
 
+/**
+ * The settings of a run that can keep it going long, short, for a progress line:
+ * "max-nodes 0" (no node budget), a node budget or loop limit above clang's
+ * default, Z3. CTU is left out: it is usually on for the whole project, so it
+ * does not tell one file from another.
+ */
+export function slowSettings(args: string[] | undefined): { tags: string[]; noNodeLimit: boolean } {
+  const tags: string[] = [];
+  const maxNodes = analyzerValue(args, 'max-nodes')?.trim();
+  const nodesDefault = analyzerValue(args, 'mode') === 'shallow' ? 75000 : 225000;
+  const noNodeLimit = maxNodes !== undefined && /^0+$/.test(maxNodes);
+  if (noNodeLimit || (maxNodes !== undefined && Number(maxNodes) > nodesDefault)) {
+    tags.push(`max-nodes ${Number(maxNodes)}`);
+  }
+  const loopDefault = Number(flagOption('-analyzer-max-loop')?.defaultValue ?? 4);
+  const maxLoop = analyzerValue(args, '-analyzer-max-loop')?.trim();
+  if (maxLoop !== undefined && Number(maxLoop) > loopDefault) {
+    tags.push(`-analyzer-max-loop ${maxLoop}`);
+  }
+  if (/^(?:unsupported-)?z3$/.test(analyzerValue(args, '-analyzer-constraints') ?? '')) {
+    tags.push('Z3');
+  }
+  return { tags, noNodeLimit };
+}
+
 /** What an AST of the CTU index clang can't load means, for a run that names no more. */
 export const STALE_CTU = "clang can't load the ASTs of the CTU index: another clang version wrote them, or they are damaged. Rebuild the CTU index with this clang";
 

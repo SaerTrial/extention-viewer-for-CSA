@@ -142,8 +142,18 @@ the panel's header) runs the same on every TU of `compile_commands.json`, as
 many at a time as the machine has CPUs (`csaInspector.projectJobs`), each with
 its own file's options and checkers. It asks which TUs: every file, the files
 that are new or changed since their last run (source, checkers or options), or
-the files under the active editor's folder. A notification counts the TUs done
-and the reports found, with *Cancel*.
+the files under the active editor's folder. A notification counts the TUs done,
+the reports and the failures, with *Cancel*. Once a TU has run 30 s, and always
+when no TU is left to start, it also names the TU the run waits for: how long it
+has run, the time limit (`csaInspector.tuTimeoutSeconds`), and its own settings
+that keep it going, such as *max-nodes 0*:
+*2164/2165 · 1191 reports · 3 failed · waiting for utils.c, 18 min so far (limit
+20 min; max-nodes 0; -analyzer-max-loop 10)*. A file with no node budget
+(`max-nodes` 0) runs until the time limit stops it, so the TU picker warns about
+such files before the run, and picking the warning opens
+`.vscode/csa-inspector.json`. The end message names the TUs the time limit
+stopped, and the CSA Inspector output lists the slowest ones. The CSA Reports
+view takes each TU's reports within 3 s of its end.
 
 #### Which checkers a project scan runs
 
