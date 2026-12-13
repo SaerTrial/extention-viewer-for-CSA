@@ -2440,7 +2440,7 @@
           'Every file without a list of its own uses these checkers (the project defaults in .vscode/csa-inspector.json): a project run, the TU view, each function. This file\'s own list goes.'),
         btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Drop this file\'s list: the project defaults, else csaInspector.pathSensitiveCheckers'),
         // A preset or a tick is a draft: nothing runs with it, a project scan included, until it is saved.
-        changed ? el('p', { class: 'warn unsaved-checkers' }, 'Not saved: this file and Analyze project still run with the saved list (', String(m.pathCheckers.length), ' checkers). Save to use this one.') : null);
+        changed ? el('p', { class: 'warn unsaved-checkers' }, 'Not saved: this file and Analyze project still run with the saved list (', String(m.pathCheckers.filter((c) => c !== 'debug.Stats').length), ' checkers). Save to use this one.') : null);
     }
     paint();
 
