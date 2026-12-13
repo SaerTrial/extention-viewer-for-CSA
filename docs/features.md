@@ -1347,6 +1347,12 @@ takes:
    is too old for the exploded graph, a newer release unpacked in `~/Tools` is
    the one that runs.
 
+Prefer the newest release. The options in the Options tab and the checkers in
+the Checkers tab are the ones the clang in use lists, so an older clang has
+fewer of them. A newer one also renames or drops a few, so a checker list,
+option or CTU index from the old clang may not fit: see
+[After a clang change](#after-a-clang-change).
+
 The *Toolchain* section at the top of the Options tab says which clang is in
 use, where it was found, and what kept the others from being picked. To use
 another one:
