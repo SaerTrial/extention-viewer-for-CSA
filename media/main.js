@@ -41,6 +41,7 @@
     egFocusPending: false,
     egCycle: {},
     report: { idx: 0, step: -1 }, // selected report and path step
+    msgOpen: new Set(), // long checker messages shown whole (foldedMsg), by place and text
     actorSel: null,
     debugSel: null,
     debugResults: {},
@@ -127,6 +128,36 @@
   // An option with its value, as clang takes it: a cc1 flag in the option list ("-analyzer-max-loop") has the value after a space.
   const optSet = (name, value) => (name.startsWith('-') ? `${name} ${value}` : `${name}=${value}`);
   const link = (label, onclick) => el('span', { class: 'link', onclick }, label);
+  // A checker message longer than this (optin.performance.Padding lists every field of the struct) is folded.
+  const MSG_FOLD_WORDS = 40;
+  const MSG_FOLD_CHARS = 300;
+  /**
+   * A checker message: whole when short, else its first sentence (or its first
+   * words) with "more", which shows the rest in place. where: the place it is
+   * shown ('table', 'side'...), so each place opens on its own; open stays
+   * across re-renders.
+   */
+  function foldedMsg(text, where) {
+    const t = String(text || '');
+    const words = t.split(/\s+/).filter(Boolean);
+    if (words.length <= MSG_FOLD_WORDS && t.length <= MSG_FOLD_CHARS) return t;
+    const first = (t.match(/^.*?[.!?](?=\s|$)/) || [''])[0];
+    const head = first && first.split(/\s+/).length <= MSG_FOLD_WORDS / 2 && first.length < t.length ? first : words.slice(0, MSG_FOLD_WORDS / 2).join(' ') + '…';
+    const key = where + '\n' + t;
+    const span = el('span', { class: 'msg-fold' });
+    const paint = () => {
+      span.innerHTML = '';
+      const open = S.msgOpen.has(key);
+      add(span, open ? t : head, ' ', el('span', {
+        class: 'link msg-more',
+        title: open ? 'Fold the message to its first sentence' : 'Show the whole message (' + words.length + ' words)',
+        onclick: (e) => { e.stopPropagation(); if (open) S.msgOpen.delete(key); else S.msgOpen.add(key); paint(); },
+        ondblclick: (e) => e.stopPropagation(),
+      }, open ? 'less' : 'more'));
+    };
+    paint();
+    return span;
+  }
   function reveal(loc) {
     if (loc) post({ type: 'reveal', file: loc.file, line: loc.line, column: loc.column });
   }
@@ -654,10 +685,13 @@
       }, 'clang: ' + toolchainCount(tc)));
     }
     add(header,
-      btn('Pick function…', () => post({ type: 'pickFunction' })),
-      m.functionName ? btn('Analyze TU', () => post({ type: 'openTu' }), '', 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports') : null,
-      btn('Analyze project', () => post({ type: 'analyzeProject' }), '', 'Analyze every TU of compile_commands.json with each file\'s checkers: the reports go to the CSA Reports view of the Explorer'),
-      btn('Open TU…', () => post({ type: 'openFromCompileDb' }), '', 'Pick a translation unit from compile_commands.json: its reports first'),
+      analyzeMenu([
+        ['Pick function…', () => post({ type: 'pickFunction' }), 'Inspect one function of this file: call graph, CFG, liveness, exploded graph'],
+        m.functionName ? ['Analyze TU', () => post({ type: 'openTu' }), 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports'] : null,
+        ['Analyze project', () => post({ type: 'analyzeProject' }), 'Analyze every TU of compile_commands.json with each file\'s checkers: the reports go to the CSA Reports view of the Explorer'],
+        '-',
+        ['Open TU…', () => post({ type: 'openFromCompileDb' }), 'Pick a translation unit from compile_commands.json: its reports first'],
+      ]),
       rerunButton(),
     );
     const nav = tabsNav(m);
@@ -2120,7 +2154,7 @@
         showReport();
       };
       add(side,
-        el('h3', {}, r.message),
+        el('h3', { class: 'msg' }, foldedMsg(r.message, 'side')),
         el('div', { class: 'note mono' }, r.checker || r.severity, ' · ', link(locText(r), () => reveal(r))),
         tu && (r.entry || r.function) ? el('p', { class: 'note' }, 'In ', el('b', { class: 'mono' }, r.function || r.entry),
           r.entry && r.entry !== r.function ? [', inlined into ', el('b', { class: 'mono' }, r.entry), ', where the analysis of this path starts'] : null, '.') : null,
@@ -2134,7 +2168,7 @@
         el('h4', {}, r.path.length ? `Bug path (${r.path.length} steps)` : 'No path notes'),
         el('ol', { class: 'steps mono' }, r.path.map((n, i) =>
           el('li', { class: i === S.report.step ? 'cur' : '', onclick: () => step(i) },
-            el('span', { class: 'link' }, locText(n)), ' ', n.message))),
+            el('span', { class: 'link' }, locText(n)), ' ', foldedMsg(n.message, 'step')))),
       );
     };
 
@@ -2152,7 +2186,7 @@
             reports.map((r, i) => el('tr', { class: i === S.report.idx ? 'sel' : '', onclick: () => { S.report = { idx: i, step: -1 }; render(); }, ondblclick: tu && (r.entry || r.function) ? () => openFn(r) : undefined },
               el('td', { class: 'mono' }, locText(r)),
               tu ? el('td', { class: 'mono', title: r.entry && r.entry !== r.function ? `The bug is in ${r.function}; the analysis that found it starts in ${r.entry}` : '' }, fnOf(r)) : null,
-              el('td', { class: 'mono' }, r.message),
+              el('td', { class: 'mono' }, foldedMsg(r.message, 'table')),
               el('td', { class: 'mono note' }, r.checker || ''),
               el('td', { class: 'mono note' }, String(r.path.length)),
               tu ? el('td', {}, r.entry || r.function ? btn('Inspect', (e) => { e.stopPropagation(); openFn(r); }, 'small', 'Open ' + (r.entry || r.function) + ' in the Inspector') : null) : null)))
@@ -2417,7 +2451,7 @@
         el('h3', { class: 'mono' }, actor.name),
         el('p', { class: 'note' }, `${actor.taggedNodes} ● · ${actor.stateChanges} ◆ · ${reps.length} report${reps.length === 1 ? '' : 's'}`),
         el('div', { class: 'actions' }, btn('Focus in exploded graph', () => { S.focusActor = actor.name; S.tab = 'egraph'; render(); }, 'primary')),
-        reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', r.message))] : null,
+        reps.length ? [el('h4', {}, 'Reports'), reps.map((r) => el('div', { class: 'mono' }, link(locText(r), () => { S.report = { idx: m.reports.indexOf(r), step: -1 }; S.tab = 'reports'; render(); }), ' ', foldedMsg(r.message, 'fn')))] : null,
         takesPartInTaint(m, actor.name) ? [taintSection(m), taintRulesSection(m)] : null,
         el('h4', {}, `Timeline (${actor.events.length})`),
         el('ol', { class: 'timeline mono' }, actor.events.slice(0, 400).map((e) =>
@@ -2768,7 +2802,7 @@
     }
     if (res.reports.length) {
       out.push(el('h4', {}, `${res.reports.length} reports`), el('ul', { class: 'plain mono' }, res.reports.slice(0, 500).map((r) =>
-        el('li', {}, link(locText(r), () => reveal(r)), ' ', r.message))));
+        el('li', {}, link(locText(r), () => reveal(r)), ' ', foldedMsg(r.message, 'list')))));
     } else if (!res.trace) {
       out.push(el('p', { class: 'note' }, 'No reports from this checker.'));
     }
@@ -2825,6 +2859,48 @@
   function saveDraft(rerun) {
     const d = S.optDraft;
     if (d) post({ type: 'saveOptions', scope: d.scope, rerun, set: draftSet(d) });
+  }
+  /**
+   * "Analyze ▾": one button for the ways to start a run, so the header keeps one
+   * row. items: [label, onclick, title], null (left out) or '-' (a separator).
+   * Arrow keys move, Enter picks, Escape or a click elsewhere closes.
+   */
+  function analyzeMenu(items) {
+    const wrap = el('span', { class: 'menu-wrap' });
+    const list = el('div', { class: 'menu', role: 'menu', hidden: true });
+    const toggle = el('button', { class: 'menu-btn', title: 'Pick a function, analyze this TU or the project, or open another TU', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, 'Analyze ▾');
+    const entries = () => [...list.querySelectorAll('button')];
+    const outside = (e) => { if (!wrap.contains(e.target)) close(); };
+    function close(focus) {
+      if (list.hidden) return;
+      list.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('mousedown', outside, true);
+      if (focus) toggle.focus();
+    }
+    function open(first) {
+      list.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      document.addEventListener('mousedown', outside, true);
+      if (first) entries()[0].focus();
+    }
+    for (const it of items) {
+      if (!it) continue;
+      if (it === '-') { list.append(el('div', { class: 'menu-sep', role: 'separator' })); continue; }
+      const [label, onclick, title] = it;
+      list.append(el('button', { role: 'menuitem', title, onclick: () => { close(); onclick(); } }, label));
+    }
+    toggle.onclick = () => (list.hidden ? open(false) : close());
+    toggle.onkeydown = (e) => { if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(true); } };
+    list.onkeydown = (e) => {
+      const all = entries();
+      const i = all.indexOf(document.activeElement);
+      if (e.key === 'Escape') { e.preventDefault(); close(true); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); all[(i + 1) % all.length].focus(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); all[(i - 1 + all.length) % all.length].focus(); }
+      else if (e.key === 'Tab') close();
+    };
+    return add(wrap, toggle, list);
   }
   function rerunButton() {
     const b = btn('↻ Re-run', () => (optionsDirty() ? saveDraft(true) : post({ type: 'refresh' })), 'primary');
@@ -4029,13 +4105,13 @@
   }
   function runEvidence(s) {
     const d = s.data;
-    const notes = (w) => w.path.length ? el('details', {}, el('summary', {}, `Path, ${w.path.length} notes`), el('ol', { class: 'ag-path' }, w.path.map((p) => el('li', {}, locLink(p.loc, d.file), ' ', p.message)))) : null;
+    const notes = (w) => w.path.length ? el('details', {}, el('summary', {}, `Path, ${w.path.length} notes`), el('ol', { class: 'ag-path' }, w.path.map((p) => el('li', {}, locLink(p.loc, d.file), ' ', foldedMsg(p.message, 'ag-step'))))) : null;
     return el('div', { class: 'ag-ev-body scroll' },
       el('p', {}, el('span', { class: 'mono' }, d.fn), ' in ', fileLink(d.file), ` · CTU ${d.ctu ? 'on' : 'off'}`),
       checkerList(d.checkers),
       el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The exploded graph, reports and every view of this function, with the file\'s own options')),
       el('h4', {}, `Warnings (${d.warnings.length})`),
-      d.warnings.length ? d.warnings.map((w) => el('div', { class: 'ag-warning' }, el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)), w.checker ? el('div', { class: 'note' }, w.checker) : null, notes(w))) : el('p', { class: 'note' }, 'None.'),
+      d.warnings.length ? d.warnings.map((w) => el('div', { class: 'ag-warning' }, el('div', {}, locLink(w.loc), ' ', el('b', {}, foldedMsg(w.message, 'ag'))), w.checker ? el('div', { class: 'note' }, w.checker) : null, notes(w))) : el('p', { class: 'note' }, 'None.'),
       el('h4', {}, 'How far it got'),
       el('p', {}, d.nodes !== undefined ? `${d.nodes} exploded graph nodes` : 'No exploded graph', d.blocks ? ` · ${d.blocks.total - d.blocks.unreachable} of ${d.blocks.total} CFG blocks reached` : '', d.budgetHit ? ' · a budget ran out: some paths were not explored' : ' · every path within budget'),
       d.noGraph ? el('p', { class: 'note' }, `Not dumped: ${d.noGraph}. The calls not inlined and the taint steps come from it. Open in the Inspector, or ask for it, to have it anyway.`) : null,
@@ -4071,7 +4147,7 @@
         t.loc ? [' ', locLink(t.loc, d.file)] : null,
         t.from.length ? el('span', { class: 'note' }, ` · from ${t.from.map((x) => num.get(x) || '?').join(', ')}`) : null,
         t.values.length ? el('span', { class: 'note' }, (t.kind === 'stop' ? ' → untainted: ' : ' → ') + t.values.join(', ')) : null,
-        t.message ? el('div', { class: 'ag-tg-msg' }, t.checker ? el('span', { class: 'note' }, t.checker + ': ') : null, t.message) : null,
+        t.message ? el('div', { class: 'ag-tg-msg' }, t.checker ? el('span', { class: 'note' }, t.checker + ': ') : null, foldedMsg(t.message, 'ag-tg')) : null,
         t.note ? el('div', { class: 'ag-tg-msg note' }, t.note) : null);
       li.addEventListener('click', () => pick(id, true));
       list.append(li);
@@ -4086,7 +4162,7 @@
         el('div', { class: 'actions' }, btn('Open in the Inspector', () => inspectFn(d.file, d.fn), '', 'The CFG, the exploded graph, reports and every view of this function, with the file\'s own options')),
         el('h4', {}, d.steps.length ? `Taint steps (${d.steps.length})` : 'No taint steps'),
         d.steps.length ? list : el('p', { class: 'note' }, 'Nothing on the paths explored became tainted. A source rule starts taint at a call.'),
-        d.warnings.length ? [el('h4', {}, `Warnings (${d.warnings.length})`), d.warnings.map((w) => el('div', { class: 'ag-warning' }, locLink(w.loc), ' ', el('b', {}, w.message), w.checker ? el('div', { class: 'note' }, w.checker) : null))] : null,
+        d.warnings.length ? [el('h4', {}, `Warnings (${d.warnings.length})`), d.warnings.map((w) => el('div', { class: 'ag-warning' }, locLink(w.loc), ' ', el('b', {}, foldedMsg(w.message, 'ag')), w.checker ? el('div', { class: 'note' }, w.checker) : null))] : null,
         d.budgetHit ? el('p', { class: 'note' }, 'A budget ran out: some paths were not explored, and their taint is not here.') : null,
         el('h4', {}, `Functions (${d.functions.length})`), el('ul', { class: 'plain' }, fns),
         legend([[lgBox('ag-lg-source', 'Red'), 'source and sink'], [lgBox('ag-lg-prop', 'Orange'), 'propagation'], [lgBox('ag-lg-clean', 'Green'), 'sanitizer'], [lgBox('ag-lg-stop', 'Grey'), 'a call that does not carry the taint'],
@@ -4140,7 +4216,7 @@
     const file = (w.loc || '').replace(/:\d+:\d+$/, '');
     const fn = w.entry || w.function;
     return el('div', { class: 'ag-warning' },
-      el('div', {}, locLink(w.loc), ' ', el('b', {}, w.message)),
+      el('div', {}, locLink(w.loc), ' ', el('b', {}, foldedMsg(w.message, 'ag'))),
       el('div', { class: 'note' }, w.checker || 'warning',
         w.function ? [' · in ', el('span', { class: 'mono' }, w.function), w.entry ? [', analyzed from ', el('span', { class: 'mono' }, w.entry)] : null] : null,
         fn ? [' · ', link('Inspect ' + fn.replace(/\(.*$/, ''), () => inspectFn(tuFile, fn))] : null),
