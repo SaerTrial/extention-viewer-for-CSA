@@ -7,6 +7,7 @@
 // With -analyzer-display-progress clang names every function it analyzes, with its file:
 // `ANALYZE (Syntax): ./libavutil/error.h av_make_error_string : 0.1 ms` is no error.
 
+import { flagOption } from './options';
 import { compileErrors, parseClangDiagnostics, progressLines, unlocatedErrors } from './parsers';
 
 /** What is left of a run: its output and how the process ended (RunResult). */
@@ -34,31 +35,42 @@ export interface RunFailure {
   message: string;
   /** The function clang was analyzing when it stopped. */
   fn?: string;
+  /** max-nodes was 0: no limit on the exploded graph of a function, so more time may not be enough (timeout, or a kill). */
+  noNodeLimit?: true;
 }
 
 /**
- * The function clang was on when its output ends: the last progress line without its time
- * (clang prints the time when it is done with a function). Undefined when clang finished
- * every function it started, or prints no times at all (then no line tells).
+ * Where clang's progress lines leave it: the function it was on when its output ends (the
+ * last line without its time: clang prints the time when it is done with a function), and
+ * the time of the functions it finished. `open` is undefined when clang finished every
+ * function it started, or prints no times at all (then no line tells).
  */
-export function functionInProgress(stderr: string): string | undefined {
+export function progressAtEnd(stderr: string): { open?: string; doneMs: number } {
   let open: string | undefined;
   let timed = false;
+  let doneMs = 0;
   for (const line of progressLines(stderr)) {
     const m = /^ANALYZE(?: \([^)]*\))?: (.+)$/.exec(line.trimEnd());
     if (!m) {
       continue;
     }
-    if (/ : [\d.]+ ms$/.test(m[1])) {
+    const t = / : ([\d.]+) ms$/.exec(m[1]);
+    if (t) {
       timed = true;
       open = undefined;
+      doneMs += Number(t[1]);
     } else {
       open = m[1];
     }
   }
   // "file function": clang prints the file as the command names it.
-  const fn = timed && open ? /^\S+ (.+)$/.exec(open)?.[1] : undefined;
-  return fn?.trim() || undefined;
+  const fn = timed && open ? /^\S+ (.+)$/.exec(open)?.[1]?.trim() : undefined;
+  return { ...(fn ? { open: fn } : {}), doneMs };
+}
+
+/** The function clang was on when its output ends (progressAtEnd). */
+export function functionInProgress(stderr: string): string | undefined {
+  return progressAtEnd(stderr).open;
 }
 
 /** What clang's crash report says: the function it was analyzing (and the one it was in), and the statement. */
@@ -87,19 +99,61 @@ export function crashReport(stderr: string): { entry?: string; inner?: string; a
   };
 }
 
-const Z3_SOLVER = /^-analyzer-constraints=(?:unsupported-)?z3$/;
+/**
+ * The value of an analyzer option on a command line, as its last use sets it: an
+ * -analyzer-config option ("max-nodes"), or a cc1 flag ("-analyzer-max-loop 20",
+ * "-analyzer-constraints=z3"). Through the driver, each cc1 argument follows an -Xclang.
+ */
+export function analyzerValue(args: string[] | undefined, name: string): string | undefined {
+  const a = (args ?? []).filter((x) => x !== '-Xclang' && x !== '-Xanalyzer');
+  let value: string | undefined;
+  for (let i = 0; i < a.length; i++) {
+    if (name.startsWith('-')) {
+      if (a[i] === name && i + 1 < a.length) {
+        value = a[++i];
+      } else if (a[i].startsWith(name + '=')) {
+        value = a[i].slice(name.length + 1);
+      }
+    } else if (a[i] === '-analyzer-config' && i + 1 < a.length) {
+      // "max-nodes=0", or a list: "mode=deep,max-nodes=0".
+      for (const kv of a[++i].split(',')) {
+        if (kv.startsWith(name + '=')) {
+          value = kv.slice(name.length + 1);
+        }
+      }
+    }
+  }
+  return value;
+}
 
-/** What makes this run slow, from its command line: Z3 as the solver, CTU. */
-function slowBecause(args: string[] | undefined): string[] {
+/**
+ * What makes this run slow, from its command line: a node limit taken away or raised, a
+ * higher loop limit, Z3 as the solver, CTU. `noNodeLimit`: max-nodes is 0, which clang
+ * takes as no limit at all.
+ */
+function slowBecause(args: string[] | undefined): { why: string[]; noNodeLimit: boolean } {
   const why: string[] = [];
-  const a = args ?? [];
-  if (a.some((x) => Z3_SOLVER.test(x))) {
+  const maxNodes = analyzerValue(args, 'max-nodes')?.trim();
+  // clang's default: "75000 in shallow mode, 225000 in deep mode" (deep is the default mode).
+  const nodesDefault = analyzerValue(args, 'mode') === 'shallow' ? 75000 : 225000;
+  const noNodeLimit = maxNodes !== undefined && /^0+$/.test(maxNodes);
+  if (noNodeLimit) {
+    why.push(`max-nodes is 0, so there is no limit on the paths clang explores in a function (the default is ${nodesDefault})`);
+  } else if (maxNodes !== undefined && Number(maxNodes) > nodesDefault) {
+    why.push(`max-nodes is ${maxNodes} (default ${nodesDefault})`);
+  }
+  const loopDefault = Number(flagOption('-analyzer-max-loop')?.defaultValue ?? 4);
+  const maxLoop = analyzerValue(args, '-analyzer-max-loop')?.trim();
+  if (maxLoop !== undefined && Number(maxLoop) > loopDefault) {
+    why.push(`-analyzer-max-loop is ${maxLoop} (default ${loopDefault})`);
+  }
+  if (/^(?:unsupported-)?z3$/.test(analyzerValue(args, '-analyzer-constraints') ?? '')) {
     why.push('Z3 is the solver of this file (-analyzer-constraints in Options), which is many times slower than the range solver');
   }
-  if (a.some((x) => /experimental-enable-naive-ctu-analysis=true/.test(x))) {
+  if (analyzerValue(args, 'experimental-enable-naive-ctu-analysis') === 'true') {
     why.push('CTU is on, so clang also explores the functions it imports from other files');
   }
-  return why;
+  return { why, noNodeLimit };
 }
 
 const SIGNAL_HINT: Record<string, string> = {
@@ -129,15 +183,21 @@ export function runFailure(run: RunEnd): RunFailure | undefined {
   if (run.code === 0 && !run.signal && !run.timedOut) {
     return undefined;
   }
-  const fn = functionInProgress(run.stderr);
+  const { open: fn, doneMs } = progressAtEnd(run.stderr);
   const on = fn ? ` while analyzing ${fn}` : '';
+  const slow = slowBecause(run.args);
+  const because = slow.why.length ? `. ${slow.why.join('; ')}` : '';
+  const unbounded = slow.noNodeLimit ? { noNodeLimit: true as const } : {};
   if (run.timedOut) {
     const s = Math.round(run.timedOut.ms / 1000);
-    const why = slowBecause(run.args);
+    // The rest of the time went to the function it was on (and to parsing the file, which is short).
+    const onFn = Math.round((run.timedOut.ms - doneMs) / 1000);
+    const still = fn ? `: it was still analyzing ${fn}${onFn >= 1 && onFn <= s ? `, which had taken about ${onFn} s of it` : ''}` : '';
     return {
       kind: 'timeout',
-      message: `clang did not finish within ${s} s (${run.timedOut.setting})${fn ? `: it was still analyzing ${fn}` : ''}${why.length ? `. ${why.join('; ')}` : ''}`,
+      message: `clang did not finish within ${s} s (${run.timedOut.setting})${still}${because}`,
       ...(fn ? { fn } : {}),
+      ...unbounded,
     };
   }
   const crash = crashReport(run.stderr);
@@ -153,7 +213,14 @@ export function runFailure(run: RunEnd): RunFailure | undefined {
   }
   if (run.signal) {
     const hint = SIGNAL_HINT[run.signal];
-    return { kind: 'killed', message: `clang was killed by ${run.signal}${on}${hint ? `: ${hint}` : ''}`, ...(fn ? { fn } : {}) };
+    // Out of memory: what makes a run slow also makes its graph big.
+    const memory = run.signal === 'SIGKILL';
+    return {
+      kind: 'killed',
+      message: `clang was killed by ${run.signal}${on}${hint ? `: ${hint}` : ''}${memory ? because : ''}`,
+      ...(fn ? { fn } : {}),
+      ...(memory ? unbounded : {}),
+    };
   }
   const unlocated = unlocatedErrors(run.stderr)[0];
   if (unlocated) {

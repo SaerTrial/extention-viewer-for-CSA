@@ -585,13 +585,15 @@ function fileAlerts(file: string, tc: ToolchainReport, list: RunResult, more: Ru
 /** The slow run of the panel stopped before its end: why, and what to change. */
 function stoppedAlert(file: string, fn: string | undefined, f: RunFailure): Alert {
   const head = fn ? `The run of ${fn} stopped: ${f.message}.` : `The analysis of ${path.basename(file)} stopped: ${f.message}. clang writes the reports of a TU at the end, so this run has none.`;
-  const fix =
-    f.kind === 'timeout'
-      ? ' Raise the time limit, or lower max-nodes in Options.'
-      : f.kind === 'crash' && !fn && f.fn
-        ? ` Open ${f.fn} on its own for its CFG; the crash report is in the Raw output.`
-        : '';
-  return { level: 'error', text: head + fix, ...(f.kind === 'timeout' ? { action: 'options' as const } : {}) };
+  if (f.noNodeLimit) {
+    // max-nodes 0: clang can explore a function for hours, and its graph grows until memory runs out.
+    return { level: 'error', text: `${head} Clear max-nodes in Options: without a limit, more time may not be enough.`, action: 'options', filter: 'max-nodes' };
+  }
+  if (f.kind === 'timeout') {
+    return { level: 'error', text: `${head} Raise the time limit, or lower max-nodes in Options.`, action: 'timeLimit' };
+  }
+  const fix = f.kind === 'crash' && !fn && f.fn ? ` Open ${f.fn} on its own for its CFG; the crash report is in the Raw output.` : '';
+  return { level: 'error', text: head + fix };
 }
 
 /** What CTU's importer could not bring in during a run, as one alert. */
@@ -720,7 +722,37 @@ async function optionsModel(file: string): Promise<OptionsModel> {
     droppedFlags: cc.dropped,
     addedFlags: cc.added,
     pathCheckers: readConfig(file).pathCheckers,
+    timeLimits: { function: settings().get<number>('timeoutSeconds', 120), tu: settings().get<number>('tuTimeoutSeconds', 600) },
   };
+}
+
+/** The Options tab shows the options of the file on screen again: what they are now. */
+async function refreshPanelOptions() {
+  if (InspectorPanel.current && last) {
+    InspectorPanel.current.send({ type: 'options', options: await optionsModel(last.uri.fsPath) });
+  }
+}
+
+/**
+ * A time limit typed in the Options tab, in seconds (0: no limit). It is written where the
+ * setting is set now: the workspace's, when it has one, else the user's. A change of the
+ * setting shows in the panel through onDidChangeConfiguration.
+ */
+async function setTimeLimit(key: unknown, value: unknown) {
+  if (key !== 'timeoutSeconds' && key !== 'tuTimeoutSeconds') {
+    return;
+  }
+  const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : typeof value === 'number' ? value : NaN;
+  const c = settings();
+  if (!Number.isInteger(n) || n < 0 || n > 7 * 24 * 3600) {
+    vscode.window.showWarningMessage(`CSA Inspector: csaInspector.${key} is a whole number of seconds, 0 for no limit.`);
+    await refreshPanelOptions();
+    return;
+  }
+  if (c.get<number>(key) !== n) {
+    const where = c.inspect(key)?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+    await c.update(key, n, where);
+  }
 }
 
 /**
@@ -2924,6 +2956,12 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
     case 'importSetup':
       await importSetup(msg.scope === 'defaults' ? 'defaults' : 'file');
       break;
+    case 'setTimeLimit':
+      await setTimeLimit(msg.key, msg.value);
+      break;
+    case 'openSettings':
+      await vscode.commands.executeCommand('workbench.action.openSettings', typeof msg.query === 'string' ? msg.query : 'csaInspector');
+      break;
     case 'openOptionsJson': {
       const root = rootFor(last?.uri.fsPath);
       if (root) {
@@ -3229,6 +3267,10 @@ export function activate(context: vscode.ExtensionContext) {
       }
       if (e.affectsConfiguration('csaInspector.clangPath') || e.affectsConfiguration('csaInspector.extdefMappingPath')) {
         toolchainCache = undefined;
+      }
+      // The Options tab shows the time limits: typed there, or changed in Settings.
+      if (e.affectsConfiguration('csaInspector.timeoutSeconds') || e.affectsConfiguration('csaInspector.tuTimeoutSeconds')) {
+        void refreshPanelOptions();
       }
     }),
     { dispose: () => runner?.dispose() },

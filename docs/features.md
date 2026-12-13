@@ -75,11 +75,27 @@ find the path: *gz_read ← gzgetc_* says the bug is in `gz_read`, reached from
 `gzgetc_`, and *Inspect* opens `gzgetc_`.
 
 Under the reports, *Functions cut short by the budget* lists the functions
-`debug.Stats` says the analyzer gave up on (`max-nodes`, the block visit limit):
-a bug there can go unreported, and the Options tab changes the limits. The
-call graph of the TU shows at once; the reports follow when clang is done, which
-for a large TU takes a while (FFmpeg's `libavfilter/avfiltergraph.c`: 13 s with
-clang's defaults).
+`debug.Stats` says the analyzer gave up on (`max-nodes`, the block visit limit).
+*Not reached* is the column that counts. The functions with CFG blocks the
+analysis never reached come first, in the warning color: a bug in that code goes
+unreported. A function that reached every block only lost paths, such as one
+more pass around a loop, and its reports stand. When code goes unreached, the
+note under the title offers `widen-loops`: once a path has gone around a loop
+`-analyzer-max-loop` times, clang goes on past the loop, with what the loop
+changes unknown, instead of dropping the path. That reaches the code after a
+loop that always runs longer than the limit, and saves the nodes more passes
+would take. On FFmpeg's `af_afftdn.c` with CTU on it leaves 3 of 249 blocks
+unreached instead of 162 of 333, and finds one more report; on the 90
+`libavfilter/af_*.c`, 3 more reports and a quarter fewer blocks missed, for 17%
+more time. It can add false positives, since the values a loop changes become
+unknown. Raising `-analyzer-max-loop` instead helps little: clang widens a loop
+only after that many passes, and spends `max-nodes` on them.
+
+![The functions of af_afftdn.c cut short with -analyzer-max-loop 20: the three that never reached part of their code first, the note naming them and offering widen-loops, the five that reached every block below](images/budget-cut.png)
+
+The call graph of the TU shows at once; the reports follow when clang is done,
+which for a large TU takes a while (FFmpeg's `libavfilter/avfiltergraph.c`: 13 s
+with clang's defaults).
 
 clang writes the reports of a TU when it is done with every function, so a run
 that stops early has none. The panel then says why, above the tabs and in the
@@ -87,18 +103,23 @@ Reports tab, with *TU analysis failed* in the header, and the CSA Reports view
 puts the reason on the TU's row:
 
 * *clang did not finish within 600 s (csaInspector.tuTimeoutSeconds): it was
-  still analyzing filter_channel*: the time limit of a whole TU (a run of one
-  function has `csaInspector.timeoutSeconds`). It also says when Z3 is the
-  file's solver or CTU is on, which make the analysis much slower. Raise the
-  limit, or lower `max-nodes` in the Options tab;
+  still analyzing process_command, which had taken about 598 s of it*: the time
+  limit of a whole TU (a run of one function has `csaInspector.timeoutSeconds`).
+  It also names what lets a run go on that long: `max-nodes` at 0, which clang
+  takes as no limit at all, `max-nodes` or `-analyzer-max-loop` above their
+  defaults, Z3 as the file's solver, CTU. *Change the time limit* opens the
+  limits in the Options tab. With `max-nodes` at 0 no time limit may be enough:
+  the panel says so, and *Open max-nodes* shows that option, in the scope that
+  sets it;
 * *clang crashed while analyzing activate (in filter_samples, at
   af_crossfeed.c:127:5)*: from clang's crash report, which is in the Raw tab;
 * *clang was killed by SIGKILL while analyzing …*: the system stopped it,
-  often for lack of memory (`SIGSEGV` with no crash report: a stack overflow);
+  often for lack of memory, with the same budget that lets the graph grow
+  (`SIGSEGV` with no crash report: a stack overflow);
 * the error clang printed (the file does not compile here, a bad option), or
   its exit code.
 
-![af_afftdn.c of FFmpeg stopped by a 2 s limit: TU analysis failed in the header, the reason above the tabs and in the Reports tab, and on the TU's row of the CSA Reports view](images/tu-failed.png)
+![af_afftdn.c of FFmpeg with max-nodes 0, -analyzer-max-loop 20 and CTU, stopped by a 20 s limit: TU analysis failed in the header, the reason above the tabs with Open max-nodes, and in the Reports tab](images/tu-failed.png)
 
 ### The project: the CSA Reports view
 
@@ -956,7 +977,16 @@ click it for the rest. The usual knobs come first, by topic:
 `-analyzer-max-loop` (how often one path may enter a block, 4 by default) and
 `-analyzer-inline-max-stack-depth` (5) are `-cc1` flags: clang has no
 `-analyzer-config` option for them. They are in the list like any option, with
-their dash, and can be [compared](#compare-values).
+their dash, and can be [compared](#compare-values). `max-nodes` at 0 is no limit
+at all: the row says so, since a run can then go on until the time limit or
+until memory runs out.
+
+*Time limits*, after budget and exploration, holds
+`csaInspector.tuTimeoutSeconds` (a whole TU) and `csaInspector.timeoutSeconds`
+(a function). They are VS Code settings, for every file rather than options of
+this one: a value is saved when you leave the field, where the setting is set
+(the workspace's, else the user's), and the next run uses it. *Open in Settings*
+shows them in VS Code's Settings, and a change there shows here.
 
 Then come the rest of the analyzer options, the checker options, the checkers
 for the path-sensitive run, extra driver flags and extra `-cc1` flags (for
@@ -1332,8 +1362,8 @@ dumps the exploded graph, finds its builtin and C library headers, lists the
 | `csaInspector.collectStats` | `true` | add `debug.Stats` to the path-sensitive runs |
 | `csaInspector.maxExplodedGraphNodes` | `2000` | above this, show the node list only |
 | `csaInspector.refreshOnSave` | `true` | re-run when the file or the options file is saved |
-| `csaInspector.timeoutSeconds` | `120` | time limit of a clang run of a function (and of the quick runs of a file) |
-| `csaInspector.tuTimeoutSeconds` | `600` | time limit of a whole-TU run: the TU view, *Analyze Project*, the agent's `analyze_tu`; `0`: none |
+| `csaInspector.timeoutSeconds` | `120` | time limit of a clang run of a function (and of the quick runs of a file); also in the Options tab |
+| `csaInspector.tuTimeoutSeconds` | `600` | time limit of a whole-TU run: the TU view, *Analyze Project*, the agent's `analyze_tu`; `0`: none; also in the Options tab |
 | `csaInspector.ctuDir` | `.csa-ctu` | where the CTU index is built |
 | `csaInspector.extdefMappingPath` | *(next to clang)* | for the CTU index and the project call graph; empty: the one next to the clang, else on PATH |
 | `csaInspector.ctuJobs` | `0` (CPUs) | parallel clang runs for the CTU index and the project call graph |

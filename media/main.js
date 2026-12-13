@@ -679,7 +679,8 @@
       el('span', {}, a.text),
       a.line ? [' ', link('Go to the error', () => reveal(a)), ' ·'] : null,
       a.action === 'buildCtu' ? [' ', link('Build CTU index', () => post({ type: 'buildCtu' })), ' ·'] : null,
-      a.action === 'options' ? [' ', link('Open Options', () => { S.tab = 'options'; render(); }), ' ·'] : null,
+      a.action === 'options' ? [' ', link(a.filter ? `Open ${a.filter}` : 'Open Options', () => openOptions(m, a.filter)), ' ·'] : null,
+      a.action === 'timeLimit' ? [' ', link('Change the time limit', () => openOptions(m, 'timeoutSeconds')), ' ·'] : null,
       ' ', link('Raw output', () => { S.tab = 'raw'; render(); })));
     // The page is newer than the extension code this window runs: clicks that code doesn't know are dropped.
     const stale = STALE_HOST ? el('div', { class: 'alert warning' },
@@ -2165,17 +2166,53 @@
             el('td', { class: 'eg-why' }, d.text, fixButtons(d.fixes, 'reports')))))] : null,
       // Of a TU only the functions the analyzer gave up on: the rest were explored within budget.
       (tu ? st.filter((x) => x.budgetHit) : st).length ? [el('h3', {}, tu ? `Functions cut short by the budget (${st.filter((x) => x.budgetHit).length} of the ${st.length} analyzed on their own, debug.Stats)` : 'Analysis statistics (debug.Stats)'),
-        tu ? el('p', { class: 'note' }, 'The analyzer stopped exploring some paths of these functions, so a bug there can go unreported. Options such as max-nodes or -analyzer-max-loop change that (Options tab).') : null,
+        tu ? budgetNote(m, st.filter((x) => x.budgetHit)) : null,
         el('table', {}, el('tr', {}, el('th', {}, 'Function'), el('th', {}, 'CFG blocks'), el('th', {}, 'Not reached'), el('th', {}, 'Budget'), el('th', {}, 'Gave up at')),
-          (tu ? st.filter((x) => x.budgetHit) : st).map((x) => el('tr', {},
-            el('td', { class: 'mono' }, tu ? link(x.function, () => post({ type: 'drill', name: x.function, functions: m.functions, tab: 'cfg' })) : x.function), el('td', {}, String(x.totalBlocks)), el('td', {}, String(x.unreachableBlocks)),
-            el('td', { class: x.budgetHit ? 'warn' : '' }, [!x.emptyWorkList ? 'max-nodes ran out' : null, x.exhausted ? 'block visit limit' : null].filter(Boolean).join(', ') || 'ok'),
+          // Of a TU, the functions with code never reached first: theirs is the coverage that is missing.
+          (tu ? st.filter((x) => x.budgetHit).map((x, i) => [x, i]).sort(([a, i], [b, j]) => b.unreachableBlocks - a.unreachableBlocks || i - j).map(([x]) => x) : st).map((x) => el('tr', {},
+            el('td', { class: 'mono' }, tu ? link(x.function, () => post({ type: 'drill', name: x.function, functions: m.functions, tab: 'cfg' })) : x.function), el('td', {}, String(x.totalBlocks)),
+            el('td', { class: x.unreachableBlocks ? 'warn' : '' }, String(x.unreachableBlocks)),
+            // A limit hit while every block was reached costs paths, not code: no warning colour for it.
+            el('td', { class: x.budgetHit ? (x.unreachableBlocks || !tu ? 'warn' : 'note') : '', title: budgetTitle(x) },
+              [!x.emptyWorkList ? 'max-nodes ran out' : null, x.exhausted ? 'block visit limit' : null].filter(Boolean).join(', ') || 'ok'),
             el('td', { class: 'mono' }, x.sinkPoints.length ? x.sinkPoints.map((p) => [link(locText(p), () => reveal(p)), ' ']) : '—'))))] : null,
       (m.printStates || []).length ? [el('h3', {}, `clang_analyzer_printState() output (${m.printStates.length})`),
         m.printStates.map((ps, i) => el('div', { class: 'json-tree' }, el('div', { class: 'note' }, `call #${i + 1}`), jsonTree(ps, undefined, i === 0)))] : null,
     );
     showReport();
     return splitView('reports', list, side, false);
+  }
+
+  // What a budget limit did to a function (debug.Stats), for the Budget cell.
+  function budgetTitle(x) {
+    return [
+      !x.emptyWorkList ? 'max-nodes ran out: the exploded graph reached its node limit with paths still to explore.' : null,
+      x.exhausted ? 'Block visit limit: a path entered a block more than -analyzer-max-loop times (another pass around a loop) and was dropped there.' : null,
+      x.budgetHit ? (x.unreachableBlocks ? `${x.unreachableBlocks} of the ${x.totalBlocks} blocks were never reached: a bug there goes unreported.` : 'Every block was reached: the limit only cut paths, such as more passes around a loop.') : null,
+    ].filter(Boolean).join('\n');
+  }
+
+  // Over the functions of a TU that a budget cut short: which of them lost code, and what gets clang to it.
+  function budgetNote(m, cut) {
+    const lost = cut.filter((x) => x.unreachableBlocks > 0).sort((a, b) => b.unreachableBlocks - a.unreachableBlocks);
+    const eff = (m.options && m.options.effective && m.options.effective.analyzerConfig) || {};
+    const widened = eff['widen-loops'] === 'true';
+    const maxLoop = Number(eff['-analyzer-max-loop'] || 4);
+    const reachedAll = cut.length - lost.length;
+    const all = 'the limit only cut paths through them, such as more passes around a loop, so their reports stand';
+    if (!lost.length) {
+      return el('p', { class: 'note' }, `Each of these reached every one of its blocks (Not reached is 0): ${all}.`);
+    }
+    const named = lost.slice(0, 3).map((x, i) => `${x.function} (${x.unreachableBlocks} of ${x.totalBlocks}${i ? '' : ' blocks'})`).join(', ') + (lost.length > 3 ? `, and ${lost.length - 3} more` : '');
+    return [
+      el('p', { class: 'note' },
+        `${lost.length === 1 ? 'One function never reached part of its code' : `${lost.length} functions never reached part of their code`}, so a bug there can go unreported: ${named}.`,
+        reachedAll ? ` The other ${reachedAll} reached every block: ${all}.` : ''),
+      el('p', { class: 'note' }, widened
+        ? 'widen-loops is on: raise max-nodes in Options to reach more of them.'
+        : [`widen-loops lets clang go past a loop instead of dropping the path there, which also saves the nodes that more passes would take. ${maxLoop > 4 ? `clang widens a loop once it reaches -analyzer-max-loop passes, so it saves more at the default of 4 than at ${maxLoop}. ` : ''}It can add a few false positives, since what the loop changes becomes unknown. `,
+          link('Open widen-loops', () => openOptions(m, 'widen-loops'))]),
+    ];
   }
 
   // ---------- Checkers ----------
@@ -2846,6 +2883,23 @@
     }, text);
   }
 
+  // The Options tab, on the options that match `filter`: in the scope that sets that option
+  // (this file or the project defaults), unless the form has edits to keep.
+  function openOptions(m, filter) {
+    S.tab = 'options';
+    if (filter) {
+      S.optFilter = filter;
+      const o = m.options;
+      const setIn = (set) => !!(set && set.analyzerConfig && String(set.analyzerConfig[filter] ?? '').trim() !== '');
+      const scope = o && (setIn(o.file) ? 'file' : setIn(o.defaults) ? 'defaults' : null);
+      if (scope && scope !== S.optScope && !optionsDirty()) {
+        S.optScope = scope;
+        S.optDraft = null;
+      }
+    }
+    render();
+  }
+
   function tabOptions(m) {
     const o = m.options;
     if (!S.optDraft || S.optDraft.scope !== S.optScope || S.optDraft.key !== o.fileKey) {
@@ -2906,21 +2960,43 @@
     };
     const row = (a) => {
       const text = a.values ? a.description.replace(VALUE_LIST, '') : a.description;
+      // max-nodes 0 is no limit at all: a run can go on for hours, until it runs out of time or memory.
+      const value = String(d.analyzerConfig[a.name] ?? inherited[a.name] ?? '').trim();
+      const noLimit = a.name === 'max-nodes' && /^0+$/.test(value);
       return el('tr', { class: 'opt-row' + (isSet(a) ? ' set' : '') },
         el('td', {},
           el('div', { class: 'opt-name' }, el('span', { class: 'mono' }, a.name),
             el('span', { class: 'opt-type' }, a.type + (a.developmentOnly ? ', development only' : '')),
             dumped[a.name] !== undefined ? el('span', { class: 'opt-eff', title: 'What clang used (debug.ConfigDumper)' }, `clang: ${dumped[a.name] === '' ? '""' : dumped[a.name]}`) : null),
-          text ? optDesc(text) : null),
+          text ? optDesc(text) : null,
+          noLimit ? el('div', { class: 'warn' }, '0 is no limit: clang explores every path of a function, so a run can go on until it hits the time limit or runs out of memory.') : null),
         el('td', { class: 'opt-ctl-cell' }, el('div', { class: 'opt-ctl' }, input(a), cmpBtn(a))));
     };
+    // The time limits of a run: VS Code settings for every file, not options of this file. They sit
+    // next to the budget options, which decide how long a run takes.
+    const limits = o.timeLimits ? [
+      { name: 'csaInspector.tuTimeoutSeconds', setting: 'tuTimeoutSeconds', value: o.timeLimits.tu, defaultValue: '600',
+        description: 'Time limit of a whole-TU run, in seconds: the TU view, Analyze project and the agent\'s TU runs. clang writes the reports of a TU at the end, so a run stopped at the limit has none. 0: no limit.' },
+      { name: 'csaInspector.timeoutSeconds', setting: 'timeoutSeconds', value: o.timeLimits.function, defaultValue: '120',
+        description: 'Time limit of a run of one function, and of the quick runs of a file, in seconds. 0: no limit.' },
+    ] : [];
+    const limitRow = (a) => el('tr', { class: 'opt-row' + (String(a.value) !== a.defaultValue ? ' set' : '') },
+      el('td', {},
+        el('div', { class: 'opt-name' }, el('span', { class: 'mono' }, a.name), el('span', { class: 'opt-type' }, 'seconds, VS Code setting')),
+        optDesc(a.description)),
+      el('td', { class: 'opt-ctl-cell' }, el('div', { class: 'opt-ctl' },
+        el('input', { type: 'number', min: '0', step: '1', value: String(a.value), placeholder: `default: ${a.defaultValue}`, title: 'Saved to VS Code settings when you leave the field or press Enter',
+          onchange: (e) => post({ type: 'setTimeLimit', key: a.setting, value: e.target.value }) }))));
 
     // The usual knobs by topic, then the rest of what this clang lists.
     const featuredNames = new Set(o.featured);
     const isCheckerOption = (a) => !!a.checker || a.name.includes(':');
+    const groups = (o.groups && o.groups.length ? o.groups : [{ title: 'Common options', names: o.featured }])
+      .map((g) => ({ id: g.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'), title: g.title, opts: g.names.map((n) => byName.get(n)).filter(Boolean) }));
+    const budget = groups.findIndex((sec) => sec.id === 'budget-and-exploration');
+    groups.splice(budget >= 0 ? budget + 1 : groups.length, 0, { id: 'time-limits', title: 'Time limits', opts: limits, settings: true });
     const sections = [
-      ...(o.groups && o.groups.length ? o.groups : [{ title: 'Common options', names: o.featured }])
-        .map((g) => ({ id: g.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'), title: g.title, opts: g.names.map((n) => byName.get(n)).filter(Boolean) })),
+      ...groups,
       { id: 'other-options', title: 'Other analyzer options', opts: available.filter((a) => !isCheckerOption(a) && !featuredNames.has(a.name)) },
       { id: 'checker-options', title: 'Checker options', opts: available.filter(isCheckerOption) },
     ].filter((sec) => sec.opts.length);
@@ -2948,7 +3024,7 @@
         const meta = el('span', { class: 'fold-meta' });
         sec.refresh = () => {
           meta.innerHTML = '';
-          add(meta, setBadge(sec.opts.filter(isSet).map((a) => optSet(a.name, d.analyzerConfig[a.name]))), fromProject(sec.opts),
+          add(meta, sec.settings ? null : setBadge(sec.opts.filter(isSet).map((a) => optSet(a.name, d.analyzerConfig[a.name]))), sec.settings ? null : fromProject(sec.opts),
             el('span', { class: 'fold-count' }, f ? `${shown.length} of ${sec.opts.length}` : sec.opts.length));
         };
         sec.refresh();
@@ -2956,7 +3032,9 @@
           !f && sec.opts.some((a) => a.name === 'ctu-dir') ? el('div', { class: 'toolbar' },
             btn('Build CTU index from compile_commands.json', () => post({ type: 'buildCtu' })),
             el('span', { class: 'note' }, 'Dumps an AST per TU and runs clang-extdef-mapping, then turns on naive CTU with ctu-dir in the project defaults.')) : null,
-          el('table', { class: 'opts' }, shown.map(row)),
+          sec.settings ? el('p', { class: 'note' }, 'VS Code settings, for every file: saved when you leave the field, used from the next run. ',
+            link('Open in Settings', () => post({ type: 'openSettings', query: 'csaInspector timeoutSeconds' }))) : null,
+          el('table', { class: 'opts' }, shown.map(sec.settings ? limitRow : row)),
         ], { forced: !!f }));
       }
       if (f) {

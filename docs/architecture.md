@@ -224,14 +224,20 @@ clang too, with a line of its own in stderr.
 1. an error at a location (`compileErrors()`: the file does not compile here,
    CTU import errors aside), whatever the exit code;
 2. the time limit: *clang did not finish within 120 s
-   (csaInspector.timeoutSeconds): it was still analyzing filter_channel*, and
-   what makes the run slow, from its command line (Z3 as the solver, CTU);
+   (csaInspector.timeoutSeconds): it was still analyzing filter_channel, which
+   had taken about 118 s of it* (the limit less the times of the functions it
+   finished, `progressAtEnd()`), and what lets the run go on, from its command
+   line (`analyzerValue()` reads an `-analyzer-config` option or a `-cc1` flag
+   behind `-Xclang`): `max-nodes` at 0, which clang takes as no limit
+   (`noNodeLimit`), `max-nodes` or `-analyzer-max-loop` above their defaults,
+   Z3 as the solver, CTU;
 3. a crash report (`crashReport()`): the entry function of *While analyzing
    stack*, the inlined function it crashed in, the statement of *Error
    evaluating statement*, and whether the stack has the ASTImporter in it
    (CTU); `LLVM ERROR:` lines too;
-4. a signal without a report: `SIGKILL` (the system, often out of memory),
-   `SIGSEGV` or `SIGBUS` (a crash that prints nothing, as a stack overflow does);
+4. a signal without a report: `SIGKILL` (the system, often out of memory: with
+   the same budget reasons as a time limit), `SIGSEGV` or `SIGBUS` (a crash that
+   prints nothing, as a stack overflow does);
 5. an error without a location (`unlocatedErrors()`);
 6. the exit code.
 
@@ -244,7 +250,15 @@ av_make_error_string : 0.1 ms`.
 
 In the panel `fileAlerts()` adds `stoppedAlert()` for a slow run that stopped
 early (time limit, crash, kill, exit code), and leaves out the driver's
-*clang frontend command failed* that a crash also prints. For a TU without
+*clang frontend command failed* that a crash also prints. With `noNodeLimit` the
+alert's action is `options` with `filter: 'max-nodes'` (*Open max-nodes*: the
+Options tab filtered on it, in the scope that sets it); a time limit otherwise
+gets `timeLimit` (*Change the time limit*: the tab filtered on
+`timeoutSeconds`). The Options tab lists the two time limits
+(`OptionsModel.timeLimits`) after budget and exploration; a value typed there
+posts `setTimeLimit`, which writes the setting where it is set (the
+workspace's, else the user's), and `onDidChangeConfiguration` sends the tab the
+options again (`refreshPanelOptions()`). For a TU without
 reports `panelModel()` sets `tuFailure`: the header says *TU analysis failed*
 and the Reports tab gives the reason instead of *no reports with these
 checkers*. The agent's run steps and `cfg()` take their reason from
