@@ -17,8 +17,8 @@ clang 15 or newer, and [Bear](https://github.com/rizsotto/Bear) for the example.
 > what the clang in use offers, so an older clang has fewer analyzer options and
 > checkers. Releases also rename or drop some: `valist` became `security.VAList`
 > in clang 22, and the Z3 solver is `unsupported-z3` from clang 23. After you
-> switch clang, rebuild the CTU index. The panel tells you when a checker or
-> option you set is one the new clang doesn't have.
+> switch clang, rebuild the CTU index. Checkers the new clang doesn't have are
+> left out of the runs, and the panel offers to update your checker list.
 
 ### 1. Install the extension
 

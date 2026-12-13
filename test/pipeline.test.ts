@@ -26,7 +26,7 @@ import { expandResponseFiles, matchesSrc, parseGccIncludeDirs, skipReason } from
 import { FlagRules, applyFlagRules, compileRuleSet, loadFlagRules, toolchainOf } from '../src/flagRules';
 import { compareOptionValues } from '../src/compare';
 import { CTU_STAMP, astLoadError, buildCtuIndex, ctuStaleness, isStaleAstMessage, parseCtuIndex, readCtuIndex, readCtuStamp, sampleCtuAst, sourcesNotInIndex, usrName, writeCtuStamp, type CtuIndex } from '../src/ctu';
-import { checkerReplacements, ctuRunAlerts, staleCtuText, unknownCheckerText } from '../src/staleHints';
+import { checkerReplacements, ctuRunAlerts, leftOutAlert, staleCtuText, unknownCheckerText } from '../src/staleHints';
 import { STALE_CTU, runFailure } from '../src/runFailure';
 import { calleeText, compileMismatch, explainCalls, hasBodyElsewhere, isCxxUnit, nameParts, plainName, resolveCallee, type CallReason } from '../src/callGaps';
 import { parseRulesYaml, ruleProblem, rulesToYaml, splitQualified, taintConfigOption, writeRulesFile, type TaintRule } from '../src/taintConfig';
@@ -38,6 +38,10 @@ import { callGraphScope, callGraphToDot, cfgToDot, EG_FILL, egraphToDot, frameLa
 import {
   FEATURED_GROUPS,
   analyzerConfigFlags,
+  isKnownChecker,
+  loadsPlugin,
+  replaceCheckers,
+  splitCheckers,
   describeOptionSet,
   enumValues,
   effectiveOptions,
@@ -1514,6 +1518,66 @@ describe('a CTU index of another clang', () => {
     assert.deepEqual(checkerReplacements('valist', ['valist.Uninitialized']), []);
     assert.match(unknownCheckerText('valist', known, 'Homebrew clang version 23.1.7'), /has no 'valist': it is 'security\.VAList' now/);
     assert.match(unknownCheckerText('nosuch.Thing', known), /Take it out of the checker list/);
+  });
+});
+
+describe('checkers this clang does not have', () => {
+  const known = new Set(['core.DivideZero', 'core.NullDereference', 'unix.Stream', 'security.VAList', 'debug.Stats']);
+
+  it('knows a checker or a package of this clang', () => {
+    assert.equal(isKnownChecker('core', known), true);
+    assert.equal(isKnownChecker('core.DivideZero', known), true);
+    assert.equal(isKnownChecker('alpha.unix.Stream', known), false);
+    assert.equal(isKnownChecker('cor', known), false);
+  });
+
+  it('leaves them out of a run, unless a plugin brings checkers of its own', () => {
+    assert.deepEqual(splitCheckers(['core', 'alpha.unix.Stream', 'valist', 'debug.Stats'], known), { run: ['core', 'debug.Stats'], leftOut: ['alpha.unix.Stream', 'valist'] });
+    assert.deepEqual(splitCheckers(['core', 'demo.PacketSource'], known, { cc1Args: ['-load', '/p/libdemo.so'] }), { run: ['core', 'demo.PacketSource'], leftOut: [] });
+    assert.equal(loadsPlugin({ extraArgs: ['-fplugin=/p/libdemo.so'] }), true);
+    assert.equal(loadsPlugin({ cc1Args: ['-analyzer-max-loop', '8'] }), false);
+    // clang's lists could not be read: everything goes to clang, which says what it doesn't know.
+    assert.deepEqual(splitCheckers(['core', 'nosuch'], undefined), { run: ['core', 'nosuch'], leftOut: [] });
+  });
+
+  it('says what was left out, and what this clang has instead', () => {
+    const a = leftOutAlert(['alpha.unix.Stream', 'alpha.core.CastSize'], [...known], 'Homebrew clang version 23.1.7');
+    assert.equal(a.level, 'warning');
+    assert.equal(a.action, 'fixCheckers');
+    assert.equal(a.actionLabel, 'Update the checker list');
+    assert.deepEqual(a.checkerFix, { remove: ['alpha.unix.Stream', 'alpha.core.CastSize'], add: ['unix.Stream'] });
+    assert.equal(
+      a.text,
+      'This clang (Homebrew clang version 23.1.7) has no alpha.unix.Stream or alpha.core.CastSize, so they were left out of the run. For alpha.unix.Stream this clang has unix.Stream.',
+    );
+    const b = leftOutAlert(['alpha.core.CastSize'], [...known]);
+    assert.equal(b.actionLabel, 'Remove from the checker list');
+    assert.match(b.text, /^This clang has no alpha\.core\.CastSize, so it was left out of the run\.$/);
+  });
+
+  it('takes them out of the saved lists, with what this clang has in their place', () => {
+    const opts = {
+      defaults: { checkers: ['core', 'alpha.unix.Stream'] },
+      files: { 'a.c': { checkers: ['alpha.core.CastSize', 'unix.Stream'] }, 'b.c': { checkers: ['core'] }, 'c.c': { analyzerConfig: { ipa: 'none' } } },
+    };
+    assert.deepEqual(replaceCheckers(opts, ['alpha.unix.Stream', 'alpha.core.CastSize'], ['unix.Stream']), ['defaults', 'a.c']);
+    assert.deepEqual(opts.defaults.checkers, ['core', 'unix.Stream']);
+    assert.deepEqual(opts.files['a.c'].checkers, ['unix.Stream']);
+    assert.deepEqual(opts.files['b.c'].checkers, ['core']);
+  });
+
+  it('runs a list with a checker clang does not have, and names it', async () => {
+    const fo = { analyzerConfig: {}, cc1Args: [], extraArgs: [], checkers: ['core', 'alpha.core.NoSuchChecker'] };
+    const tu = await runner.analyzeTu(path.join(fixtures, 'sample.c'), fo);
+    assert.deepEqual(tu.leftOut, ['alpha.core.NoSuchChecker']);
+    assert.doesNotMatch(tu.stderr, /no analyzer checkers or packages are associated/);
+    assert.ok(tu.args.some((x) => x === '-analyzer-checker=core'), tu.args.join(' '));
+    const eg = await runner.runExplodedGraph(path.join(fixtures, 'sample.c'), 'deref', false, fo, ['debug.Stats'], undefined, false);
+    assert.deepEqual(eg.leftOut, ['alpha.core.NoSuchChecker']);
+    assert.equal(eg.code, 0);
+    // Every checker known: nothing to name.
+    const ok = await runner.analyzeTu(path.join(fixtures, 'sample.c'), { ...fo, checkers: ['core'] });
+    assert.equal(ok.leftOut, undefined);
   });
 });
 

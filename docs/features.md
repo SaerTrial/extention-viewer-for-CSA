@@ -1230,10 +1230,23 @@ running a CTU analysis that imports nothing.
 ![theora.c of FFmpeg with a CTU index clang 18 built, run with clang 19: the alert names both clangs and what clang 19 said, with Rebuild CTU index](images/ctu-stale.png)
 
 A checker list from the old clang can name a checker the new one doesn't have:
-`valist` became `security.VAList` in clang 22, and alpha checkers that became
-stable lost their `alpha.` prefix. The alert for *no analyzer checkers or
-packages are associated with …* names what this clang has instead, from its
-checker list, or says the checker is gone.
+`valist` became `security.VAList` in clang 22, `alpha.core.CastSize` is gone
+from clang 22, and alpha checkers that became stable lost their `alpha.` prefix
+(`alpha.unix.Stream` is `unix.Stream` from clang 19). clang stops on such a
+name, so the extension leaves it out of the run: before each run it checks the
+list against the checkers this clang prints (`-analyzer-checker-help`, its alpha
+and developer lists too). The panel names what was left out, and what this
+clang has in its place when that is one checker. **Update the checker list**
+(or *Remove from the checker list* when nothing replaces them) takes them out
+of the saved lists, the project defaults' and every file's in
+`.vscode/csa-inspector.json` and `csaInspector.pathSensitiveCheckers`, puts in
+the replacements, and runs the function again. The saved lists stay as they are
+until you click it, so a project analyzed with an older clang elsewhere keeps
+its checkers. *Analyze Project* says the same once, at the end. A run that
+loads a plugin (`-load` under *Extra -cc1 flags*) keeps its list as it is,
+because a plugin's checkers are not in clang's lists.
+
+![theora.c of FFmpeg with a checker list of clang 18, run with clang 19: three checkers left out, unix.Stream and security.PutenvStackArray in place of two of them, and Update the checker list](images/checkers-left-out.png)
 
 ## Project call graph
 

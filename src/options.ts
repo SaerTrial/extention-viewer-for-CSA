@@ -342,11 +342,67 @@ export function fitSetup(imported: OptionSet, current: OptionSet | undefined, kn
       fit.kept.push(n);
     }
   }
-  // "core" names a package: known when a checker is in it.
-  const knownChecker = (c: string) => !known.checkers?.length || known.checkers.some((k) => k === c || k.startsWith(c + '.'));
+  const knownChecker = (c: string) => !known.checkers?.length || isKnownChecker(c, known.checkers);
   const checkers = (imported.checkers ?? []).filter((c) => knownChecker(c) || (fit.unknownCheckers.push(c), false));
   fit.set = cleanOptionSet({ analyzerConfig: cfg, cc1Args: imported.cc1Args, extraArgs: imported.extraArgs, checkers }) ?? {};
   return fit;
+}
+
+/** Whether this clang has `name`: one of its checkers (`known`), or a package one of them is in ("core", "alpha.unix"). */
+export function isKnownChecker(name: string, known: Iterable<string>): boolean {
+  for (const k of known) {
+    if (k === name || k.startsWith(name + '.')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a run loads a plugin (`-load lib.so` among the -cc1 flags, `-fplugin=` among the
+ * driver's): its checkers are not in clang's own lists.
+ */
+export function loadsPlugin(o: { cc1Args?: string[]; extraArgs?: string[] }): boolean {
+  return [...(o.cc1Args ?? []), ...(o.extraArgs ?? [])].some((a) => a === '-load' || a.startsWith('-fplugin=') || a.startsWith('-fpass-plugin='));
+}
+
+/**
+ * The checkers of a list this clang runs, and those it doesn't have (`leftOut`), which clang
+ * would stop on ("no analyzer checkers or packages are associated with ..."): a list from
+ * another clang names checkers a newer one removed or renamed. Without `known` (clang's lists
+ * could not be read), or with a plugin loaded, every checker runs.
+ */
+export function splitCheckers(checkers: string[], known: Set<string> | undefined, o: { cc1Args?: string[]; extraArgs?: string[] } = {}): { run: string[]; leftOut: string[] } {
+  if (!known?.size || loadsPlugin(o)) {
+    return { run: checkers, leftOut: [] };
+  }
+  const run: string[] = [];
+  const leftOut: string[] = [];
+  for (const c of checkers) {
+    (isKnownChecker(c, known) ? run : leftOut).push(c);
+  }
+  return { run, leftOut };
+}
+
+/**
+ * The checker lists of an options file without `remove`, and with `add` in their place: the
+ * project defaults' and every file's. Which lists changed, by "defaults" or file key.
+ */
+export function replaceCheckers(opts: OptionsFile, remove: string[], add: string[] = []): string[] {
+  const changed: string[] = [];
+  const fix = (set: OptionSet | undefined, name: string) => {
+    if (!set?.checkers?.some((c) => remove.includes(c))) {
+      return;
+    }
+    const kept = set.checkers.filter((c) => !remove.includes(c));
+    set.checkers = [...new Set([...kept, ...add.filter((a) => !kept.includes(a))])];
+    changed.push(name);
+  };
+  fix(opts.defaults, 'defaults');
+  for (const [key, set] of Object.entries(opts.files ?? {})) {
+    fix(set, key);
+  }
+  return changed;
 }
 
 /**

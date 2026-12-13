@@ -8,7 +8,8 @@ import { ctuImportFailures, parseClangDiagnostics } from './parsers';
 
 /**
  * Checkers and packages clang renamed or folded into others, by the name they had before.
- * valist.* became security.VAList in clang 22. A checker that only left alpha is found by its name
+ * valist.* became security.VAList in clang 22, alpha.security.cert.pos.34c
+ * security.PutenvStackArray in clang 19. A checker that only left alpha is found by its name
  * (checkerReplacements).
  */
 const RENAMED: Record<string, string> = {
@@ -20,6 +21,7 @@ const RENAMED: Record<string, string> = {
   'alpha.valist.CopyToSelf': 'security.VAList',
   'alpha.valist.Uninitialized': 'security.VAList',
   'alpha.valist.Unterminated': 'security.VAList',
+  'alpha.security.cert.pos.34c': 'security.PutenvStackArray',
 };
 
 /**
@@ -120,5 +122,35 @@ export function ctuRunAlerts(o: {
       text: `CTU could not import ${n} definition${n === 1 ? '' : 's'}: ${why.replace(/\.$/, '')}. Those calls are not inlined.`,
     })),
     handled: [],
+  };
+}
+
+const joined = (names: string[], last: string) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} ${last} ${names[names.length - 1]}`);
+
+/**
+ * The alert of the checkers a run left out because this clang doesn't have them
+ * (RunResult.leftOut), with the fix: take them out of the saved checker lists, and put in
+ * what this clang has instead where that is one checker (`known`: every checker it has).
+ */
+export function leftOutAlert(leftOut: string[], known: string[], clangVersion?: string): Alert {
+  const add: string[] = [];
+  const instead: string[] = [];
+  for (const m of leftOut) {
+    const reps = checkerReplacements(m, known);
+    if (reps.length === 1) {
+      add.push(reps[0]);
+      instead.push(`For ${m} this clang has ${reps[0]}.`);
+    } else if (reps.length > 1) {
+      instead.push(`For ${m} it has ${joined(reps, 'or')}.`);
+    }
+  }
+  const which = clangVersion ? `This clang (${clangVersion})` : 'This clang';
+  const they = leftOut.length === 1 ? 'it was' : 'they were';
+  return {
+    level: 'warning',
+    text: [`${which} has no ${joined(leftOut, 'or')}, so ${they} left out of the run.`, ...instead].join(' '),
+    action: 'fixCheckers',
+    actionLabel: add.length ? 'Update the checker list' : 'Remove from the checker list',
+    checkerFix: { remove: leftOut, add: [...new Set(add)] },
   };
 }

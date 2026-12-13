@@ -44,7 +44,7 @@ binary.
 | `src/runFailure.ts` | Why a clang run gave no result: `runFailure()` goes by how clang ended (`RunResult.signal`, `timedOut`) and what it printed, see [A run that ends early](#a-run-that-ends-early) |
 | `src/reportsView.ts` | The CSA Reports view in the Explorer: a `TreeDataProvider` over `.vscode/csa-inspector-reports.json`, by file or by checker, filtered by checker |
 | `src/projectIndex.ts` | The project call graph: clang's call graph of every TU in `compile_commands.json`, joined, with a part per TU cached on disk; `resolveCall()` says which definition a call refers to, see [The project call graph](#the-project-call-graph) |
-| `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line, runs clang within the run's time limit, collects stdout/stderr and how clang ended |
+| `src/clangRunner.ts` | Finds the compile command for a file, adapts it to the configured clang (`adaptCompileFlags()`), builds every clang command line (leaving out checkers this clang doesn't have: `knownCheckers()`, `RunResult.leftOut`), runs clang within the run's time limit, collects stdout/stderr and how clang ended |
 | `src/compileDb.ts` | A `compile_commands.json` made elsewhere: checking it, summarizing it, moving its paths to the workspace folder |
 | `src/flagRules.ts` | Loads the rules in `tools/compile-db/rules/` (a file per toolchain, and `common.json`) and project rule files, and applies those for a command's compiler to its flags |
 | `src/transform.ts` | The compile command transformer: response files, entries to leave out, rules and probing, a cross gcc's target, sysroot and include directories, `--check` |
@@ -77,7 +77,7 @@ binary.
 | `src/dot.ts` | Turns parsed dumps into Graphviz dot source with stable element ids (`cfg-B3`, `eg-<id>`, `egf-<frame>`, `cg-<name>`); `callGraphScope()` picks the call graph's functions that belong to the code under analysis |
 | `src/debugCheckers.ts` | How each `debug.*` checker is surfaced, and which must never run |
 | `src/ctu.ts` | Builds a CTU index (ASTs plus `externalDefMap.txt`) from `compile_commands.json`, and reads one back (function name → source file); stamps it with the clang that built it (`built-with.json`) and tells whether another clang can load its ASTs (`ctuStaleness()`) |
-| `src/staleHints.ts` | What to say after a clang change: one alert with *Rebuild CTU index* in place of the errors an index of another clang causes (`ctuRunAlerts()`), and what a newer clang calls a checker it no longer has |
+| `src/staleHints.ts` | What to say after a clang change: one alert with *Rebuild CTU index* in place of the errors an index of another clang causes (`ctuRunAlerts()`), the checkers a run left out because this clang doesn't have them (`leftOutAlert()`, from `RunResult.leftOut`), and what it has instead |
 | `src/toolchain.ts` | Checks what a clang can do (start, analyze, dump the exploded graph, find headers, CTU tools, Z3 and the name its solver has) |
 | `src/findClang.ts` | Picks the clang when none is named: `$CSA_CLANG`, else the candidates on PATH, in the usual install places and in LLVM folders unpacked by hand (home directory, `/opt`, `/usr/local`), each checked with `toolchain.ts`, the most capable one wins; pairs it with its `clang-extdef-mapping`. Shared by the extension and the transformer |
 | `src/install.ts` | Notices an update under an open window: the files of the running version replaced in place, or a newer version installed next to it |

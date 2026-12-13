@@ -22,7 +22,7 @@ import { compileDbHeadline, mapCompileDb, parseCompileDb, suggestPathMap, summar
 import { compareOptionValues } from './compare';
 import { CHECKER_PRESET_OPTION, cleanValues, compareScope, describeRow, keepComparison, planCompare, sampleFiles, type ScopeCompareResult } from './scopeCompare';
 import { CtuStaleness, buildCtuIndex, ctuStaleness, isStaleAstMessage } from './ctu';
-import { ctuRunAlerts, staleCtuText, unknownCheckerText } from './staleHints';
+import { ctuRunAlerts, leftOutAlert, staleCtuText, unknownCheckerText } from './staleHints';
 import { IndexedFunction, ProjectIndex, buildProjectIndex, readProjectIndex } from './projectIndex';
 import { ToolchainReport, checkToolchain, toolchainSummary } from './toolchain';
 import { clangCandidates, clangIn, extdefFor, findClang } from './findClang';
@@ -44,6 +44,7 @@ import {
   loadOptions,
   makeSetup,
   mergeOptionSets,
+  replaceCheckers,
   flagOption,
   optionText,
   optionsPath,
@@ -1183,6 +1184,11 @@ async function panelModel(
   if (a.importErrors.length) {
     alerts.push(importErrorAlert(a.importErrors, !!fn));
   }
+  // Checkers of the list this clang doesn't have: the runs left them out (ClangRunner.checkersFor).
+  const leftOut = [...new Set([...Object.values(a.runs), a.slow, a.egraphRun].flatMap((r) => r?.leftOut ?? []))];
+  if (leftOut.length) {
+    alerts.push(leftOutAlert(leftOut, (await getCheckerCatalog()).all.map((c) => c.name), tc.clangVersion));
+  }
   const g = a.egraph?.graph;
   const root = rootFor(file);
   noteContext = root ? { root, file: fileKey(root, file), functionName: fn, cfg: a.cfg, egraph: g, callGraph: a.callGraph.nodes } : undefined;
@@ -1421,6 +1427,8 @@ async function analyzeProjectCmd() {
   };
   const abort = new AbortController();
   const t0 = Date.now();
+  // Checkers of the lists this clang doesn't have: left out of every run, told once at the end.
+  const leftOut = new Set<string>();
   output.appendLine(`[project] analyzing ${files.length} TU(s), ${jobs} at a time`);
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `CSA Inspector: analyzing ${files.length} TU${files.length === 1 ? '' : 's'}`, cancellable: true },
@@ -1437,6 +1445,7 @@ async function analyzeProjectCmd() {
           if (res.aborted || abort.signal.aborted) {
             return;
           }
+          res.leftOut?.forEach((c) => leftOut.add(c));
           const reports = tuReports(res.stderr, res.plist);
           const result = tuResult(f, res, reports, checkers, fo, Date.now() - start);
           results[fileKey(root, f)] = result;
@@ -1457,6 +1466,18 @@ async function analyzeProjectCmd() {
   noteAgentScope(); // what the next question is about: the project, until the cursor moves
   const secs = Math.round((Date.now() - t0) / 1000);
   const text = `CSA Inspector: ${abort.signal.aborted ? 'stopped after' : 'analyzed'} ${done} of ${files.length} TU${files.length === 1 ? '' : 's'} in ${secs} s: ${found} report${found === 1 ? '' : 's'}${failed ? `, ${failed} TU(s) failed (see the CSA Inspector output)` : ''}.`;
+  if (leftOut.size) {
+    const alert = leftOutAlert([...leftOut], (await getCheckerCatalog()).all.map((c) => c.name), tc.clangVersion);
+    output.appendLine(`[project] ${alert.text}`);
+    const fix = alert.actionLabel ?? 'Remove from the checker list';
+    const pick = await vscode.window.showWarningMessage(`${text} ${alert.text}`, fix, 'Show reports');
+    if (pick === fix && alert.checkerFix) {
+      await fixCheckerLists(alert.checkerFix.remove, alert.checkerFix.add);
+    } else if (pick) {
+      await vscode.commands.executeCommand('csaInspector.reports.focus');
+    }
+    return;
+  }
   const choice = await vscode.window.showInformationMessage(text, 'Show reports');
   if (choice) {
     await vscode.commands.executeCommand('csaInspector.reports.focus');
@@ -2358,6 +2379,49 @@ async function dumpEffectiveConfig() {
   panel.send({ type: 'configDump', values: parseConfigDump(res.stdout + '\n' + res.stderr), exitCode: res.code, stderr: res.stderr.slice(0, 20000) });
 }
 
+/**
+ * Take checkers this clang doesn't have out of the saved checker lists, and put in what it has
+ * instead (`add`): the project defaults' and every file's in .vscode/csa-inspector.json, and
+ * csaInspector.pathSensitiveCheckers where it is set. Then the open function runs again.
+ */
+async function fixCheckerLists(remove: string[], add: string[]): Promise<void> {
+  if (!remove.length) {
+    return;
+  }
+  const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+  const root = rootFor(file);
+  const where: string[] = [];
+  if (root) {
+    const opts = safeLoadOptions(root);
+    const changed = replaceCheckers(opts, remove, add);
+    if (changed.length) {
+      saveOptions(root, opts);
+      const files = changed.filter((c) => c !== 'defaults').length;
+      where.push(...(changed.includes('defaults') ? ['the project defaults'] : []), ...(files ? [`${files} file${files === 1 ? '' : 's'}`] : []));
+    }
+  }
+  const s = settings().inspect<string[]>('pathSensitiveCheckers');
+  const levels: [string[] | undefined, vscode.ConfigurationTarget, string][] = [
+    [s?.workspaceFolderValue, vscode.ConfigurationTarget.WorkspaceFolder, "this folder's settings"],
+    [s?.workspaceValue, vscode.ConfigurationTarget.Workspace, "this workspace's settings"],
+    [s?.globalValue, vscode.ConfigurationTarget.Global, 'your user settings'],
+  ];
+  for (const [value, target, place] of levels) {
+    if (value?.some((c) => remove.includes(c))) {
+      const kept = value.filter((c) => !remove.includes(c));
+      await settings().update('pathSensitiveCheckers', [...new Set([...kept, ...add.filter((c) => !kept.includes(c))])], target);
+      where.push(`csaInspector.pathSensitiveCheckers in ${place}`);
+    }
+  }
+  const what = `${remove.join(', ')}${add.length ? ` (now ${add.join(', ')})` : ''}`;
+  vscode.window.showInformationMessage(
+    where.length ? `CSA Inspector: took ${what} out of the checker lists of ${where.join(', ')}.` : `CSA Inspector: no saved checker list names ${remove.join(', ')}.`,
+  );
+  if (where.length && last && InspectorPanel.current) {
+    await inspect(last.uri, last.fn, { rerun: true });
+  }
+}
+
 async function buildCtu(): Promise<void> {
   const file = last?.uri.fsPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
   const cfg = readConfig(file);
@@ -3026,6 +3090,9 @@ async function onWebviewMessage(msg: { type: string; [k: string]: unknown }) {
       break;
     case 'buildCtu':
       await buildCtu();
+      break;
+    case 'fixCheckers':
+      await fixCheckerLists(Array.isArray(msg.remove) ? msg.remove.map(String) : [], Array.isArray(msg.add) ? msg.add.map(String) : []);
       break;
     case 'exportSetup':
       await exportSetup(msg.scope === 'defaults' ? 'defaults' : 'file', (msg.set ?? {}) as OptionSet);
