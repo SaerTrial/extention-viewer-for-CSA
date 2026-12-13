@@ -42,6 +42,8 @@ In the panel, the header's **Analyze ▾** menu has the same: *Pick function…*
 *Analyze TU* (while it shows a function), *Analyze project* and *Open TU…*.
 *↻ Re-run* stays next to it.
 
+![The header of oggparsetheora.c's theora_header in FFmpeg: the Analyze menu open on Pick function…, Analyze TU, Analyze project and Open TU…, with Re-run next to it](images/analyze-menu.png)
+
 The panel opens as a tab in the editor group of the code. Drag its tab to
 another editor group and it stays there: another function, a re-run or a new
 option never moves it, and a new panel opens in the group the last one was in,
@@ -77,6 +79,13 @@ graph [on request](#exploded-graph). It opens the function the analysis
 but the callee is not analyzed again on its own, so its own analysis would not
 find the path: *gz_read ← gzgetc_* says the bug is in `gz_read`, reached from
 `gzgetc_`, and *Inspect* opens `gzgetc_`.
+
+A message over 40 words or 300 characters is folded to its first sentence, with
+*more* to show the rest and *less* to fold it again: in the table, in the side
+pane's heading, in the bug path and in Agent mode. `optin.performance.Padding`,
+for example, lists every field of the struct in its optimal order.
+
+![The reports of FFmpeg's oggparsetheora.c with optin.performance.Padding: the message of the padding report folded to "Excessive padding in 'struct FFStream' (33 padding bytes, where 1 is optimal)." with more, in the table, the side pane's heading and the bug path](images/long-message.png)
 
 Under the reports, *Functions cut short by the budget* lists the functions
 `debug.Stats` says the analyzer gave up on (`max-nodes`, the block visit limit).
