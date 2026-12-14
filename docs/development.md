@@ -45,7 +45,9 @@ temporary folder). `test/agent.test.ts` runs the agent's loop against a stand-in
 server that plays the model (scripted tool calls, errors, timeouts), and its
 tools with the real clang on the demo, including the graphs Agent mode draws
 for a step (laid out with Graphviz); one test asks a real model when the
-`CSA_AGENT_*` variables are set.
+`CSA_AGENT_*` variables are set. `test/markdown.test.ts` reads answers the way
+Agent mode draws them (`media/markdown.js`): tables, lists, code, headings,
+emphasis that C leaves alone, and the `[step N]` citations.
 
 | Variable | Default | |
 | --- | --- | --- |

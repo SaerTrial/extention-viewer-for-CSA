@@ -85,6 +85,7 @@ binary.
 | `src/panelPlace.ts` | The editor group a new panel opens in: with the code the first time, then the group the panel was in last (kept in `globalState`) |
 | `media/main.js` | The whole webview UI: state, tabs, graph interaction, Options editor |
 | `media/deps.js` | The data dependency graph in the webview: edge labels, the backward slice, the dot of the whole graph or of one slice (node ids `dd-<block>.<element>`). A plain script the tests load too |
+| `media/markdown.js` | The Markdown of the agent's answers, as blocks and inline pieces that `main.js` draws with its own elements (no HTML from an answer): paragraphs, headings, nested lists, tables with their alignment, fenced code, quotes, rules, links to web pages, and the `[step N]` citations. Reads model and C habits as meant (a table right under a line of text, `a*b*c` is no italics). A plain script the tests load too |
 | `media/main.css` | Webview styles, using VS Code theme variables |
 | `media/graphviz.js` | `@hpcc-js/wasm-graphviz`, copied from `node_modules` by `npm run compile` |
 

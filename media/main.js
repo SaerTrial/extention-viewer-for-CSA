@@ -3726,69 +3726,55 @@
     post({ type: 'agentInspect', file, fn });
   }
 
-  /** The model's answer, with the little Markdown models write: paragraphs, lists, **bold**, `code`, and [step N] as links. Never HTML. */
-  function mdInline(text) {
-    const out = [];
-    const re = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[\s*steps?\s+[^\]\n]+\])/gi;
-    let last = 0;
-    let m;
-    while ((m = re.exec(text))) {
-      if (m.index > last) out.push(text.slice(last, m.index));
-      if (m[1]) out.push(el('code', {}, m[1].slice(1, -1)));
-      else if (m[2]) out.push(el('b', {}, mdInline(m[2].slice(2, -2))));
-      else out.push(citation(m[3]));
-      last = re.lastIndex;
-    }
-    if (last < text.length) out.push(text.slice(last));
-    return out;
+  // ----- The model's answer -----
+  // Its Markdown, read by media/markdown.js, drawn with the page's own elements:
+  // headings, lists, tables, code, quotes, and [step N] as links. Never HTML.
+  function mdInline(pieces) {
+    return pieces.map((p) => {
+      if (typeof p === 'string') return p;
+      switch (p.type) {
+        case 'code': return el('code', {}, p.text);
+        case 'strong': return el('strong', {}, mdInline(p.children));
+        case 'em': return el('em', {}, mdInline(p.children));
+        case 'del': return el('del', {}, mdInline(p.children));
+        // http(s) and mailto only; VS Code opens them outside the panel.
+        case 'link': return el('a', { href: p.href, title: p.href }, mdInline(p.children));
+        case 'br': return el('br', {});
+        case 'cite': return citation(p.steps);
+        default: return null;
+      }
+    });
   }
   /** "[step 2]", "[steps 1, 3]", "[step 2-4]": each number a link to its step. */
-  function citation(text) {
-    const nums = [];
-    for (const part of text.replace(/^\[\s*steps?\s+|\]$/gi, '').split(/,|\band\b|;/)) {
-      const r = /^\s*(\d+)\s*(?:[-–]\s*(\d+))?\s*$/.exec(part);
-      if (!r) continue;
-      const a = Number(r[1]), b = r[2] ? Number(r[2]) : a;
-      for (let i = Math.min(a, b); i <= Math.max(a, b) && nums.length < 20; i++) nums.push(i);
-    }
-    if (!nums.length) return text;
+  function citation(nums) {
     return el('span', { class: 'ag-cite' }, '[', nums.map((n, i) => [i ? ', ' : '', el('span', { class: 'link', title: 'Show step ' + n, onclick: () => selectStep(n) }, 'step ' + n)]), ']');
   }
-  function mdBlocks(text) {
-    const blocks = [];
-    let list = null;
-    let para = [];
-    const flush = () => {
-      if (para.length) blocks.push(el('p', {}, mdInline(para.join(' '))));
-      para = [];
-    };
-    const lines = text.replace(/\r/g, '').split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\s*```/.test(line)) {
-        flush(); list = null;
-        const code = [];
-        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
-        blocks.push(el('pre', { class: 'ag-code' }, code.join('\n')));
-        continue;
-      }
-      const item = /^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/.exec(line);
-      if (item) {
-        flush();
-        const tag = item[1] ? 'ol' : 'ul';
-        if (!list || list.tagName.toLowerCase() !== tag) { list = el(tag, {}); blocks.push(list); }
-        list.append(el('li', {}, mdInline(item[2])));
-        continue;
-      }
-      if (!line.trim()) { flush(); list = null; continue; }
-      const head = /^\s*#{1,6}\s+(.*)$/.exec(line);
-      if (head) { flush(); list = null; blocks.push(el('p', {}, el('b', {}, mdInline(head[1])))); continue; }
-      list = null;
-      para.push(line.trim());
+  /** One block; in a tight list a paragraph is the item's text, without a gap around it. */
+  function mdBlock(b, tight) {
+    switch (b.type) {
+      case 'paragraph': return tight ? mdInline(b.inline) : el('p', {}, mdInline(b.inline));
+      case 'heading': return el('h' + b.level, {}, mdInline(b.inline));
+      case 'code': return el('pre', { class: 'ag-code' }, b.text);
+      case 'list':
+        return el(b.ordered ? 'ol' : 'ul', { start: b.ordered && b.start !== 1 ? b.start : null },
+          b.items.map((it) => el('li', {}, it.blocks.map((x) => mdBlock(x, b.tight)))));
+      case 'quote': return el('blockquote', {}, b.blocks.map((x) => mdBlock(x)));
+      case 'rule': return el('hr', {});
+      case 'table': return mdTable(b);
+      default: return null;
     }
-    flush();
-    return blocks;
   }
+  /** A table scrolls sideways in its own box when it is wider than the conversation. */
+  function mdTable(t) {
+    const cls = (i) => [t.align[i] ? 'ag-' + t.align[i] : '', t.prose[i] ? 'ag-prose' : ''].join(' ').trim() || null;
+    const cell = (tag, pieces, i) => el(tag, { class: cls(i) }, mdInline(pieces));
+    return el('div', { class: 'ag-table' },
+      el('table', {},
+        el('thead', {}, el('tr', {}, t.head.map((c, i) => cell('th', c, i)))),
+        t.rows.length ? el('tbody', {}, t.rows.map((r) => el('tr', {}, r.map((c, i) => cell('td', c, i))))) : null));
+  }
+  // A page from before markdown.js (the window runs an older extension) shows the text as it came.
+  const mdBlocks = (text) => (window.csaMarkdown ? window.csaMarkdown.parse(text).map((b) => mdBlock(b)) : el('p', { class: 'ag-plain' }, text));
 
   function stepCard(s) {
     return el('div', { class: 'ag-step' + (shownN() === s.n ? ' selected' : '') + (s.ok ? '' : ' failed'), 'data-step': s.n, onclick: () => selectStep(s.n), title: 'Show this step on the right' },
