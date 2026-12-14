@@ -1347,7 +1347,8 @@ Ask the Agent**) answers a question about your code with a model of your choice
 (any OpenAI-compatible API), from the project call graph, the analyzer's runs
 and the CFGs. Each tool call is a numbered step you can open, drawn on the
 right: the call graph, the caller's and callee's CFGs joined at the call, a run's
-warnings and the calls it did not inline. The answer cites the steps. See
+warnings and the calls it did not inline. The answer cites the steps, and its
+tables, lists and code are laid out as the model wrote them in Markdown. See
 [agent.md](agent.md).
 
 ## Working over SSH

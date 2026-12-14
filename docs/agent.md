@@ -136,6 +136,12 @@ answer is shown as written, and a link opens only a web page (`https://`),
 outside the panel. C reads as C: `*p = *q`, `a*b*c`, `snake_case` and
 `__func__` are not italics.
 
+![Agent mode on FFmpeg after Analyze Project, asked how many findings each checker has: the answer cites step 1 and counts the reports of each checker in a table, the numbers lined up on the right](images/agent-table.png)
+
+*Agent mode on FFmpeg. The step is what the tool found; the answer is an
+illustration from a scripted stand-in for the model, which put the step's counts
+in a Markdown table.*
+
 ## What each step shows
 
 | Step | On the right |
