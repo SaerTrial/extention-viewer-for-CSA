@@ -688,7 +688,9 @@
       analyzeMenu([
         ['Pick function…', () => post({ type: 'pickFunction' }), 'Inspect one function of this file: call graph, CFG, liveness, exploded graph'],
         m.functionName ? ['Analyze TU', () => post({ type: 'openTu' }), 'Analyze every function of ' + m.fileName + ' with the checkers, and list the reports'] : null,
-        ['Analyze project', () => post({ type: 'analyzeProject' }), 'Analyze every TU of compile_commands.json with each file\'s checkers: the reports go to the CSA Reports view of the Explorer'],
+        [['Analyze project', m.projectScan ? el('span', { class: 'menu-note' }, scanShared(m.projectScan) + (m.projectScan.ownLists.length ? ` · ${m.projectScan.ownLists.length} with their own list` : '')) : null], () => post({ type: 'analyzeProject' }), 'Analyze every TU of compile_commands.json with each file\'s checkers' +
+          (m.projectScan ? `: ${scanShared(m.projectScan)}${m.projectScan.ownLists.length ? `, ${m.projectScan.ownLists.length} file(s) with their own list` : ''}` : '') +
+          '. The list is in the Checkers tab. The reports go to the CSA Reports view of the Explorer'],
         '-',
         ['Open TU…', () => post({ type: 'openFromCompileDb' }), 'Pick a translation unit from compile_commands.json: its reports first'],
       ]),
@@ -2436,7 +2438,9 @@
         btn('Save for this file & re-run', () => { post({ type: 'setPathCheckers', checkers: list, tab: m.functionName ? 'checkers' : 'reports' }); S.checkerDraft = null; }, changed ? 'primary' : ''),
         btn('Save for the project & re-run', () => { post({ type: 'setPathCheckers', checkers: list, scope: 'defaults', tab: m.functionName ? 'checkers' : 'reports' }); S.checkerDraft = null; }, '',
           'Every file without a list of its own uses these checkers (the project defaults in .vscode/csa-inspector.json): a project run, the TU view, each function. This file\'s own list goes.'),
-        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Drop this file\'s list: the project defaults, else csaInspector.pathSensitiveCheckers'));
+        btn('Reset to default', () => { post({ type: 'setPathCheckers', checkers: [], tab: 'checkers' }); S.checkerDraft = null; }, '', 'Drop this file\'s list: the project defaults, else csaInspector.pathSensitiveCheckers'),
+        // A preset or a tick is a draft: nothing runs with it, a project scan included, until it is saved.
+        changed ? el('p', { class: 'warn unsaved-checkers' }, 'Not saved: this file and Analyze project still run with the saved list (', String(m.pathCheckers.filter((c) => c !== 'debug.Stats').length), ' checkers). Save to use this one.') : null);
     }
     paint();
 
@@ -2473,12 +2477,13 @@
 
     const left = el('div', { class: 'pane narrow' },
       el('h3', {}, m.functionName ? 'Checkers in the path-sensitive run' : 'Checkers of the TU run'),
-      el('p', { class: 'note' }, 'clang\'s default checkers (core, unix, deadcode, …) always run too. ',
-        m.defaultCheckers ? ['Project defaults: ', el('span', { class: 'mono' }, m.defaultCheckers.join(', ')), '.'] : null),
+      el('p', { class: 'note' }, 'clang\'s default checkers (core, unix, deadcode, …) always run too.'),
       presetBar,
+      el('p', { class: 'note' }, 'A preset only fills the list below. Save for this file: this file uses it. Save for the project: every file without a list of its own uses it, in Analyze project too.'),
       chips,
       picker.node,
       actions,
+      projectScanSection(m),
       m.functionName ? null : el('p', { class: 'note' }, 'What each checker did, step by step, needs a function and its exploded graph: open one from the Reports tab.'),
       m.functionName ? el('h3', {}, 'What each checker did') : null,
       m.functionName ? el('p', { class: 'note' }, '● tagged transitions · ◆ changes to its checker_messages') : null,
@@ -2488,6 +2493,31 @@
           el('td', { class: 'mono' }, a.name), el('td', {}, String(a.taggedNodes)), el('td', {}, String(a.stateChanges)), el('td', {}, String(reportsOf(a.name).length))))) : el('p', { class: 'note' }, '—'),
     );
     return splitView('checkers', left, timeline, false);
+  }
+
+  const SCAN_FROM = { file: 'its own list', project: 'the project defaults', setting: 'the csaInspector.pathSensitiveCheckers setting' };
+  /** One line for the shared list of a project run: "the project defaults (14 checkers)". */
+  function scanShared(ps) {
+    return `${ps.shared.from === 'project' ? 'the project defaults' : 'the checkers setting'} (${ps.shared.checkers.length} checker${ps.shared.checkers.length === 1 ? '' : 's'})`;
+  }
+  /**
+   * What Analyze project runs, under the Checkers tab: the checkers of this file
+   * and where they come from, the list every other file shares, and the files
+   * with a list of their own. Lists are folded behind their count.
+   */
+  function projectScanSection(m) {
+    const ps = m.projectScan;
+    if (!ps) return null;
+    const own = ps.ownLists;
+    const sharedWhat = ps.shared.from === 'project' ? 'the project defaults' : 'csaInspector.pathSensitiveCheckers (no project defaults saved)';
+    return el('div', { class: 'scan-checkers' },
+      el('h4', {}, 'In a project scan (Analyze project)'),
+      el('p', { class: 'note' }, 'This file runs with ', el('b', {}, SCAN_FROM[ps.from]), ps.from === 'file' ? ' (Reset to default drops it).' : '.'),
+      el('p', { class: 'note' }, own.length ? 'Every other file without a list of its own: ' : 'Every file: ', sharedWhat, '.'),
+      checkerList(ps.shared.checkers, ps.shared.from === 'project' ? 'the project defaults' : 'the setting'),
+      own.length ? el('details', { class: 'note ag-checkers' }, el('summary', { title: own.join('\n') }, `${own.length} file${own.length === 1 ? ' has its' : 's have their'} own list`),
+        el('p', { class: 'mono' }, own.join(', '))) : null,
+      ps.extra.length ? el('p', { class: 'note' }, 'Added to every run: ', el('span', { class: 'mono' }, ps.extra.join(', ')), '.') : null);
   }
 
   // A taint checker by its name, or any checker a taint step names: one that taints a value, one that reports on one.

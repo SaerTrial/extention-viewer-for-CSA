@@ -51,6 +51,13 @@ import {
   parseAnalyzerConfigHelp,
   parseSetup,
   saveOptions,
+  analyzerConfigFlags,
+  CHECKER_SOURCE_LABEL,
+  CheckerGroup,
+  CheckerSource,
+  checkerPlanText,
+  checkersOf,
+  projectCheckerPlan,
 } from './options';
 import { Alert, CheckerCatalog, InspectorModel, InspectorPanel, OptionsModel, TaintRulesModel } from './panel';
 import { TaintRule, defaultRulesPath, isTaintConfigOption, readRulesFile, ruleProblem, taintConfigOption, writeRulesFile } from './taintConfig';
@@ -73,8 +80,8 @@ import { checkWithZ3, Z3_EQCLASS, Z3_RLIMIT, Z3_TIMEOUT } from './z3verdict';
 import { NO_Z3_TEXT, compareSolvers } from './solverCompare';
 import { Solver, withSolver } from './solverDiff';
 import { ReportsNode, ReportsProvider, reportFile } from './reportsView';
-import { TuResult, checkerPresets, eachParallel, loadReports, mtimeOf as sourceMtime, runKey, saveReports, storeTuResult, summarizeStore, tuReports, tuResultOf, upToDate } from './tuReports';
-import { RunFailure, STALE_CTU, runFailure, stoppedEarly } from './runFailure';
+import { RunningTu, TuResult, checkerPresets, durationText, eachParallel, loadReports, mtimeOf as sourceMtime, projectProgressText, runKey, saveReports, storeTuResult, summarizeStore, tuReports, tuResultOf, upToDate } from './tuReports';
+import { RunFailure, STALE_CTU, runFailure, slowSettings, stoppedEarly } from './runFailure';
 
 let runner: ClangRunner | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
@@ -1303,6 +1310,7 @@ async function panelModel(
     egraphOff: a.egraphOff,
     egraphDefault: settings().get<boolean>('generateExplodedGraph', false),
     defaultCheckers: root ? safeLoadOptions(root).defaults?.checkers : undefined,
+    projectScan: projectScanModel(file, root, pathCheckers.extra),
     focusReport: opts.focusReport,
     pending: pending ? { since: view.run.since } : undefined,
     completes: !pending && view.sentPartial ? true : undefined,
@@ -1338,8 +1346,15 @@ function tuRunKey(file: string, checkers: { base: string[]; extra: string[] }, f
   return runKey({ clang: readConfig(file).clangPath, checkers: [...checkers.base, ...checkers.extra], options: fo });
 }
 
-function tuResult(file: string, res: RunResult, reports: BugReport[], checkers: { base: string[]; extra: string[] }, fo: FileOptions, timeMs: number): TuResult {
-  return tuResultOf({ file, run: res, reports, checkers: checkers.base, key: tuRunKey(file, checkers, fo), timeMs });
+/** Where the checkers of a run of `file` come from: its own list, the project defaults, or the setting. */
+function checkerSourceFor(file: string): CheckerSource {
+  const root = rootFor(file);
+  return root ? checkersOf(safeLoadOptions(root), root, file, readConfig(file).pathCheckers).source : 'setting';
+}
+
+/** `source`: where `checkers` came from, when they are the file's (not a value a comparison tries). */
+function tuResult(file: string, res: RunResult, reports: BugReport[], checkers: { base: string[]; extra: string[] }, fo: FileOptions, timeMs: number, source?: CheckerSource): TuResult {
+  return tuResultOf({ file, run: res, reports, checkers: checkers.base, checkersFrom: source, key: tuRunKey(file, checkers, fo), timeMs });
 }
 
 /** Keep the TU run of the panel in the reports file, and show it in the CSA Reports view. */
@@ -1349,7 +1364,7 @@ function recordTu(file: string, res: RunResult, reports: BugReport[], checkers: 
     return;
   }
   try {
-    storeTuResult(root, file, tuResult(file, res, reports, checkers, fo, timeMs));
+    storeTuResult(root, file, tuResult(file, res, reports, checkers, fo, timeMs, checkerSourceFor(file)));
     reportsProvider?.refresh();
   } catch (e) {
     output.appendLine(`Could not save the TU's reports: ${(e as Error).message}`);
@@ -1384,20 +1399,65 @@ async function analyzeProjectCmd() {
   });
   const folder = active ? path.dirname(active) : undefined;
   const under = folder ? sources.filter((f) => f.startsWith(folder + path.sep)) : [];
-  type Pick = vscode.QuickPickItem & { files: string[] };
+  // Which checkers each file runs with, said before the run: its own list, else the project defaults, else the setting.
+  const opts = safeLoadOptions(root);
+  const planOf = (fs: string[]) => projectCheckerPlan(opts, root, fs, cfg.pathCheckers);
+  const always = extra.length ? ` + ${extra.join(', ')}` : '';
+  // A file without a node budget (max-nodes 0) runs until the time limit stops it, and the end of the run waits for it.
+  const limitMs = readConfig(sources[0]).tuTimeoutMs ?? 0;
+  const slowOf = (f: string) => {
+    const fo = effectiveOptions(opts, root, f);
+    return slowSettings([...analyzerConfigFlags(fo.analyzerConfig), ...fo.cc1Args, ...cfg.extraArgs]);
+  };
+  const unbounded = sources.filter((f) => slowOf(f).noNodeLimit);
+  type Pick = vscode.QuickPickItem & { files?: string[]; show?: 'checkers' | 'budget' };
+  const scope = (label: string, description: string, fs: string[]): Pick => ({ label, description, detail: `Checkers: ${checkerPlanText(planOf(fs))}${always}`, files: fs });
   const items: Pick[] = [
-    { label: `Every file (${sources.length})`, description: 'every TU of compile_commands.json', files: sources },
+    scope(`Every file (${sources.length})`, 'every TU of compile_commands.json', sources),
     ...(changed.length && changed.length < sources.length
-      ? [{ label: `New or changed files (${changed.length})`, description: 'not analyzed yet, or the source, checkers or options changed since', files: changed }]
+      ? [scope(`New or changed files (${changed.length})`, 'not analyzed yet, or the source, checkers or options changed since', changed)]
       : []),
-    ...(under.length && under.length < sources.length ? [{ label: `Files under ${path.relative(root, folder!) || '.'} (${under.length})`, description: "the active editor's folder", files: under }] : []),
+    ...(under.length && under.length < sources.length ? [scope(`Files under ${path.relative(root, folder!) || '.'} (${under.length})`, "the active editor's folder", under)] : []),
+    { label: '', kind: vscode.QuickPickItemKind.Separator },
+    {
+      label: '$(list-unordered) Show the checkers…',
+      description: 'which checkers each file runs with',
+      detail: "A file's own list (Checkers tab: Save for this file) wins, then the project defaults (Save for the project), then csaInspector.pathSensitiveCheckers. A preset changes nothing until it is saved.",
+      show: 'checkers',
+    },
+    ...(unbounded.length
+      ? [
+          {
+            label: `$(warning) ${unbounded.length} file${unbounded.length === 1 ? ' has' : 's have'} no node budget (max-nodes 0)`,
+            description: unbounded.slice(0, 3).map((f) => path.relative(root, f)).join(', ') + (unbounded.length > 3 ? ', …' : ''),
+            detail: limitMs
+              ? `clang explores such a file until the time limit stops it (${durationText(limitMs)}, csaInspector.tuTimeoutSeconds), and the end of the scan waits for it. Pick this to open .vscode/csa-inspector.json, where its options are.`
+              : 'clang explores such a file with no end: csaInspector.tuTimeoutSeconds is 0, so nothing stops it, and the scan waits for it. Pick this to open .vscode/csa-inspector.json, where its options are.',
+            show: 'budget' as const,
+          },
+        ]
+      : []),
   ];
+  let pick: Pick | undefined;
   // Asked even with one choice: the count says how long it will take.
-  const pick = await vscode.window.showQuickPick(items, { placeHolder: `Analyze which TUs of ${path.relative(root, cc) || cc}? Each runs with its file's checkers, ${jobsFor()} at a time.` });
-  if (!pick) {
+  for (;;) {
+    pick = await vscode.window.showQuickPick(items, { placeHolder: `Analyze which TUs of ${path.relative(root, cc) || cc}? Each runs with its file's checkers, ${jobsFor()} at a time.`, matchOnDetail: true });
+    if (!pick?.show) {
+      break;
+    }
+    if (pick.show === 'budget') {
+      await vscode.window.showTextDocument(vscode.Uri.file(optionsPath(root)), { preview: true, preserveFocus: true, viewColumn: vscode.ViewColumn.Beside });
+    } else {
+      await showCheckerPlan(planOf(sources), root, extra);
+    }
+  }
+  if (!pick?.files) {
     return;
   }
   const files = pick.files;
+  const plan = planOf(files);
+  const planText = checkerPlanText(plan);
+  const sourceOf = new Map(plan.flatMap((g) => g.files.map((f) => [f, g.source] as const)));
   // Every TU would load the ASTs of an index this clang can't read: offer the rebuild first.
   const tc = await getToolchain(files[0]);
   const ctu = await ctuCheck(files[0], fileOptionsFor(files[0]), tc);
@@ -1416,8 +1476,17 @@ async function analyzeProjectCmd() {
   let done = 0;
   let found = 0;
   let failed = 0;
-  let lastSave = Date.now();
+  let started = 0;
+  // The TUs clang is on now: the notification names the one the run waits for.
+  const running = new Map<string, RunningTu>();
+  // TUs the time limit stopped, and how long each TU took: said at the end.
+  const stoppedAtLimit: string[] = [];
+  const took: { file: string; ms: number }[] = [];
+  let lastSave = 0;
+  let saveTimer: NodeJS.Timeout | undefined;
   const save = () => {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
     // Read again: the panel may have written a TU of its own meanwhile.
     const now = loadReports(root);
     Object.assign(now.files, results);
@@ -1425,47 +1494,90 @@ async function analyzeProjectCmd() {
     reportsProvider?.refresh();
     lastSave = Date.now();
   };
+  // At most one write every 3 s, and none left waiting: a TU that ends right after a write is in the CSA Reports view 3 s later, not at the next TU's end.
+  const saveSoon = () => {
+    saveTimer ??= setTimeout(save, Math.max(0, 3000 - (Date.now() - lastSave)));
+  };
   const abort = new AbortController();
   const t0 = Date.now();
   // Checkers of the lists this clang doesn't have: left out of every run, told once at the end.
   const leftOut = new Set<string>();
-  output.appendLine(`[project] analyzing ${files.length} TU(s), ${jobs} at a time`);
+  output.appendLine(`[project] analyzing ${files.length} TU(s), ${jobs} at a time, with ${planText}${always}${limitMs ? `; time limit ${durationText(limitMs)} a TU` : '; no time limit'}`);
+  const unboundedHere = unbounded.filter((f) => files.includes(f));
+  if (unboundedHere.length) {
+    output.appendLine(`[project] no node budget (max-nodes 0), so they run until ${limitMs ? 'the time limit' : 'clang is done'}: ${unboundedHere.map((f) => path.relative(root, f)).join(', ')}`);
+  }
+  for (const g of plan) {
+    output.appendLine(`[project]   ${g.source === 'file' ? "a file's own list" : CHECKER_SOURCE_LABEL[g.source]}, ${g.files.length} file(s): ${g.checkers.join(', ') || '(none)'}`);
+  }
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `CSA Inspector: analyzing ${files.length} TU${files.length === 1 ? '' : 's'}`, cancellable: true },
+    { location: vscode.ProgressLocation.Notification, title: `CSA Inspector: analyzing ${files.length} TU${files.length === 1 ? '' : 's'} with ${planText}`, cancellable: true },
     async (progress, token) => {
       token.onCancellationRequested(() => abort.abort());
-      await eachParallel(
-        files,
-        jobs,
-        async (f) => {
-          const fo = fileOptionsFor(f);
-          const checkers = { base: fo.checkers ?? cfg.pathCheckers, extra };
-          const start = Date.now();
-          const res = await r.analyzeTu(f, fo, extra, abort.signal);
-          if (res.aborted || abort.signal.aborted) {
-            return;
-          }
-          res.leftOut?.forEach((c) => leftOut.add(c));
-          const reports = tuReports(res.stderr, res.plist);
-          const result = tuResult(f, res, reports, checkers, fo, Date.now() - start);
-          results[fileKey(root, f)] = result;
-          done++;
-          found += reports.length;
-          failed += result.error ? 1 : 0;
-          output.appendLine(`[project] ${path.relative(root, f)}: ${result.error ? `failed: ${result.error}` : `${reports.length} report(s)`} in ${((Date.now() - start) / 1000).toFixed(1)} s`);
-          progress.report({ increment: 100 / files.length, message: `${done}/${files.length} · ${found} report${found === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''} · ${path.basename(f)}` });
-          if (Date.now() - lastSave > 3000) {
-            save();
-          }
-        },
-        abort.signal,
-      );
+      const status = () =>
+        projectProgressText({ done, total: files.length, found, failed, running: [...running.values()], queued: files.length - started, now: Date.now(), limitMs });
+      // Between two TU ends the line still moves: how long the TU it waits for has run.
+      const tick = setInterval(() => progress.report({ message: status() }), 5000);
+      try {
+        await eachParallel(
+          files,
+          jobs,
+          async (f) => {
+            const fo = fileOptionsFor(f);
+            const checkers = { base: fo.checkers ?? cfg.pathCheckers, extra };
+            const source = sourceOf.get(f);
+            const start = Date.now();
+            started++;
+            running.set(f, { file: f, since: start, slow: slowOf(f).tags });
+            let res: Awaited<ReturnType<typeof r.analyzeTu>>;
+            try {
+              res = await r.analyzeTu(f, fo, extra, abort.signal);
+            } finally {
+              running.delete(f);
+            }
+            if (res.aborted || abort.signal.aborted) {
+              return;
+            }
+            res.leftOut?.forEach((c) => leftOut.add(c));
+            const reports = tuReports(res.stderr, res.plist);
+            const result = tuResult(f, res, reports, checkers, fo, Date.now() - start, source);
+            results[fileKey(root, f)] = result;
+            done++;
+            found += reports.length;
+            failed += result.error ? 1 : 0;
+            took.push({ file: f, ms: Date.now() - start });
+            if (res.timedOut) {
+              stoppedAtLimit.push(f);
+            }
+            output.appendLine(`[project] ${path.relative(root, f)}: ${result.error ? `failed: ${result.error}` : `${reports.length} report(s)`} in ${((Date.now() - start) / 1000).toFixed(1)} s`);
+            progress.report({ increment: 100 / files.length, message: status() });
+            saveSoon();
+          },
+          abort.signal,
+        );
+      } finally {
+        clearInterval(tick);
+      }
     },
   );
   save();
+  const slowest = took
+    .filter((t) => t.ms >= 30_000)
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 5);
+  if (slowest.length) {
+    output.appendLine(`[project] slowest: ${slowest.map((t) => `${path.relative(root, t.file)} ${durationText(t.ms)}${stoppedAtLimit.includes(t.file) ? ' (stopped at the time limit)' : ''}`).join(', ')}`);
+  }
   noteAgentScope(); // what the next question is about: the project, until the cursor moves
   const secs = Math.round((Date.now() - t0) / 1000);
-  const text = `CSA Inspector: ${abort.signal.aborted ? 'stopped after' : 'analyzed'} ${done} of ${files.length} TU${files.length === 1 ? '' : 's'} in ${secs} s: ${found} report${found === 1 ? '' : 's'}${failed ? `, ${failed} TU(s) failed (see the CSA Inspector output)` : ''}.`;
+  const text = `CSA Inspector: ${abort.signal.aborted ? 'stopped after' : 'analyzed'} ${done} of ${files.length} TU${files.length === 1 ? '' : 's'} in ${secs} s with ${planText}: ${found} report${found === 1 ? '' : 's'}${failed ? `, ${failed} TU(s) failed (see the CSA Inspector output)` : ''}.${
+    stoppedAtLimit.length
+      ? ` The time limit (${durationText(limitMs)}) stopped ${stoppedAtLimit
+          .slice(0, 3)
+          .map((f) => path.basename(f))
+          .join(', ')}${stoppedAtLimit.length > 3 ? ` and ${stoppedAtLimit.length - 3} more` : ''}${stoppedAtLimit.some((f) => slowOf(f).noNodeLimit) ? ': max-nodes 0 lets clang explore without end' : ''}.`
+      : ''
+  }`;
   if (leftOut.size) {
     const alert = leftOutAlert([...leftOut], (await getCheckerCatalog()).all.map((c) => c.name), tc.clangVersion);
     output.appendLine(`[project] ${alert.text}`);
@@ -1482,6 +1594,37 @@ async function analyzeProjectCmd() {
   if (choice) {
     await vscode.commands.executeCommand('csaInspector.reports.focus');
   }
+}
+
+/** What a project run uses, for the Checkers tab: this file's source, the shared list, the files with their own. */
+function projectScanModel(file: string, root: string | undefined, extra: string[]): InspectorModel['projectScan'] {
+  if (!root) {
+    return undefined;
+  }
+  const opts = safeLoadOptions(root);
+  const setting = readConfig(file).pathCheckers;
+  const from = checkersOf(opts, root, file, setting).source;
+  const shared = opts.defaults?.checkers ? { from: 'project' as const, checkers: opts.defaults.checkers } : { from: 'setting' as const, checkers: setting };
+  const ownLists = Object.entries(opts.files ?? {})
+    .filter(([, s]) => s.checkers)
+    .map(([k]) => k)
+    .sort();
+  return { from, shared, ownLists, extra: extra.filter((c) => !shared.checkers.includes(c)) };
+}
+
+/** The checker lists of a project run, one row per list: its source, its files, every checker. Read-only; Escape goes back. */
+async function showCheckerPlan(plan: CheckerGroup[], root: string, extra: string[]) {
+  const rows: vscode.QuickPickItem[] = [];
+  for (const g of plan) {
+    rows.push({ label: g.source === 'file' ? "a file's own list" : CHECKER_SOURCE_LABEL[g.source], kind: vscode.QuickPickItemKind.Separator });
+    const files = g.source === 'file' ? g.files.map((f) => path.relative(root, f)).join(', ') : `${g.files.length} file${g.files.length === 1 ? '' : 's'}`;
+    rows.push({ label: `${g.checkers.length} checker${g.checkers.length === 1 ? '' : 's'}`, description: files, detail: g.checkers.join(', ') || '(none)' });
+  }
+  if (extra.length) {
+    rows.push({ label: 'every file', kind: vscode.QuickPickItemKind.Separator }, { label: extra.join(', '), description: 'added to each run (csaInspector.collectStats)' });
+  }
+  rows.push({ label: '', kind: vscode.QuickPickItemKind.Separator }, { label: "$(info) clang's default checkers (core, unix, deadcode, …) run too", description: 'Escape goes back' });
+  await vscode.window.showQuickPick(rows, { placeHolder: "The checkers of a project run. Change them in a file's Checkers tab: a preset applies once it is saved.", matchOnDescription: true, matchOnDetail: true });
 }
 
 /** Open the function a TU report's analysis starts in: from the CSA Reports view. */
@@ -2090,7 +2233,8 @@ async function compareOnScope(scope: 'tu' | 'project', option: string, rawValues
           }
           const reports = tuReports(res.stderr, res.plist);
           const checkers = { base: runFo.checkers ?? readConfig(f).pathCheckers, extra };
-          const r = tuResult(f, res, reports, checkers, runFo, Date.now() - start);
+          // A checker preset tried here is not where the file's checkers come from.
+          const r = tuResult(f, res, reports, checkers, runFo, Date.now() - start, value === undefined || option !== CHECKER_PRESET_OPTION ? checkerSourceFor(f) : undefined);
           output.appendLine(
             `[compare ${path.relative(root!, f)}] ${value === undefined ? 'baseline' : optionLabel(option) + '=' + value}: ${r.error ? 'failed: ' + r.error : `${reports.length} report(s)`}, ${((Date.now() - start) / 1000).toFixed(1)} s`,
           );

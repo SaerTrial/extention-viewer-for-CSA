@@ -87,6 +87,12 @@ own rules, cross builds.
    Project**, in the *CSA Reports* view of the Explorer or the panel's header,
    does every TU (FFmpeg has 2,119, so it takes a while) and lists the reports
    in that view: [Reports first](docs/features.md#reports-first-a-whole-tu-or-the-project).
+   Each file runs with its own saved list, else the project's, else the
+   `csaInspector.pathSensitiveCheckers` setting; a preset counts once it is
+   saved. *Analyze ▾* and the Checkers tab say which:
+   [Which checkers a project scan runs](docs/features.md#which-checkers-a-project-scan-runs).
+
+   ![Analyze menu of FFmpeg's af_afwtdn.c: under Analyze project, the checkers setting (2 checkers) · 9 with their own list](docs/images/project-scan-menu.png)
 
    ![VS Code with FFmpeg's libavutil/mem.c open at av_strndup: the Analyze This File button in the editor's title bar with its tooltip, and the empty CSA Reports view in the Explorer with its Analyze Project and Analyze This File buttons](docs/images/analyze-buttons.png)
 
