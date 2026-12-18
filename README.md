@@ -138,6 +138,15 @@ own rules, cross builds.
 
    ![Options tab of av_strndup: the scope, the compile_commands.json in use, and the Inlining options](docs/images/options.png)
 
+8. Switch the panel to **Agent** to ask a model of your choice about the
+   analysis (**Set up…** takes its API the first time). It reads the call
+   graph and the saved reports and runs clang, and each of its steps opens on
+   the right: [The agent](docs/agent.md). After
+   *Analyze Project*, ask with the scope *Project*. The answer is laid out as
+   the model wrote it, here a table with its counts lined up on the right:
+
+   ![Agent mode on FFmpeg after Analyze Project, asked how many findings each checker has: step 1 reads the saved reports of 113 files, and the answer is a table of eight checkers with their counts, deadcode.DeadStores 24 first; on the right, the step lists the reports file by file](docs/images/agent-table.png)
+
 If a view is empty or an error shows above the tabs, run **CSA Inspector: Check
 Toolchain**.
 

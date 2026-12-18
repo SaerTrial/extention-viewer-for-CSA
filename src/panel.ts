@@ -295,6 +295,7 @@ export class InspectorPanel {
 </script>
 <script nonce="${nonce}">window.__csaHost = ${JSON.stringify(InspectorPanel.build?.() ?? null)};</script>
 <script nonce="${nonce}" src="${uri('deps.js')}"></script>
+<script nonce="${nonce}" src="${uri('markdown.js')}"></script>
 <script nonce="${nonce}" src="${uri('main.js')}"></script>
 </body>
 </html>`;

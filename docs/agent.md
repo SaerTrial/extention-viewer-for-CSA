@@ -85,7 +85,7 @@ Agent mode has three columns:
   numbered card as soon as it ends, with what it found in one line. The answer
   follows, with `[step 3]` as links, and the evidence it rests on: the steps it
   cites and the warnings they found. **Stop** ends the model request and the
-  clang run in progress.
+  clang run in progress. See [How an answer is laid out](#how-an-answer-is-laid-out).
 * **The step**, on the right: the one clicked, else the newest while the agent
   works, else the first one the answer cites. See
   [What each step shows](#what-each-step-shows). The button at its top right
@@ -123,6 +123,24 @@ not continued: the next question starts a new one, and the question box says so.
 
 A question may take `csaInspector.agent.maxSteps` tool calls (8). At the limit
 the model gets no more tools and answers from what it has, and says so.
+
+### How an answer is laid out
+
+Models answer in Markdown, and Agent mode lays it out: tables, lists (nested,
+numbered from any number), headings, code blocks, quotes, **bold**, *italics*
+and `code`. A table is as wide as it needs to be: its numbers line up on the
+right, a column of sentences (a checker's message) keeps room to be read, and a
+table wider than the conversation scrolls sideways in its own frame. `[step 3]`
+is a link wherever it is, in a table cell too. The text stays text: HTML in an
+answer is shown as written, and a link opens only a web page (`https://`),
+outside the panel. C reads as C: `*p = *q`, `a*b*c`, `snake_case` and
+`__func__` are not italics.
+
+![Agent mode on FFmpeg after Analyze Project, asked how many findings each checker has: the answer cites step 1 and counts the reports of each checker in a table, the numbers lined up on the right](images/agent-table.png)
+
+*Agent mode on FFmpeg. The step is what the tool found; the answer is an
+illustration from a scripted stand-in for the model, which put the step's counts
+in a Markdown table.*
 
 ## What each step shows
 
